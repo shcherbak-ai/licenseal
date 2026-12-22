@@ -37,7 +37,7 @@ An **analysis gap** is something the scan could not read, so a dependency may be
     - an MSBuild `<Import>` or `go.work` `use` that is not a relative path;
     - a requirements `-r` include or setuptools `file:` directive that is a URL, is not a relative path, is not a file, or leaves the scanned directory;
 - a package whose dependency list the registry did not return during a [registry walk](dependency-resolution.md): the package is reported, and what it requires may be missing. `--no-require-lockfile` does not waive this one;
-- two ecosystem-specific cases: a `composer.json` with repositories and no `composer.lock` (see [PHP](../ecosystems/php.md)), and a `go.mod` below `go 1.17` with `go.sum` rows missing (see [Go](../ecosystems/go.md));
+- three ecosystem-specific cases: a `composer.json` with repositories and no `composer.lock` (see [PHP](../ecosystems/php.md)), a `go.mod` below `go 1.17` with `go.sum` rows missing (see [Go](../ecosystems/go.md)), and a Python requirement or `setup.py` value that cannot be read (see [Python](../ecosystems/python.md#not-evaluated));
 - a [manifest without a lockfile](#a-manifest-without-a-lockfile), described below.
 
 ## A manifest without a lockfile

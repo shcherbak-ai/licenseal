@@ -8,6 +8,7 @@ generated ``dependency_versions_table.py``-style file alongside setup.py.
 from __future__ import annotations
 
 import textwrap
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
@@ -242,9 +243,9 @@ class TestSetupPyInstallRequires:
         names = {d.name for d in deps_out}
         assert names == {"requests", "flask"}
 
-    def test_unresolvable_subscript_silently_skipped(self, tmp_path):
+    def test_unresolvable_subscript_leaves_the_other_entries(self, tmp_path):
         # Mixed list: some resolvable, some not. We keep the resolvable
-        # entries and silently skip the rest rather than fail the whole list.
+        # entries rather than fail the whole list.
         _write(
             tmp_path / "setup.py",
             """\
@@ -523,18 +524,6 @@ class TestSetupPyEdgeCases:
         names = {d.name for d in discover_setup_py_dependencies(tmp_path)}
         assert names == {"requests", "flask"}
 
-    def test_install_requires_non_list_call_returns_none(self, tmp_path):
-        # `install_requires=tuple(...)` — Call but not `list(...)`. Resolver
-        # gives up rather than misinterpret.
-        _write(
-            tmp_path / "setup.py",
-            """\
-            from setuptools import setup
-            setup(name="x", install_requires=tuple(["requests"]))
-            """,
-        )
-        assert discover_setup_py_dependencies(tmp_path) == []
-
     def test_license_via_unresolvable_name_returns_empty(self, tmp_path):
         # `license=undefined_name` — Name reference with no binding.
         _write(
@@ -546,24 +535,10 @@ class TestSetupPyEdgeCases:
         )
         assert detect_project_license_setup_py(tmp_path / "setup.py") == ""
 
-    def test_subscript_non_string_key_skipped(self, tmp_path):
-        # `deps[some_var]` — slice is a Name, not a Constant string.
-        _write(
-            tmp_path / "setup.py",
-            """\
-            from setuptools import setup
-            deps = {"flask": "flask>=3.0"}
-            key = "flask"
-            setup(name="x", install_requires=[deps[key]])
-            """,
-        )
-        assert discover_setup_py_dependencies(tmp_path) == []
-
     def test_sibling_dir_with_matching_name_is_skipped(self, tmp_path):
         # A *directory* that happens to match the deps-file glob pattern
         # (e.g. someone made a folder named `deps.py`) — must not crash the
-        # registry build. Glob hits the dir; `_gather_dict_registry` ignores
-        # non-files and moves on.
+        # lookup of the support files.
         _write(
             tmp_path / "setup.py",
             """\
@@ -648,6 +623,405 @@ _UNPARSEABLE_SOURCES = {
 
 def _setup_py_gaps(diags):
     return [d for d in diags if d.is_gap and "not valid Python 3" in d.reason]
+
+
+def _unread(what: str) -> str:
+    return f"{what} could not be read; the dependencies it declares may be missing"
+
+
+_INSTALL_REQUIRES = _unread("part of install_requires")
+_EXTRAS_REQUIRE = _unread("part of extras_require")
+
+
+def _read_setup_py(
+    tmp_path: Path, body: str, arguments: str
+) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """``(name, constraint, group)`` of each dependency of a setup.py, and its diagnostics."""
+    _write(
+        tmp_path / "setup.py",
+        f"from setuptools import setup\n{textwrap.dedent(body)}\nsetup(name='app', {arguments})\n",
+    )
+    with collect_read_diagnostics() as diags:
+        deps, _ = discover_all_dependencies(tmp_path)
+    return (
+        [(d.name, d.version_constraint, d.group.value) for d in deps],
+        [d.reason for d in diags],
+    )
+
+
+class TestSetupPyValues:
+    """What is read of a dependency list that is not one literal list."""
+
+    @pytest.mark.parametrize(
+        ("body", "value"),
+        [
+            ("", '("alpha", "beta")'),
+            ("", '{"alpha", "beta"}'),
+            ("", 'tuple(["alpha", "beta"])'),
+            ("", 'sorted(set(["alpha", "beta"]))'),
+            ("", '"""\nalpha\nbeta  # with a comment\n"""'),
+            ("", '["alpha"] + ["beta"]'),
+            ("", '["alpha\\nbeta"]'),
+            ("", '["al" + "pha", "beta"]'),
+            ("base = ['beta']", '["alpha", *base]'),
+            ("base = ['alpha']", 'base + ["beta"]'),
+            ("reqs = ['alpha']\nreqs += ['beta']", "reqs"),
+            ("reqs = ['alpha']\nreqs = reqs + ['beta']", "reqs"),
+            ("reqs = ['alpha']\nreqs = list(reqs)\nreqs.append('beta')", "reqs"),
+            ("reqs = ['alpha']\nreqs.extend(['beta'])", "reqs"),
+            ("reqs = ['beta']\nreqs.insert(0, 'alpha')", "reqs"),
+            ("reqs = []\nsame = reqs\nsame += ['alpha', 'beta']", "reqs"),
+            ("reqs = 'alpha\\n'\nreqs += 'beta'", "reqs"),
+            ("reqs: list[str] = ['alpha', 'beta']", "reqs"),
+            ("reqs = ['old']\nreqs = ['alpha', 'beta']", "reqs"),
+            ("deps = {'a': 'alpha', 'b': 'beta'}\nkey = 'b'", '[deps["a"], deps[key]]'),
+            ("deps = dict(a='alpha', b='beta')", '[deps["a"], deps["b"]]'),
+            ("deps = dict({'a': 'alpha'}, **{'b': 'beta'})", '[deps["a"], deps["b"]]'),
+            ("deps = {**{'a': 'alpha'}, 'b': 'beta'}", '[deps["a"], deps["b"]]'),
+            ("deps = {'a': 'alpha'}\ndeps['b'] = 'beta'", '[deps["a"], deps["b"]]'),
+            ("deps = {'all': ['alpha']}\ndeps['all'].append('beta')", 'deps["all"]'),
+            ("deps = {'all': ['alpha']}\ndeps['all'] += ['beta']", 'deps["all"]'),
+            ("deps = {'all': 'alpha\\n'}\ndeps['all'] += 'beta'", 'deps["all"]'),
+            # Whatever a condition decides, both sides count.
+            ("reqs = ['alpha']\nif old:\n    reqs.append('beta')", "reqs"),
+            ("if old:\n    reqs = ['alpha']\nelse:\n    reqs = ['beta']", "reqs"),
+            ("reqs = None\nif old:\n    reqs = ['alpha', 'beta']", "reqs"),
+            ("reqs = ['alpha', 'beta']\nif old:\n    reqs = None", "reqs"),
+            ("try:\n    reqs = ['alpha']\nexcept E:\n    reqs = ['beta']", "reqs"),
+            ("with ctx():\n    reqs = ['alpha', 'beta']", "reqs"),
+            ("import app.version\nreqs = ['alpha', 'beta']", "reqs"),
+            # A method that adds nothing hides nothing.
+            ("reqs = ['beta', 'alpha']\nreqs.sort()", "sorted(reqs)"),
+            ("reqs = ['alpha', 'beta']\nconfig().reqs[0] = 'other'", "reqs"),
+        ],
+    )
+    def test_form_is_read(self, tmp_path, body, value):
+        deps, reasons = _read_setup_py(tmp_path, body, f"install_requires={value}")
+        assert sorted(deps) == [("alpha", "", "prod"), ("beta", "", "prod")]
+        assert reasons == []
+
+    @pytest.mark.parametrize(
+        ("body", "value"),
+        [
+            ("", '["alpha", VERSION]'),
+            ("", '["alpha", "beta==" + VERSION]'),
+            ("", '["alpha", f"beta=={VERSION}"]'),
+            ("", '["alpha", "beta==%s" % VERSION]'),
+            ("", '["alpha", 3]'),
+            ("", '["alpha", ["beta"]]'),
+            ("", '["alpha"] + read("beta.txt")'),
+            ("", 'read("beta.txt") + ["alpha"]'),
+            ("", '["alpha", *read("beta.txt")]'),
+            ("", '["alpha", deps["beta"]]'),
+            ("deps = {'a': 'beta'}\ndeps.update(newer())", '["alpha", deps["a"]]'),
+            ("deps = {'a': 'beta'}", '["alpha", deps[["a"]]]'),
+            ("from reqs import base", 'base + ["alpha"]'),
+            ("reqs = ['alpha']\nreqs += read('beta.txt')", "reqs"),
+            ("reqs = ['alpha']\nreqs *= 2", "reqs"),
+            ("reqs = ['alpha']\nreqs.extend(read('beta.txt'))", "reqs"),
+            ("reqs = ['alpha']\nreqs.append()", "reqs"),
+            ("reqs = ['alpha']\nreqs[0:0] = ['beta']", "reqs"),
+            ("reqs = ['alpha']\nfor line in open('x'):\n    reqs.append(line)", "reqs"),
+            ("reqs = ['alpha']\nfor line in open('x'):\n    reqs += [line]", "reqs"),
+            ("reqs = ['alpha']\nwhile more():\n    reqs[0].x.append(1)", "reqs"),
+            ("reqs = ['alpha']\n[reqs.append(line) for line in open('x')]", "reqs"),
+            ("reqs = ['alpha']\nother, reqs = 1, reqs", "reqs"),
+            ("reqs = ['alpha']\nif old:\n    from legacy import reqs", "reqs"),
+            ("try:\n    from base import reqs\nexcept E:\n    reqs = ['alpha']", "reqs"),
+        ],
+    )
+    def test_part_that_needs_the_code_to_run_is_a_gap(self, tmp_path, body, value):
+        # What could be read stays; that something else belongs there is on record.
+        deps, reasons = _read_setup_py(tmp_path, body, f"install_requires={value}")
+        assert deps == [("alpha", "", "prod")]
+        assert set(reasons) == {_INSTALL_REQUIRES}
+
+    @pytest.mark.parametrize(
+        ("body", "value"),
+        [
+            ("", "read('requirements.txt')"),
+            ("", "undefined"),
+            ("", "[line for line in lines]"),
+            ("", "3"),
+            ("", "{'alpha': 1}"),
+            ("def reqs(): return ['alpha']", "reqs()"),
+            ("reqs = ['alpha']\nfrom legacy import reqs", "reqs"),
+            ("reqs = reqs", "reqs"),
+            ("reqs = 'alpha'\nif old:\n    reqs = 'beta'", "reqs"),
+            ("reqs = 'alpha'\nreqs -= 1", "reqs"),
+            ("reqs = 'alpha'\nfor reqs in lines:\n    pass", "reqs"),
+            ("tables = {}", "tables['a']['b']"),
+        ],
+    )
+    def test_value_that_needs_the_code_to_run_is_a_gap(self, tmp_path, body, value):
+        assert _read_setup_py(tmp_path, body, f"install_requires={value}") == (
+            [],
+            [_INSTALL_REQUIRES],
+        )
+
+    @pytest.mark.parametrize("value", ["None", "[]", '""', "()"])
+    def test_empty_value_is_clean(self, tmp_path, value):
+        arguments = f"install_requires={value}, extras_require={value}"
+        assert _read_setup_py(tmp_path, "", arguments) == ([], [])
+
+    @pytest.mark.parametrize(
+        ("body", "value"),
+        [
+            ("", "{'dev': ('alpha',), 'ml': 'beta'}"),
+            ("", "dict(dev=['alpha'], ml=['beta'])"),
+            ("extras = {'dev': ['alpha']}\nextras['ml'] = ['beta']", "extras"),
+            ("extras = {'dev': ['alpha']}\nextras.update(ml=['beta'])", "extras"),
+            ("extras = {'dev': ['alpha']}\nextras.update({'ml': ['beta']})", "extras"),
+            ("extras = {'dev': ['alpha']}\nif old:\n    extras = {'ml': ['beta']}", "extras"),
+            (
+                "extras = {'dev': [], 'ml': ['beta']}\nif old:\n    extras['dev'] = ['alpha']",
+                "extras",
+            ),
+            ("", "{'dev:python_version < \"3.9\"': ['alpha'], ':os_name == \"nt\"': ['beta']}"),
+        ],
+    )
+    def test_extras_are_read(self, tmp_path, body, value):
+        deps, reasons = _read_setup_py(tmp_path, body, f"extras_require={value}")
+        assert sorted(deps) == [("alpha", "", "dev"), ("beta", "", "prod")]
+        assert reasons == []
+
+    @pytest.mark.parametrize(
+        ("body", "value"),
+        [
+            ("", "{'dev': ['alpha'], NAME: ['beta']}"),
+            ("", "{'dev': ['alpha'], 'ml': read('beta.txt')}"),
+            ("", "{'dev': ['alpha'], **others}"),
+            ("extras = {'dev': ['alpha']}\nextras[NAME] = ['beta']", "extras"),
+            ("extras = {'dev': ['alpha']}\nextras.update(others)", "extras"),
+            ("extras = {'dev': ['alpha']}\nextras.setdefault('ml', ['beta'])", "extras"),
+            ("extras = {'dev': ['alpha']}\nif old:\n    extras = others", "extras"),
+            ("extras = {'dev': ['alpha']}\nfor name in names:\n    extras[name] = []", "extras"),
+            ("extras = {'dev': ['alpha']}\nextras['all'] = sum(extras.values(), [])", "extras"),
+        ],
+    )
+    def test_part_of_the_extras_is_a_gap(self, tmp_path, body, value):
+        deps, reasons = _read_setup_py(tmp_path, body, f"extras_require={value}")
+        assert deps == [("alpha", "", "dev")]
+        assert reasons == [_EXTRAS_REQUIRE]
+
+    @pytest.mark.parametrize("value", ["others", "['alpha']", "read()"])
+    def test_extras_that_are_no_dict_are_a_gap(self, tmp_path, value):
+        assert _read_setup_py(tmp_path, "", f"extras_require={value}") == ([], [_EXTRAS_REQUIRE])
+
+    def test_arguments_passed_as_a_dict_are_read(self, tmp_path):
+        body = "metadata = {'install_requires': ['alpha']}\nmetadata['license'] = 'MIT'"
+        assert _read_setup_py(tmp_path, body, "**metadata") == ([("alpha", "", "prod")], [])
+        assert detect_project_license_setup_py(tmp_path / "setup.py") == "MIT"
+
+    def test_arguments_that_cannot_be_read_are_a_gap(self, tmp_path):
+        # Either option may be among them, unless the call names both itself.
+        deps, reasons = _read_setup_py(tmp_path, "", "install_requires=['alpha'], **read()")
+        assert (deps, reasons) == ([("alpha", "", "prod")], [_unread("an argument of setup()")])
+        arguments = "install_requires=['alpha'], extras_require={}, **read()"
+        assert _read_setup_py(tmp_path, "", arguments) == ([("alpha", "", "prod")], [])
+
+    def test_call_in_a_function_sees_its_names(self, tmp_path):
+        _write(
+            tmp_path / "setup.py",
+            """\
+            from setuptools import setup
+
+            base = ["alpha"]
+
+            def unrelated():
+                base = ["other"]
+
+            def main():
+                reqs = base + ["beta"]
+                setup(name="app", install_requires=reqs)
+
+            if __name__ == "__main__":
+                main()
+            """,
+        )
+        assert [d.name for d in discover_setup_py_dependencies(tmp_path)] == ["alpha", "beta"]
+
+    def test_requirement_on_its_own_extras_adds_what_they_require(self, tmp_path):
+        extras = "{'test': ['pytest'], 'all': ['App[test]', 'alpha']}"
+        deps, reasons = _read_setup_py(tmp_path, "", f"extras_require={extras}")
+        assert sorted(deps) == [("alpha", "", "prod"), ("pytest", "", "prod")]
+        assert reasons == []
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "from _reqs import reqs\nreqs = list(reqs)",
+            "reqs = reqs",
+            "reqs = []\nreqs.append(reqs)",
+            "a = b\nb = a\nreqs = b",
+        ],
+    )
+    def test_value_defined_by_itself_ends(self, tmp_path, body):
+        assert _read_setup_py(tmp_path, body, "install_requires=reqs") == ([], [_INSTALL_REQUIRES])
+
+    @pytest.mark.parametrize(
+        "item",
+        [
+            "text + '{}'",
+            "[*reqs]",
+            "reqs + ['{}']",
+            "[*reqs, '{}'][0]",
+            "{{**table, 'x': '{}'}}['x']",
+        ],
+    )
+    def test_long_value_copied_many_times_is_given_up(self, tmp_path, item):
+        # Each copy is written in a few characters and is as long as the value.
+        body = "text = 'x'\n" + "text += text\n" * 12 + "reqs = ['alpha']\n" + "reqs += reqs\n" * 12
+        body += "table = {" + ", ".join(f"'k{n}': 1" for n in range(4096)) + "}\n"
+        copies = ", ".join(item.format(n) for n in range(2000))
+        _, reasons = _read_setup_py(tmp_path, body, f"install_requires=[{copies}]")
+        assert set(reasons) == {_INSTALL_REQUIRES}
+
+    @pytest.mark.parametrize("start", ["['alpha']", "'alpha\\n'"])
+    def test_value_that_doubles_at_every_line_is_given_up(self, tmp_path, start):
+        body = f"reqs = {start}\n" + "reqs = reqs + reqs\n" * 200
+        _, reasons = _read_setup_py(tmp_path, body, "install_requires=reqs")
+        assert set(reasons) == {_INSTALL_REQUIRES}
+
+    def test_expression_nested_past_the_recursion_limit_is_a_gap(self, tmp_path):
+        chain = " + ".join(['"a"'] * 3000)
+        (tmp_path / "setup.py").write_text(
+            f"from setuptools import setup\nNAME = {chain}\n"
+            "setup(name=NAME, install_requires=['alpha', deps['x']])\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "deps.py").write_text(f"deps = {{}}\nX = {chain}\n", encoding="utf-8")
+        with collect_read_diagnostics() as diags:
+            assert discover_setup_py_dependencies(tmp_path) == []
+        assert [d.reason for d in diags] == ["is not valid Python 3; skipped"]
+
+    def test_deep_expression_in_a_support_file_leaves_what_came_before(self, tmp_path):
+        chain = " + ".join(['"a"'] * 1500)
+        (tmp_path / "deps.py").write_text(
+            f"deps = {{'x': 'beta'}}\nX = {chain}\n", encoding="utf-8"
+        )
+        deps, reasons = _read_setup_py(tmp_path, "", "install_requires=['alpha', deps['x']]")
+        assert [name for name, _, _ in deps] == ["alpha", "beta"]
+        assert reasons == []
+
+
+class TestSetupPyCall:
+    """Which call declares the project."""
+
+    @pytest.mark.parametrize(
+        ("imports", "call"),
+        [
+            ("from setuptools import setup", "setup"),
+            ("from setuptools import setup as declare", "declare"),
+            ("import setuptools", "setuptools.setup"),
+            ("import setuptools as st", "st.setup"),
+            ("import setuptools.command.build_py", "setuptools.setup"),
+            ("import distutils.core", "distutils.core.setup"),
+            ("from distutils import core", "core.setup"),
+            # A build helper that wraps the function under its own name.
+            ("from buildhelper import setup", "setup"),
+        ],
+    )
+    def test_setup_function_is_found(self, tmp_path, imports, call):
+        _write(
+            tmp_path / "setup.py", f"{imports}\n{call}(name='app', install_requires=['alpha'])\n"
+        )
+        assert [d.name for d in discover_setup_py_dependencies(tmp_path)] == ["alpha"]
+
+    @pytest.mark.parametrize(
+        "other", ["logconfig.setup()", "logconfig().setup()", "app.log.setup()"]
+    )
+    def test_method_of_that_name_is_another_function(self, tmp_path, other):
+        _write(
+            tmp_path / "setup.py",
+            f"import logconfig, app.log\nfrom setuptools import setup\n{other}\n"
+            "setup(name='app', license='GPL-3.0-only', install_requires=['alpha'])\n",
+        )
+        assert [d.name for d in discover_setup_py_dependencies(tmp_path)] == ["alpha"]
+        assert detect_project_license_setup_py(tmp_path / "setup.py") == "GPL-3.0-only"
+
+    def test_every_call_counts(self, tmp_path):
+        _write(
+            tmp_path / "setup.py",
+            """\
+            import sys
+            from setuptools import setup
+
+            if sys.platform == "win32":
+                setup(name="app", install_requires=["alpha"])
+            else:
+                setup(name="app", license="MIT", install_requires=["beta"])
+            """,
+        )
+        assert [d.name for d in discover_setup_py_dependencies(tmp_path)] == ["alpha", "beta"]
+        assert detect_project_license_setup_py(tmp_path / "setup.py") == "MIT"
+
+
+class TestSetupPySupportFiles:
+    """Where ``deps["x"]`` is looked up when setup.py does not hold the dict."""
+
+    _SETUP_PY = """\
+        from setuptools import setup
+        setup(name="app", install_requires=[deps["alpha"], "beta"])
+        """
+
+    def _discover(self, root: Path, *exclude: Path) -> tuple[list[str], list[tuple[Path, str]]]:
+        with collect_read_diagnostics() as diags:
+            deps, _ = discover_all_dependencies(root, exclude_paths=frozenset(exclude))
+        return [d.name for d in deps], [(d.path, d.reason) for d in diags]
+
+    @pytest.mark.parametrize(
+        "where", ["deps.py", "src/app/deps.py", "tools/dependency_versions.py"]
+    )
+    def test_beside_the_setup_py_or_below_it(self, tmp_path, where):
+        _write(tmp_path / "pkg" / "setup.py", self._SETUP_PY)
+        _write(tmp_path / "pkg" / where, "PYTHON = '3.12'\ndeps: dict = {'alpha': 'alpha==1.0'}\n")
+        assert self._discover(tmp_path) == (["alpha", "beta"], [])
+
+    @pytest.mark.parametrize(
+        "where",
+        [
+            "deps.py",
+            "other/deps.py",
+            "pkg/node_modules/x/deps.py",
+            "pkg/env/Lib/site-packages/other/deps.py",
+            "pkg/excluded/deps.py",
+            "pkg/nested/src/deps.py",
+        ],
+    )
+    def test_nowhere_else(self, tmp_path, where):
+        # Above the setup.py, in another directory, in one the walk does not
+        # enter, or in a project with a setup.py of its own.
+        _write(tmp_path / "pkg" / "setup.py", self._SETUP_PY)
+        _write(tmp_path / "pkg" / "env" / "pyvenv.cfg", "")
+        _write(tmp_path / "pkg" / "nested" / "setup.py", "from setuptools import setup\nsetup()\n")
+        _write(tmp_path / where, "deps = {'alpha': 'unrelated==6.6.6'}\n")
+        assert self._discover(tmp_path, (tmp_path / "pkg" / "excluded").resolve()) == (
+            ["beta"],
+            [(tmp_path / "pkg" / "setup.py", _INSTALL_REQUIRES)],
+        )
+
+    def test_not_opened_unless_a_subscript_needs_one(self, tmp_path):
+        _write(
+            tmp_path / "setup.py", "from setuptools import setup\nsetup(install_requires=['a'])\n"
+        )
+        (tmp_path / "deps.py").write_bytes(b"\x00binary")
+        assert self._discover(tmp_path) == (["a"], [])
+
+
+class TestSetupPyParserWarnings:
+    def test_warning_about_the_source_is_not_printed(self, tmp_path):
+        # Python's own warning quotes the line, escape sequences included.
+        (tmp_path / "setup.py").write_text(
+            "from setuptools import setup\nPATTERN = '\\d'  # \x1b[31mred\x1b[0m\n"
+            "setup(name='app', license='MIT', install_requires=['alpha'])\n",
+            encoding="utf-8",
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert detect_project_license_setup_py(tmp_path / "setup.py") == "MIT"
+            assert len(discover_setup_py_dependencies(tmp_path)) == 1
+        assert caught == []
 
 
 class TestSetupPyParseGaps:
@@ -737,9 +1111,11 @@ class TestSetupPyParseGaps:
         with collect_read_diagnostics() as diags:
             deps, _ = discover_all_dependencies(tmp_path)
         assert [d.name for d in deps] == ["real-dep"]
-        assert diags == []
+        assert [(d.path, d.reason, d.is_gap) for d in diags] == [
+            (tmp_path / "setup.py", _INSTALL_REQUIRES, True)
+        ]
 
-    def test_dynamic_install_requires_is_not_a_gap(self, tmp_path):
+    def test_dynamic_install_requires_is_a_gap(self, tmp_path):
         _write(
             tmp_path / "setup.py",
             """\
@@ -750,7 +1126,9 @@ class TestSetupPyParseGaps:
         with collect_read_diagnostics() as diags:
             deps, _ = discover_all_dependencies(tmp_path)
         assert deps == []
-        assert diags == []
+        assert [(d.path, d.reason, d.is_gap) for d in diags] == [
+            (tmp_path / "setup.py", _INSTALL_REQUIRES, True)
+        ]
 
     def test_unreadable_setup_py_is_one_read_gap(self, tmp_path, monkeypatch):
         (tmp_path / "setup.py").write_text(_VALID_SETUP_PY, encoding="utf-8")

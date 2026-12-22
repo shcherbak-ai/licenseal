@@ -16,6 +16,7 @@ What licenseal reads in a Python project. The rules that hold for every ecosyste
 - Requirements files are those named `requirements*.txt` or `*-requirements.txt`.
 - A `-r` include is followed inside the scanned directory, and a setuptools `file:` directive (`install_requires = file: reqs.in` in `setup.cfg`, `[tool.setuptools.dynamic]` in `pyproject.toml`) is followed like one.
 - Extras are followed, from the `uv.lock` edges when there is one.
+- `setup.py` is never run. Strings, lists, and dicts written out in it are read, by name and through `+`, `append`, `extend`, and `update`; both branches of an `if` count.
 
 ## Dev dependencies
 
@@ -40,6 +41,7 @@ These are reported as [off-registry dependencies](../concepts/off-registry.md):
 ## Not evaluated
 
 - PEP 508 environment markers (treated as always true) and `Requires-Python`.
+- A requirement that PEP 508 does not allow, and a part of a `setup.py` dependency list that only running the file would give (a file it opens, a loop, an f-string), are [analysis gaps](../concepts/check-failures.md#analysis-gaps).
 - `-c` constraints files are not read, and a requirements file under another name that nothing includes is not scanned.
 - `[tool.uv]` `override-dependencies` and `constraint-dependencies` are not read: see [What is not read](../concepts/off-registry.md#what-is-not-read).
 
