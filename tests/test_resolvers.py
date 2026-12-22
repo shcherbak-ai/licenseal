@@ -567,6 +567,16 @@ class TestPyPIResolver:
         assert extract_python_pinned_version("==2.6.0+cu124") == "2.6.0+cu124"
         assert extract_python_pinned_version("==1!2.0") == "1!2.0"
 
+    def test_version_pep_440_does_not_read_is_pinned_by_equality(self):
+        assert extract_python_pinned_version("===1.0-custom") == "1.0-custom"
+        assert extract_python_pinned_version("==1.0-custom") == "1.0-custom"
+        assert extract_python_pinned_version("1.0-custom") is None
+        # A wildcard and a list of alternatives name no one version.
+        assert extract_python_pinned_version("===1.*") is None
+        assert extract_python_pinned_version("===1.0||===2.0") is None
+        assert extract_python_pinned_version("===") is None
+        assert extract_python_pinned_version("===final") is None
+
     def test_non_exact_constraint_does_not_count_as_pinned(self):
         assert extract_python_pinned_version(">=2.28") is None
         assert extract_python_pinned_version("2.*") is None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import re
 import reprlib
 from collections.abc import Callable, Collection
 from typing import NamedTuple
@@ -10,7 +11,7 @@ from typing import NamedTuple
 import httpx
 from packaging.markers import Marker
 from packaging.requirements import Requirement
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 from licenseal.analysis.spdx import (
     all_apply_reading,
@@ -59,6 +60,9 @@ _PROJECT_URL_KEYS = (
     "gitlab",
     "bitbucket",
 )
+# One version that PEP 440 does not read, such as ``1.0-custom``: ``===`` takes
+# it in a manifest, and the row of a pin or of a lockfile entry is ``==`` it.
+_UNREADABLE_PIN_RE = re.compile(r"={2,3}\d[0-9A-Za-z.!+_-]*")
 
 
 def _project_url(name: str) -> str:
@@ -111,9 +115,11 @@ def _extract_pinned_version(version_constraint: str) -> str | None:
         return None
     try:
         Version(version)
+    except InvalidVersion:
+        return version if _UNREADABLE_PIN_RE.fullmatch(spec) else None
     except ValueError:
-        # ``InvalidVersion``, or a release segment with more digits than the
-        # interpreter converts to an integer.
+        # A release segment with more digits than the interpreter converts to
+        # an integer.
         return None
     return stripped
 
@@ -494,9 +500,9 @@ def resolve_python_license(
         # UNKNOWN: the public release a ``+local`` build was made from, then
         # the latest release. A lookup that failed is not a missing release
         # and gets neither.
-        release = Version(version)
-        if data is None and not_found(url) and release.local is not None:
-            url = _release_url(name, release.public)
+        public, local, _ = version.partition("+")
+        if data is None and not_found(url) and local:
+            url = _release_url(name, public)
             data = fetcher(url, client)
         if data is None and not_found(url):
             if project_data is None:

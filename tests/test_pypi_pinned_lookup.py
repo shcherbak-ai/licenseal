@@ -869,6 +869,25 @@ class TestScan:
         assert _rows(data)["pkg-a"] == ("2.1.0+cu124", "BSD-3-Clause", ["license"])
 
     @respx.mock
+    @pytest.mark.parametrize("mode", ["--transitive", "--no-transitive"])
+    @pytest.mark.parametrize(
+        ("latest", "row"),
+        [
+            (_release("2.0.0", "MIT"), ("1.0-custom", "MIT", ["license"])),
+            # PyPI does not have the package either.
+            (None, ("1.0-custom", "UNKNOWN", [])),
+        ],
+    )
+    def test_arbitrary_equality_is_a_pin(self, tmp_path, mode, latest, row):
+        # ``===`` takes what PEP 440 does not read as a version.
+        (tmp_path / "requirements.txt").write_text("pkg-a === 1.0-custom\n")
+        _serve(f"{_PYPI}/pkg-a/1.0-custom/json")
+        _serve(f"{_PYPI}/pkg-a/json", 200 if latest else 404, latest)
+        _serve(f"{_DEPS_DEV}/pkg-a/versions/1.0-custom")
+        _, data = _check_json(tmp_path, mode, "--no-strict")
+        assert _rows(data) == {"pkg-a": row}
+
+    @respx.mock
     def test_markdown_shows_the_pinned_version_and_marks_the_license(self, tmp_path):
         _serve(f"{_PYPI}/pkg-a/1.0.0/json")
         _serve(f"{_PYPI}/pkg-a/json", 200, _release("2.0.0", "MIT"))
