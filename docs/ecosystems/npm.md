@@ -28,7 +28,8 @@ These are reported as [off-registry dependencies](../concepts/off-registry.md), 
 - a git URL;
 - a hosting shorthand (`github:user/repo`, a bare `user/repo`);
 - a tarball URL;
-- a `file:` / `link:` / `portal:` or bare path (`../pkg`, `C:\pkg`, `pkg-1.0.0.tgz`) the scan does not read.
+- a `file:` / `link:` / `portal:` or bare path (`../pkg`, `C:\pkg`, `pkg-1.0.0.tgz`) the scan does not read;
+- a `workspace:` dependency on a package the scan does not read (a sibling outside the scanned directory).
 
 One exception: a lockfile's `resolved` tarball URL in the layout registries serve (`<host>/<name>/-/<file>.tgz`, on any host) is a package of another registry, looked up on registry.npmjs.org.
 

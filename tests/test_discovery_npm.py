@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from licenseal.discovery.npm.package_json import (
     detect_project_license_package_json,
     discover_npm_dependencies,
@@ -84,6 +86,8 @@ class TestNpmDiscovery:
         # has to apply here too — pnpm/yarn `workspace:` and `file:` specs are
         # not published artifacts.
         (tmp_path / "local").mkdir()
+        (tmp_path / "member").mkdir()
+        (tmp_path / "member" / "package.json").write_text('{"name": "workspace-pkg"}')
         (tmp_path / "package.json").write_text(
             json.dumps(
                 {
@@ -223,13 +227,15 @@ class TestWorkspaceFiltering:
         assert "slash5" not in names
 
     def test_skips_workspace_local_specs(self, tmp_path):
-        """A ``workspace:`` spec, and a ``file:`` / ``link:`` spec that names
-        a directory the scan walks, is workspace-local: there is no registry
-        artifact to license-check, and that directory's own package.json is
-        read. A ``file:`` directory under a fixtures/ or examples/ tree is
-        one the walker skips, so nothing reads it: it is a dependency with
-        the path as its origin, like a ``git+`` URL."""
+        """A ``workspace:`` spec for a package of the scanned tree, and a
+        ``file:`` / ``link:`` spec that names a directory the scan walks, is
+        workspace-local: there is no registry artifact to license-check, and
+        that directory's own package.json is read. A ``file:`` directory
+        under a fixtures/ or examples/ tree is one the walker skips, so
+        nothing reads it: it is a dependency with the path as its origin,
+        like a ``git+`` URL."""
         (tmp_path / "sibling").mkdir()
+        self._write(tmp_path / "ws-sib" / "package.json", {"name": "@org/ws-sib"})
         self._write(
             tmp_path / "__tests__" / "package.json",
             {
@@ -397,7 +403,14 @@ class TestProjectLicensePackageJson:
 
 
 class TestWorkspaceLocalDevAndPeerDepsSkipped:
+    @staticmethod
+    def _member(tmp_path, name):
+        member = tmp_path / "packages" / name
+        member.mkdir(parents=True)
+        (member / "package.json").write_text(json.dumps({"name": name}))
+
     def test_workspace_local_devdep_skipped(self, tmp_path):
+        self._member(tmp_path, "shared-tooling")
         (tmp_path / "package.json").write_text(
             json.dumps(
                 {
@@ -415,6 +428,7 @@ class TestWorkspaceLocalDevAndPeerDepsSkipped:
         assert "real-tool" in names
 
     def test_workspace_local_peerdep_skipped(self, tmp_path):
+        self._member(tmp_path, "internal-peer")
         (tmp_path / "package.json").write_text(
             json.dumps(
                 {
@@ -430,6 +444,52 @@ class TestWorkspaceLocalDevAndPeerDepsSkipped:
         names = {d.name for d in deps}
         assert "internal-peer" not in names
         assert "external-peer" in names
+
+
+class TestWorkspaceSiblingOutsideTheScan:
+    """A ``workspace:`` spec for a package that no scanned ``package.json`` defines."""
+
+    @pytest.mark.parametrize(
+        ("spec", "name", "origin"),
+        [
+            ("workspace:*", "sibling", "unrecorded source"),
+            ("workspace:^1.0.0", "sibling", "unrecorded source"),
+            ("workspace:real@*", "real", "unrecorded source"),
+            ("workspace:@s/real@^", "@s/real", "unrecorded source"),
+            ("workspace:../sibling", "sibling", "../sibling"),
+            ("workspace:packages/@s/sibling", "sibling", "packages/@s/sibling"),
+        ],
+    )
+    def test_sibling_is_an_off_registry_dependency(self, tmp_path, spec, name, origin):
+        (tmp_path / "package.json").write_text(
+            json.dumps({"name": "app", "dependencies": {"sibling": spec, "a": "^1.0.0"}})
+        )
+        deps, filtered = discover_npm_dependencies(tmp_path)
+        assert [(d.name, d.version_constraint, d.origin) for d in deps] == [
+            (name, "", origin),
+            ("a", "^1.0.0", ""),
+        ]
+        assert filtered == 0
+
+    @pytest.mark.parametrize(
+        ("declared", "spec"),
+        [
+            ("sibling", "workspace:*"),
+            ("nick", "workspace:sibling@^1.0.0"),
+            ("nick", "workspace:../sibling"),
+            # From the root of the workspace, as Yarn writes it.
+            ("nick", "workspace:packages/sibling"),
+        ],
+    )
+    def test_sibling_in_the_scan_is_the_projects_own_code(self, tmp_path, declared, spec):
+        for package in ("app", "sibling"):
+            directory = tmp_path / "packages" / package
+            directory.mkdir(parents=True)
+            dependencies = {declared: spec} if package == "app" else {}
+            (directory / "package.json").write_text(
+                json.dumps({"name": package, "dependencies": dependencies})
+            )
+        assert discover_npm_dependencies(tmp_path) == ([], 0)
 
 
 class TestMalformedPackageJson:

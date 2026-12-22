@@ -3725,6 +3725,7 @@ class TestNpmPathSpecs:
     def test_file_link_and_bare_path_specs_without_a_lockfile(self, tmp_path):
         project = tmp_path / "project"
         _dirs(project, "packages/dir-inside", "packages/bare-inside")
+        _write(project / "packages" / "member" / "package.json", '{"name": "member"}')
         _npm_manifest(
             project,
             {
@@ -3737,10 +3738,12 @@ class TestNpmPathSpecs:
                 "dir-inside": "file:./packages/dir-inside",
                 "bare-inside": "./packages/bare-inside",
                 "member": "workspace:^",
+                "stranger": "workspace:^",
                 "scp-fork": "git@git.example.org:team/scp-fork.git#v1",
             },
         )
-        forks = ("dir-outside", "link-outside", "portal-outside", "bare-outside", "rooted")
+        paths = ("dir-outside", "link-outside", "portal-outside", "bare-outside", "rooted")
+        forks = (*paths, "stranger")
         for name in (*forks, "dir-inside", "bare-inside", "member", "scp-fork"):
             _mock_npm_package(name, "9.9.9", "GPL-3.0-only")
         _mock_npm_package("regular", "1.0.0")
@@ -3754,6 +3757,7 @@ class TestNpmPathSpecs:
             "portal-outside": "../portal-outside",
             "bare-outside": "../bare-outside",
             "rooted": "/opt/pkgs/rooted",
+            "stranger": "unrecorded source",
             "scp-fork": "git+git.example.org:team/scp-fork.git@v1",
         }
         rows = _rows(data)

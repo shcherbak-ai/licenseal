@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
-from licenseal.discovery._origin import path_origin
+from licenseal.discovery._origin import UNRECORDED, path_origin
 from licenseal.discovery._read import (
     load_json,
     record_unexpected_type,
@@ -17,16 +18,17 @@ from licenseal.models import Dependency, DependencyGroup, Ecosystem
 from licenseal.resolvers.npm_registry import _unpack_npm_alias  # noqa: PLC2701
 
 # pnpm / yarn ``workspace:^1`` points at a package of the workspace, not a
-# published one. There's no registry artifact to license-check, and the
-# workspace's own code is what's being scanned anyway. A path spec (npm
-# ``file:./path``, yarn ``link:./path`` / ``portal:./path``) inside the
-# scanned directory is the same thing; skipping both at discovery prevents a
-# noisy UNKNOWN row per fixture/playground sub-package — the only way they
-# show up is when the workspace-local package's own package.json lives under
-# a fixtures/ or examples/ tree that BASE_SKIP_DIRS hides (so the local-name
-# filter can't catch the dep by name match). A path spec that leaves the
-# scanned directory is a dependency with the path as its origin.
+# published one: there is no registry artifact to license-check. A sibling
+# that the scan reads is the project's own code. One that it does not read,
+# because the scanned directory is one package of a larger workspace or the
+# sibling is in a directory the walk skips, is an off-registry dependency,
+# like a path spec (npm ``file:./path``, yarn ``link:./path``) that leaves
+# the scanned directory.
 _WORKSPACE_PREFIX = "workspace:"
+# ``workspace:<name>@<range>``, for a sibling with another name than the
+# dependency. In a path the ``@`` of a scope comes after a slash
+# (``workspace:packages/@scope/pkg``).
+_WORKSPACE_ALIAS_RE = re.compile(r"(?P<name>(?:@[^/@]+/)?[^/@]+)@.+")
 
 # The sections that declare dependencies, in the order they are read. Peer
 # dependencies are treated as prod. So are optional dependencies: npm installs
@@ -41,14 +43,35 @@ _DEPENDENCY_SECTIONS = (
 )
 
 
+def _workspace_sibling(
+    name: str, spec: str, manifest_dir: Path, scan_root: Path, local_names: set[str]
+) -> tuple[str, str | None]:
+    """The package a ``workspace:`` spec names, and its origin.
+
+    The spec gives a range (``workspace:^``), a name and a range, or a path:
+    relative to the manifest's directory when it starts with a dot, and
+    otherwise to the root of the workspace, which is taken to be the scanned
+    directory. The origin is ``None`` for a package that the scan reads. A
+    sibling that is named and not found has no place to report.
+    """
+    sibling = spec[len(_WORKSPACE_PREFIX) :]
+    alias = _WORKSPACE_ALIAS_RE.fullmatch(sibling)
+    if alias:
+        name = alias.group("name")
+    if name in local_names:
+        return name, None
+    if alias or not (sibling.startswith(".") or "/" in sibling):
+        return name, UNRECORDED
+    base_dir = manifest_dir if sibling.startswith(".") else scan_root
+    return name, path_origin(sibling, base_dir, scan_root)
+
+
 def _spec_origin(spec: str, manifest_dir: Path, scan_root: Path) -> str | None:
     """Origin a dependency spec declares.
 
-    Empty for a registry spec; ``None`` for the project's own code, which is a
-    ``workspace:`` spec or a path that the scan reads.
+    Empty for a registry spec; ``None`` for a path that the scan reads, which
+    is the project's own code.
     """
-    if spec.startswith(_WORKSPACE_PREFIX):
-        return None
     path = path_spec(spec)
     if path is not None:
         return path_origin(path, manifest_dir, scan_root)
@@ -63,6 +86,7 @@ def _emit_dep(
     out: list[Dependency],
     manifest_dir: Path,
     scan_root: Path,
+    local_names: set[str],
 ) -> None:
     """Emit a Dependency, unpacking ``npm:`` aliases to the canonical target.
 
@@ -70,13 +94,17 @@ def _emit_dep(
     is recorded as ``slash`` so the registry lookup hits the real package, not
     the consumer's local alias name (which 404s).
 
-    A spec that points at a git repository, a tarball URL, or a path outside
-    the scanned directory is not a registry spec: the dependency carries its
-    origin and no version constraint, and is never looked up. One that names
-    the project's own code is not emitted.
+    A spec that points at a git repository, a tarball URL, a path outside
+    the scanned directory, or a workspace package that is not in it is not a
+    registry spec: the dependency carries its origin and no version
+    constraint, and is never looked up. One that names the project's own code
+    is not emitted.
     """
     target_name, target_spec = _unpack_npm_alias(name, spec)
-    origin = _spec_origin(target_spec, manifest_dir, scan_root)
+    if spec.startswith(_WORKSPACE_PREFIX):
+        target_name, origin = _workspace_sibling(name, spec, manifest_dir, scan_root, local_names)
+    else:
+        origin = _spec_origin(target_spec, manifest_dir, scan_root)
     if origin is None:
         return
     out.append(
@@ -92,10 +120,11 @@ def _emit_dep(
 
 
 def _parse_package_json(
-    filepath: Path, source: str, scan_root: Path
+    filepath: Path, source: str, scan_root: Path, local_names: set[str]
 ) -> tuple[list[Dependency], str]:
     """Parse a single package.json file for dependencies.
 
+    ``local_names`` are the names of the packages in the scanned directory.
     Returns ``(deps, owner_name)`` — ``owner_name`` is the package's own
     ``name`` field (empty string if missing). Callers use it to skip
     self-referential workspace-local filtering: a package.json declaring its
@@ -118,7 +147,7 @@ def _parse_package_json(
                 # no constraint rather than disappearing with its spec.
                 record_unexpected_type(filepath, f'an entry of "{section}"')
                 spec = ""
-            _emit_dep(name, spec, group, source, deps, filepath.parent, scan_root)
+            _emit_dep(name, spec, group, source, deps, filepath.parent, scan_root, local_names)
 
     return deps, owner_name
 
@@ -153,7 +182,7 @@ def discover_npm_dependencies(
         # All paths are under project_path by construction (os.walk root), so
         # relative_to is safe.
         source = pj.relative_to(project_path).as_posix()
-        pj_deps, owner_name = _parse_package_json(pj, source, project_path)
+        pj_deps, owner_name = _parse_package_json(pj, source, project_path, local_names)
         deps.extend(pj_deps)
         owners.extend([owner_name] * len(pj_deps))
 
