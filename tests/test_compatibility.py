@@ -12,6 +12,8 @@ import respx
 from click.testing import CliRunner
 
 from licenseal.analysis.compatibility import (
+    _GPL_INCOMPATIBLE_DEP_IDS,
+    _SAME_TERMS_AS_GPL_INCOMPATIBLE,
     _check_compat,
     _project_compat_risk,
     _project_copyleft_families,
@@ -1564,7 +1566,8 @@ class TestPairLevelOverrides:
 
 
 class TestGplIncompatibleLicense:
-    """Permissive and weak-copyleft licenses the FSF's license list names as GPL-incompatible."""
+    """Licenses the FSF's license list names as GPL-incompatible, and the ones that hold
+    the same terms as one of these."""
 
     _GPL_PROJECTS = (
         "GPL-2.0-only",
@@ -1582,6 +1585,7 @@ class TestGplIncompatibleLicense:
         "AFL-3.0",
         "Apache-1.0",
         "Apache-1.1",
+        "Artistic-1.0",
         "BSD-4-Clause",
         "CDDL-1.0",
         "CDDL-1.1",
@@ -1597,20 +1601,90 @@ class TestGplIncompatibleLicense:
         "OLDAP-2.3",
         "OpenSSL",
         "PHP-3.01",
+        "Python-2.0",
         "Zend-2.0",
         "ZPL-1.1",
     )
+    # Of a strong or network copyleft family other than the GNU GPL's. The
+    # list decides before the rule for two families does.
+    _INCOMPATIBLE_COPYLEFT = (
+        "AGPL-1.0-only",
+        "ODbL-1.0",
+        "OSL-1.0",
+        "OSL-1.1",
+        "OSL-2.0",
+        "OSL-2.1",
+        "OSL-3.0",
+        "RPL-1.1",
+        "RPL-1.5",
+    )
+    _SAME_TERMS = (
+        ("Artistic-1.0-Perl", "Artistic-1.0"),
+        ("Artistic-1.0-cl8", "Artistic-1.0"),
+        ("Artistic-dist", "Artistic-1.0"),
+        ("BSD-4-Clause-Shortened", "BSD-4-Clause"),
+        ("BSD-4.3TAHOE", "BSD-4-Clause"),
+        ("BSD-Advertising-Acknowledgement", "BSD-4-Clause"),
+        ("BSD-Inferno-Nettverk", "BSD-4-Clause"),
+        ("BSD-Systemics", "BSD-4-Clause"),
+        ("LPPL-1.0", "LPPL-1.2"),
+        ("LPPL-1.1", "LPPL-1.2"),
+        ("LPPL-1.3c", "LPPL-1.3a"),
+        ("MIT-advertising", "BSD-4-Clause"),
+    )
 
-    @pytest.mark.parametrize("dep", _INCOMPATIBLE)
+    def test_every_license_of_the_rule_is_covered(self):
+        assert {*self._INCOMPATIBLE, *self._INCOMPATIBLE_COPYLEFT} == _GPL_INCOMPATIBLE_DEP_IDS
+        assert dict(self._SAME_TERMS) == _SAME_TERMS_AS_GPL_INCOMPATIBLE
+        assert {named for _, named in self._SAME_TERMS} <= _GPL_INCOMPATIBLE_DEP_IDS
+
+    @pytest.mark.parametrize("dep", _INCOMPATIBLE + _INCOMPATIBLE_COPYLEFT)
     @pytest.mark.parametrize("project", _GPL_PROJECTS)
     def test_is_a_violation_in_every_gpl_family_project(self, project, dep):
         result = check_compatibility(project, _make_license_info(dep))
         assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
-        assert result.risk_level in (RiskLevel.PERMISSIVE, RiskLevel.WEAK_COPYLEFT)
+        assert result.risk_level == classify_risk(dep) != RiskLevel.UNKNOWN
         assert result.reason == (
             f"pkg uses {dep} — the FSF documents {dep} as GPL-incompatible, so it cannot be "
             f"combined into a {project} work"
         )
+
+    @pytest.mark.parametrize(("dep", "named"), _SAME_TERMS)
+    @pytest.mark.parametrize("project", _GPL_PROJECTS)
+    def test_license_with_the_terms_of_a_named_one_is_judged_like_it(self, project, dep, named):
+        result = check_compatibility(project, _make_license_info(dep))
+        assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
+        assert result.reason == (
+            f"pkg uses {dep} — {dep} has the terms for which the FSF documents {named} as "
+            f"GPL-incompatible, so it cannot be combined into a {project} work"
+        )
+        assert (
+            check_compatibility("MIT", _make_license_info(dep)).verdict
+            == CompatibilityVerdict.COMPATIBLE
+        )
+
+    def test_choice_of_the_gpl_beside_it_is_taken(self):
+        # The license of Perl.
+        info = _make_license_info("Artistic-1.0-Perl OR GPL-1.0-or-later")
+        assert check_compatibility("GPL-3.0-only", info).verdict == CompatibilityVerdict.COMPATIBLE
+
+    def test_upgrade_of_agpl_1_leads_to_a_license_only_gplv3_takes(self):
+        info = _make_license_info("AGPL-1.0-or-later")
+        for project in self._GPL_PROJECTS:
+            result = check_compatibility(project, info)
+            if project == "GPL-2.0-only":
+                assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
+                assert "cannot take its upgrade to AGPL-3.0" in result.reason
+            else:
+                assert result.verdict == CompatibilityVerdict.WARNING, project
+
+    @pytest.mark.parametrize("dep", ["EUPL-1.0", "EUPL-1.1", "EUPL-1.2"])
+    def test_eupl_is_a_warning(self, dep):
+        # The list calls it GPL-incompatible by itself, and its appendix of
+        # compatible licenses names the GPL.
+        for project in self._GPL_PROJECTS:
+            result = check_compatibility(project, _make_license_info(dep))
+            assert result.verdict == CompatibilityVerdict.WARNING, project
 
     @pytest.mark.parametrize("dep", _INCOMPATIBLE)
     def test_is_judged_by_its_class_in_any_other_project(self, dep):
@@ -1643,11 +1717,13 @@ class TestGplIncompatibleLicense:
         "dep",
         [
             "BSD-3-Clause",
+            # The university withdrew its advertising clause.
             "BSD-4-Clause-UC",
-            "LPPL-1.3c",
+            "Artistic-2.0",
             "MPL-2.0",
             "OLDAP-2.7",
-            "Python-2.0",
+            "PSF-2.0",
+            "Python-2.0.1",
             "ZPL-2.0",
             "ZPL-2.1",
         ],
@@ -1686,6 +1762,9 @@ class TestCopyleftOfAnotherFamily:
         result = check_compatibility(project, _make_license_info(dep))
         if project == dep or (project, dep) == ("GPL-3.0-only", "Sleepycat"):
             assert result.verdict == CompatibilityVerdict.COMPATIBLE
+            return
+        if project == "GPL-3.0-only" and dep in _GPL_INCOMPATIBLE_DEP_IDS:
+            assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
             return
         assert result.verdict == CompatibilityVerdict.WARNING
         assert result.reason == (
@@ -1774,7 +1853,7 @@ class TestCopyleftOfAnotherFamily:
     def test_choice_of_the_dependency_is_taken_where_it_fits(self):
         for dep, verdict in (
             ("GPL-3.0-only OR OSL-3.0", CompatibilityVerdict.COMPATIBLE),
-            ("GPL-3.0-only AND OSL-3.0", CompatibilityVerdict.WARNING),
+            ("GPL-3.0-only AND EUPL-1.2", CompatibilityVerdict.WARNING),
             ("EUPL-1.2 OR OSL-3.0", CompatibilityVerdict.WARNING),
         ):
             result = check_compatibility("GPL-3.0-only", _make_license_info(dep))
@@ -1784,17 +1863,17 @@ class TestCopyleftOfAnotherFamily:
         "project, dep, verdict",
         [
             # A project already under both licenses takes on no other family.
-            ("GPL-3.0-only AND OSL-3.0", "GPL-3.0-only", CompatibilityVerdict.COMPATIBLE),
-            ("GPL-3.0-only AND OSL-3.0", "OSL-2.1", CompatibilityVerdict.COMPATIBLE),
-            ("GPL-3.0-only AND OSL-3.0", "EUPL-1.2", CompatibilityVerdict.WARNING),
+            ("GPL-3.0-only AND EUPL-1.2", "GPL-3.0-only", CompatibilityVerdict.COMPATIBLE),
+            ("GPL-3.0-only AND EUPL-1.2", "EUPL-1.1", CompatibilityVerdict.COMPATIBLE),
+            ("GPL-3.0-only AND EUPL-1.2", "GFDL-1.3-only", CompatibilityVerdict.WARNING),
             (
-                "(GPL-3.0-only AND OSL-3.0) OR (EUPL-1.2 AND GPL-3.0-only)",
+                "(GPL-3.0-only AND EUPL-1.2) OR (GFDL-1.3-only AND GPL-3.0-only)",
                 "GPL-3.0-only",
                 CompatibilityVerdict.COMPATIBLE,
             ),
             (
-                "(GPL-3.0-only AND OSL-3.0) OR (EUPL-1.2 AND GPL-3.0-only)",
-                "OSL-3.0",
+                "(GPL-3.0-only AND EUPL-1.2) OR (GFDL-1.3-only AND GPL-3.0-only)",
+                "EUPL-1.2",
                 CompatibilityVerdict.WARNING,
             ),
             # One that offers a choice distributes under each arm.
@@ -1807,12 +1886,12 @@ class TestCopyleftOfAnotherFamily:
         assert check_compatibility(project, _make_license_info(dep)).verdict == verdict
 
     def test_unread_license_still_needs_its_own_review(self):
-        for dep in ("OSL-9.9", "OSL-3.0 WITH Commons-Clause", "OSL-3.0 AND SomeCustomLicense"):
+        for dep in ("OSL-9.9", "EUPL-1.2 WITH Commons-Clause", "EUPL-1.2 AND SomeCustomLicense"):
             result = check_compatibility("GPL-3.0-only", _make_license_info(dep))
             assert result.verdict == CompatibilityVerdict.UNKNOWN, dep
 
     def test_dev_dependency_is_a_warning_too(self):
-        info = _make_license_info("OSL-3.0", group=DependencyGroup.DEV)
+        info = _make_license_info("EUPL-1.2", group=DependencyGroup.DEV)
         result = check_compatibility("GPL-3.0-only", info)
         assert result.verdict == CompatibilityVerdict.WARNING
         assert result.reason.endswith("(dev-only dependency; will not ship with your project)")
@@ -2941,7 +3020,7 @@ class TestOrArmJudgedWhole:
                 "GPL-2.0-only",
                 {
                     "Apache-2.0": CompatibilityVerdict.INCOMPATIBLE,
-                    "AGPL-1.0-only": CompatibilityVerdict.WARNING,
+                    "EUPL-1.2": CompatibilityVerdict.WARNING,
                 },
                 CompatibilityVerdict.WARNING,
             ),
@@ -3269,12 +3348,12 @@ class TestOrArmVerdictDrivesTheExitCode:
         "declared, extra_args, exit_code, verdict, risk",
         [
             # Strict mode fails on the warning from the only arm left.
-            ("Apache-2.0 OR AGPL-1.0-only", [], 1, "warning", "permissive"),
+            ("Apache-2.0 OR EUPL-1.2", [], 1, "warning", "permissive"),
             # Single-arm controls.
             ("Apache-2.0", [], 1, "incompatible", "permissive"),
-            ("AGPL-1.0-only", [], 1, "warning", "network-copyleft"),
+            ("EUPL-1.2", [], 1, "warning", "strong-copyleft"),
             # --no-strict passes a warning and never a violation.
-            ("Apache-2.0 OR AGPL-1.0-only", ["--no-strict"], 0, "warning", "permissive"),
+            ("Apache-2.0 OR EUPL-1.2", ["--no-strict"], 0, "warning", "permissive"),
             (
                 "Apache-2.0 OR (GPL-2.0-only AND CustomLicense)",
                 ["--no-strict"],

@@ -196,14 +196,16 @@ _GPL3_FAMILY_DEP_IDS: frozenset[str] = frozenset(
     }
 )
 
-# Permissive and weak-copyleft licenses that the FSF's license list
+# Licenses that the FSF's license list
 # (https://www.gnu.org/licenses/license-list.html) names as incompatible with
-# the GNU GPL, whatever its version. The two MPL entries beside MPL-1.1 are in
-# its text on MPL-2.0. A version the list does not name is not here, and neither
-# is a license whose class is UNKNOWN: that one goes to manual review anyway.
-# EPL-2.0 is handled separately: it is GPL-compatible only when the
-# contributor designated the GPL as a secondary license, which metadata
-# can't reveal — so it warns instead of hard-failing.
+# the GNU GPL, whatever its version, or as nonfree, which it calls incompatible
+# with the GPL as such (Artistic-1.0, RPL). The two MPL entries beside MPL-1.1
+# are in its text on MPL-2.0. A license whose class is UNKNOWN is not here: it
+# goes to manual review anyway. Two licenses on the list are a warning instead,
+# since the list itself, or the license, names a way to combine them with the
+# GPL that metadata cannot settle: EPL-2.0, when the contributor designated the
+# GPL as a secondary license, and the EUPL, whose appendix of compatible
+# licenses names the GPL (the rule for copyleft of another family covers it).
 _GPL_INCOMPATIBLE_DEP_IDS: frozenset[str] = frozenset(
     {
         "AFL-1.1",
@@ -211,8 +213,10 @@ _GPL_INCOMPATIBLE_DEP_IDS: frozenset[str] = frozenset(
         "AFL-2.0",
         "AFL-2.1",
         "AFL-3.0",
+        "AGPL-1.0-only",
         "Apache-1.0",
         "Apache-1.1",
+        "Artistic-1.0",
         "BSD-4-Clause",
         "CDDL-1.0",
         "CDDL-1.1",
@@ -225,13 +229,42 @@ _GPL_INCOMPATIBLE_DEP_IDS: frozenset[str] = frozenset(
         "MPL-2.0-no-copyleft-exception",
         "MS-PL",
         "MS-RL",
+        "ODbL-1.0",
         "OLDAP-2.3",
+        "OSL-1.0",
+        "OSL-1.1",
+        "OSL-2.0",
+        "OSL-2.1",
+        "OSL-3.0",
         "OpenSSL",
         "PHP-3.01",
+        "Python-2.0",
+        "RPL-1.1",
+        "RPL-1.5",
         "Zend-2.0",
         "ZPL-1.1",
     }
 )
+
+# Licenses the list does not name, each with the one it does name whose
+# conflicting terms they hold: the advertising clause of the original BSD
+# license, the conditions of the LPPL on modified files, and the wording of the
+# Artistic License 1.0. BSD-4-Clause-UC is not among them: the University of
+# California withdrew its advertising clause.
+_SAME_TERMS_AS_GPL_INCOMPATIBLE: dict[str, str] = {
+    "Artistic-1.0-Perl": "Artistic-1.0",
+    "Artistic-1.0-cl8": "Artistic-1.0",
+    "Artistic-dist": "Artistic-1.0",
+    "BSD-4-Clause-Shortened": "BSD-4-Clause",
+    "BSD-4.3TAHOE": "BSD-4-Clause",
+    "BSD-Advertising-Acknowledgement": "BSD-4-Clause",
+    "BSD-Inferno-Nettverk": "BSD-4-Clause",
+    "BSD-Systemics": "BSD-4-Clause",
+    "LPPL-1.0": "LPPL-1.2",
+    "LPPL-1.1": "LPPL-1.2",
+    "LPPL-1.3c": "LPPL-1.3a",
+    "MIT-advertising": "BSD-4-Clause",
+}
 
 # Licenses the same list calls compatible with GPLv3 and incompatible with
 # GPLv2, with the terms it gives as the cause.
@@ -286,7 +319,8 @@ def _copyleft_family(license_id: str) -> str:
 
     The family is the ID up to its version. The GNU GPL and AGPL-3.0 are one:
     section 13 of GPL-3.0 and of AGPL-3.0 permits combining them. AGPL-1.0 is
-    not of that family: the FSF lists it as incompatible with the GNU GPL.
+    not of that family: the FSF lists it as incompatible with the GNU GPL, and
+    only its 'or later' grant leads to AGPL-3.0.
     """
     if classify_risk(license_id) not in (RiskLevel.STRONG_COPYLEFT, RiskLevel.NETWORK_COPYLEFT):
         return ""
@@ -350,6 +384,12 @@ def _pair_conflict(
         return None
     leaf = canonical_license_id(base).rstrip("+")
     if project_spdx == "GPL-2.0-only":
+        if leaf == "AGPL-1.0-or-later":
+            return (
+                CompatibilityVerdict.INCOMPATIBLE,
+                "the FSF documents AGPL-1.0 as GPL-incompatible, and a GPL-2.0-only project "
+                "cannot take its upgrade to AGPL-3.0",
+            )
         if leaf in _GPL3_FAMILY_DEP_IDS:
             return (
                 CompatibilityVerdict.INCOMPATIBLE,
@@ -378,6 +418,13 @@ def _pair_conflict(
                 CompatibilityVerdict.INCOMPATIBLE,
                 f"the FSF documents {leaf} as GPL-incompatible, so it cannot be combined "
                 f"into a {project_spdx} work",
+            )
+        if leaf in _SAME_TERMS_AS_GPL_INCOMPATIBLE:
+            return (
+                CompatibilityVerdict.INCOMPATIBLE,
+                f"{leaf} has the terms for which the FSF documents "
+                f"{_SAME_TERMS_AS_GPL_INCOMPATIBLE[leaf]} as GPL-incompatible, so it cannot be "
+                f"combined into a {project_spdx} work",
             )
         if leaf == "EPL-2.0":
             return (

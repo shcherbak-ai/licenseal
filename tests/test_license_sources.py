@@ -1249,3 +1249,24 @@ class TestUnrecognizedArmOfTheProjectLicense:
         exit_code, dep = _check(tmp_path)
         assert exit_code == 0
         assert dep["verdict"] == "compatible"
+
+
+class TestFsfListInAGplProject:
+    """A copyleft license the FSF's list names as GPL-incompatible is a
+    violation in a GPL project, not the warning for two copyleft families."""
+
+    @pytest.mark.parametrize(
+        ("declared", "verdict", "exit_code"),
+        [
+            ("OSL-3.0", "incompatible", 1),
+            ("AGPL-1.0-only", "incompatible", 1),
+            ("LPPL-1.3c", "incompatible", 1),
+            ("EUPL-1.2", "warning", 0),
+        ],
+    )
+    @respx.mock
+    def test_check_exit_code(self, tmp_path, declared, verdict, exit_code):
+        _npm_project(tmp_path, "GPL-3.0-only")
+        _mock_npm(declared)
+        code, dep = _check(tmp_path, "--no-strict")
+        assert (code, dep["license"], dep["verdict"]) == (exit_code, declared, verdict)

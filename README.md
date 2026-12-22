@@ -184,7 +184,7 @@ licenseal gives each dependency license a risk level and compares it with your p
 | **Strong Copyleft** | OK | OK | OK | Warning |
 | **Network Copyleft** | OK | OK | OK | OK |
 
-MIT, BSD, and Apache-2.0 are permissive; LGPL, MPL-2.0, and EPL are weak copyleft; GPL is strong copyleft; AGPL is network copyleft. A license that cannot be classified, such as a source-available one, or a package with no license metadata, is Unknown and goes to manual review. A strong or network copyleft dependency of another license family than your project's, such as OSL in a GPL project, is a Warning where the table says OK. The rules for specific license pairs, for `OR` / `AND` / `WITH` expressions, and for dev dependencies are in [How licenseal decides](https://licenseal.shcherbak.ai/concepts/verdicts/).
+MIT, BSD, and Apache-2.0 are permissive; LGPL, MPL-2.0, and EPL are weak copyleft; GPL is strong copyleft; AGPL is network copyleft. A license that cannot be classified, such as a source-available one, or a package with no license metadata, is Unknown and goes to manual review. A strong or network copyleft dependency of another license family than your project's, such as EUPL in a GPL project, is a Warning where the table says OK. The rules for specific license pairs, for `OR` / `AND` / `WITH` expressions, and for dev dependencies are in [How licenseal decides](https://licenseal.shcherbak.ai/concepts/verdicts/).
 
 ## How it compares
 
