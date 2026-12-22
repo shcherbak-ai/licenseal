@@ -35,6 +35,7 @@ repository (another registry).
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
@@ -112,7 +113,7 @@ def _declared_off_registry(lock: Path, scan_root: Path) -> tuple[set[str], dict[
     Both are empty when there is no readable composer.json there.
     """
     manifest = lock.parent / "composer.json"
-    data = root_table(manifest, load_json(manifest)) if manifest.is_file() else None
+    data = root_table(manifest, load_json(manifest)) if os.path.lexists(manifest) else None
     if data is None:
         return set(), {}
     repositories = composer_repositories(manifest, data)
@@ -282,10 +283,9 @@ def parse_composer_lockfile(
     may have moved the package since, and another composer.json may require
     it for production. With ``include_dev=False``, dev rows are left out.
 
-    ``stand_ins`` are what the lockfile covers without a row: a name that no
-    entry has and a locked package replaces or provides, at the version it
-    is replaced or provided in; and the project's own path packages, which
-    have no version to compare.
+    ``stand_ins`` are what the lockfile covers without a row: each name that
+    no entry has and a locked package replaces or provides, at the version
+    it is replaced or provided in.
 
     ``scan_root`` is the scanned directory, the lockfile's own directory when
     omitted. A path entry that the scan reads gets no row.
@@ -295,9 +295,7 @@ def parse_composer_lockfile(
     stand_ins: list[Dependency] = []
     edges: dict[str, set[str]] = {}
     for entry in entries:
-        if entry.origin is None:
-            stand_ins.append(_php_dependency(entry.name, ""))
-        else:
+        if entry.origin is not None:
             edges.setdefault(entry.key, set()).update(entry.requires)
         for name, version in entry.stands_in.items():
             if package_key(name) not in locked:
@@ -334,6 +332,14 @@ def parse_composer_lockfile(
             )
         )
     return rows, stand_ins
+
+
+def read_locked_origins(path: Path, scan_root: Path) -> dict[str, str | None]:
+    """Package key → origin of every package the composer.lock ``path`` holds.
+
+    Empty for a registry package, ``None`` for the project's own code.
+    """
+    return {entry.key: entry.origin for entry in _read_entries(path, scan_root)}
 
 
 def _php_dependency(name: str, version: str) -> Dependency:

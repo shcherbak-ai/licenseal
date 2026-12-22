@@ -510,10 +510,7 @@ class TestParseEdgeCases:
             include_dev=False,
         )
         assert [(d.name, d.origin) for d in deps] == [("vendor/pathless", "unrecorded source")]
-        # The lockfile covers the package without a row by its name.
-        assert [(d.name, d.version_constraint) for d in stand_ins] == [
-            ("vendor/workspace-by-source", "==")
-        ]
+        assert stand_ins == []
 
     def test_path_entry_outside_the_scanned_directory_is_a_row(self, tmp_path):
         project = tmp_path / "project"

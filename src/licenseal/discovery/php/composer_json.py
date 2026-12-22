@@ -29,14 +29,19 @@ repository, or a ``path`` repository that the scan does not read, provides.
 Composer learns that by reading the repository. Those names are looked up on
 Packagist unless a composer.lock says where each package came from, so a
 composer.json that declares such a repository and requires a registry
-package is recorded as a gap when no composer.lock is read for it. A
-``composer`` repository is another registry: its packages are looked up on
-Packagist by name.
+package, itself or through a package that a ``path`` repository of it holds,
+is recorded as a gap when no composer.lock is read for it. A ``composer``
+repository is another registry: its packages are looked up on Packagist by
+name.
 """
 
 from __future__ import annotations
 
+import itertools
 import os
+import posixpath
+import re
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
@@ -45,8 +50,10 @@ from licenseal.discovery._origin import path_origin
 from licenseal.discovery._read import (
     load_json,
     record_unexpected_type,
+    record_unfollowed_reference,
     record_unmapped_repositories,
     root_table,
+    typed_field,
 )
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.php._repositories import (
@@ -57,6 +64,7 @@ from licenseal.discovery.php._repositories import (
     package_key,
     repository_url,
 )
+from licenseal.discovery.php.lockfiles import read_locked_origins
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 
@@ -82,124 +90,125 @@ def _license_field_to_raw(value: object) -> str:
     return ""
 
 
-def _own_path_packages(
-    manifest: Path, repositories: list[tuple[str, dict[str, Any]]], names_by_dir: dict[Path, str]
-) -> set[str]:
-    """Lowercased names of the in-tree packages the ``path`` repositories hold.
+# Longest ``path`` repository URL whose braces are expanded, and the most
+# patterns one may expand to. A real one is far below both; a few dozen braces
+# are enough to exhaust the memory.
+_MAX_URL_LENGTH = 4096
+_MAX_PATTERNS = 256
+
+# The innermost braces of a pattern: ``{core,api}``.
+_BRACES_RE = re.compile(r"\{([^{}]+)\}")
+
+
+def _path_patterns(manifest: Path, url: str) -> list[str]:
+    """The patterns a ``path`` repository URL stands for, with its braces expanded.
+
+    Composer hands the URL to ``glob()``, which reads ``*``, ``?``, ``[...]``,
+    and ``{a,b}``.
+    """
+    pending = [url.replace("\\", "/")] if url else []
+    patterns: list[str] = []
+    while pending:
+        pattern = pending.pop()
+        braces = _BRACES_RE.search(pattern)
+        if braces is None:
+            patterns.append(pattern)
+            continue
+        choices = braces.group(1).split(",")
+        if (
+            len(url) > _MAX_URL_LENGTH
+            or len(pending) + len(patterns) + len(choices) > _MAX_PATTERNS
+        ):
+            record_unfollowed_reference(manifest, url, "stands for too many paths")
+            return []
+        pending.extend(
+            pattern[: braces.start()] + choice + pattern[braces.end() :] for choice in choices
+        )
+    return patterns
+
+
+def _is_match(directory: str, pattern: str) -> bool:
+    """Whether ``glob()`` finds ``directory`` for ``pattern``, both from one place.
+
+    A wildcard stands for a part of one path segment: it matches no ``/``,
+    and no dot at the start of a name.
+    """
+    names, wanted = directory.split("/"), pattern.split("/")
+    return len(names) == len(wanted) and all(
+        fnmatchcase(name, part) and (part.startswith(".") or not name.startswith("."))
+        for name, part in zip(names, wanted, strict=True)
+    )
+
+
+# A character that starts the wildcard part of a pattern.
+_GLOB_CHARS = frozenset("*?[")
+
+
+def _is_read(manifest: Path, pattern: str, scan_root: Path) -> bool:
+    """Whether the scan reads the directory ``pattern`` names, up to its first wildcard segment."""
+    literal = itertools.takewhile(_GLOB_CHARS.isdisjoint, pattern.split("/"))
+    return path_origin("/".join(literal), manifest.parent, scan_root) is None
+
+
+@dataclass(frozen=True)
+class _Sources:
+    """What a composer.json, and the composer.lock beside it, say of where packages come from."""
+
+    manifest: Path
+    # Package key → origin of every package they locate: ``None`` for the
+    # project's own, empty for a registry package.
+    origins: dict[str, str | None]
+    # The directories of the packages its ``path`` repositories hold.
+    holds: frozenset[Path]
+    # Types of the repositories that provide packages it does not name, each
+    # once, in declaration order.
+    unmapped: tuple[str, ...]
+
+
+def _read_sources(
+    manifest: Path,
+    data: dict[str, Any],
+    names_by_dir: dict[Path, str],
+    project_path: Path,
+    lockfiles_read: bool,
+) -> _Sources:
+    """Read the ``repositories`` of a composer.json, and the composer.lock beside it.
 
     ``names_by_dir`` maps the directory of each composer.json in the scanned
-    tree to the name it declares. A ``path`` repository URL is relative to
-    the directory of ``manifest`` and may hold ``*`` wildcards
-    (``packages/*``).
-    """
-    patterns = [
-        repository_url(manifest, repository).replace("\\", "/").removeprefix("./").rstrip("/")
-        for kind, repository in repositories
-        if kind == "path"
-    ]
-    own: set[str] = set()
-    for directory, name in names_by_dir.items():
-        relative = Path(os.path.relpath(directory, manifest.parent)).as_posix()
-        if any(fnmatchcase(relative, pattern) for pattern in patterns):
-            own.add(package_key(name))
-    return own
-
-
-# A character that starts the wildcard part of a ``path`` repository URL.
-_GLOB_CHARS = frozenset("*?[{")
-
-
-def _unmapped_repository_kinds(
-    manifest: Path, repositories: list[tuple[str, dict[str, Any]]], scan_root: Path
-) -> list[str]:
-    """Types of the repositories whose packages composer.json does not name.
+    tree to the name it declares: a ``path`` repository holds those its URL
+    matches.
 
     A version-control repository and an ``artifact`` repository (a directory
-    of archives) say nothing about what they hold. A ``path`` repository
-    does not either, but the scan reads the composer.json files of one it
-    walks; it counts here when the scan does not read the directory its URL
-    names, taken up to the first wildcard segment (``packages/*``). Each
-    type is listed once, in declaration order.
+    of archives) say nothing about what they hold, and neither does a
+    ``path`` repository the scan does not read. A composer.lock says it for
+    all of them.
     """
-    kinds: list[str] = []
+    repositories = composer_repositories(manifest, data)
+    base = manifest.parent.relative_to(project_path).as_posix()
+    held: set[Path] = set()
+    unmapped: dict[str, None] = {}
     for kind, repository in repositories:
         if kind == "path":
-            literal: list[str] = []
-            for segment in repository_url(manifest, repository).replace("\\", "/").split("/"):
-                if not _GLOB_CHARS.isdisjoint(segment):
-                    break
-                literal.append(segment)
-            if path_origin("/".join(literal), manifest.parent, scan_root) is None:
-                continue
-        elif kind not in VCS_REPOSITORY_TYPES and kind != "artifact":
-            continue
-        if kind not in kinds:
-            kinds.append(kind)
-    return kinds
-
-
-def _parse_composer_json(
-    filepath: Path,
-    data: dict[str, Any],
-    source: str,
-    scan_root: Path,
-    names_by_dir: dict[Path, str],
-    lockfiles_read: bool = True,
-) -> tuple[list[Dependency], int]:
-    """Parse a single composer.json document into direct Dependencies.
-
-    A section that is not a map, and a constraint that is not a string, are
-    recorded as gaps and read as absent: the section declares nothing, the
-    package is unconstrained. The other section is still read.
-
-    Returns ``(deps, filtered)``. A requirement on a package that a
-    ``package`` repository of this file defines carries that origin. One on
-    a package of the scanned tree, held by a ``path`` repository of this
-    file, is the project's own code: it is counted in ``filtered`` and not
-    returned.
-
-    A gap is recorded when the file requires a registry package, declares a
-    repository whose packages it does not name, and no composer.lock is read
-    for it: none beside it, or ``lockfiles_read`` is false.
-    """
-    deps: list[Dependency] = []
-    filtered = 0
-    repositories = composer_repositories(filepath, data)
-    inline = inline_package_origins(filepath, repositories, scan_root)
-    own = _own_path_packages(filepath, repositories, names_by_dir)
-
-    for field_name, group in (
-        ("require", DependencyGroup.PROD),
-        ("require-dev", DependencyGroup.DEV),
-    ):
-        for name, spec in composer_map(filepath, data, field_name).items():
-            # No ``/`` means a platform pseudo-package (or a malformed name),
-            # never an installable ``vendor/package``.
-            if "/" not in name:
-                continue
-            if not isinstance(spec, str):
-                record_unexpected_type(filepath, f'an entry of "{field_name}"')
-                spec = ""
-            origin = inline.get(package_key(name), "")
-            if package_key(name) in own or origin is None:
-                filtered += 1
-                continue
-            deps.append(
-                Dependency(
-                    name=name,
-                    version_constraint="" if origin else spec,
-                    ecosystem=Ecosystem.PHP,
-                    group=group,
-                    source=source,
-                    origin=origin,
+            for pattern in _path_patterns(manifest, repository_url(manifest, repository)):
+                located = posixpath.normpath(posixpath.join(base, pattern))
+                held.update(
+                    directory
+                    for directory in names_by_dir
+                    if _is_match(directory.relative_to(project_path).as_posix(), located)
                 )
-            )
-    locked = lockfiles_read and (filepath.parent / "composer.lock").is_file()
-    if not locked and any(not dep.origin for dep in deps):
-        kinds = _unmapped_repository_kinds(filepath, repositories, scan_root)
-        if kinds:
-            record_unmapped_repositories(filepath, kinds, "composer.lock", "Packagist")
-    return deps, filtered
+                if not _is_read(manifest, pattern, project_path):
+                    unmapped[kind] = None
+        elif kind in VCS_REPOSITORY_TYPES or kind == "artifact":
+            unmapped[kind] = None
+
+    origins: dict[str, str | None] = {}
+    lockfile = manifest.parent / "composer.lock"
+    if lockfiles_read and os.path.lexists(lockfile):
+        origins.update(read_locked_origins(lockfile, project_path))
+        unmapped.clear()
+    origins.update(inline_package_origins(manifest, repositories, project_path))
+    origins.update((package_key(names_by_dir[directory]), None) for directory in held)
+    return _Sources(manifest, origins, frozenset(held), tuple(unmapped))
 
 
 def discover_composer_dependencies(
@@ -212,29 +221,84 @@ def discover_composer_dependencies(
 
     Returns ``(deps, filtered_count)``. The filter count is the number of
     requirements on a package of the scanned tree that a ``path`` repository
-    of the requiring composer.json holds: the project's own code.
+    holds: the project's own code, which is not a dependency.
+
+    Where a required package comes from is what the requiring composer.json
+    and its composer.lock say (:class:`_Sources`). When they do not locate
+    it, a composer.json that holds this one in a ``path`` repository does:
+    Composer reads the repositories of the file it is run on only, so a
+    package of a monorepo is installed from those of the root.
+
+    A section that is not a map, and a constraint that is not a string, are
+    recorded as gaps and read as absent: the section declares nothing, the
+    package is unconstrained. The other section is still read.
+
+    A gap is recorded on a composer.json that declares a repository whose
+    packages it does not name, when one of the packages it was asked for may
+    come from there.
 
     ``lockfiles_read`` says whether the scan reads composer.lock files. A
     direct-only scan does not, and passes false: a composer.json whose
     repositories do not name their packages is then a gap whether or not a
     composer.lock lies beside it.
     """
-    composer_files = walk_project_files(project_path, "composer.json", exclude_paths=exclude_paths)
     parsed = [
-        (cj, data) for cj in composer_files if (data := root_table(cj, load_json(cj))) is not None
+        (manifest, data)
+        for manifest in walk_project_files(
+            project_path, "composer.json", exclude_paths=exclude_paths
+        )
+        if (data := root_table(manifest, load_json(manifest))) is not None
     ]
     names_by_dir = {
-        cj.parent: data["name"] for cj, data in parsed if isinstance(data.get("name"), str)
+        manifest.parent: name
+        for manifest, data in parsed
+        if (name := typed_field(manifest, data, "name", str, '"name"'))
     }
+    sources = [
+        _read_sources(manifest, data, names_by_dir, project_path, lockfiles_read)
+        for manifest, data in parsed
+    ]
+
     deps: list[Dependency] = []
     filtered = 0
-    for cj, data in parsed:
-        source = cj.relative_to(project_path).as_posix()
-        file_deps, file_filtered = _parse_composer_json(
-            cj, data, source, project_path, names_by_dir, lockfiles_read
-        )
-        deps.extend(file_deps)
-        filtered += file_filtered
+    unanswered: set[Path] = set()
+    for (manifest, data), own in zip(parsed, sources, strict=True):
+        consulted = [own, *(s for s in sources if s is not own and manifest.parent in s.holds)]
+        for field_name, group in (
+            ("require", DependencyGroup.PROD),
+            ("require-dev", DependencyGroup.DEV),
+        ):
+            for name, spec in composer_map(manifest, data, field_name).items():
+                # No ``/`` means a platform pseudo-package (or a malformed
+                # name), never an installable ``vendor/package``.
+                if "/" not in name:
+                    continue
+                if not isinstance(spec, str):
+                    record_unexpected_type(manifest, f'an entry of "{field_name}"')
+                    spec = ""
+                key = package_key(name)
+                located = [s.origins[key] for s in consulted if key in s.origins]
+                origin = located[0] if located else ""
+                if origin is None:
+                    filtered += 1
+                    continue
+                if not located:
+                    unanswered.update(s.manifest for s in consulted if s.unmapped)
+                deps.append(
+                    Dependency(
+                        name=name,
+                        version_constraint="" if origin else spec,
+                        ecosystem=Ecosystem.PHP,
+                        group=group,
+                        source=manifest.relative_to(project_path).as_posix(),
+                        origin=origin,
+                    )
+                )
+    for source in sources:
+        if source.manifest in unanswered:
+            record_unmapped_repositories(
+                source.manifest, list(source.unmapped), "composer.lock", "Packagist"
+            )
     return deps, filtered
 
 
