@@ -6960,7 +6960,7 @@ class TestHexEcosystem:
             )
         )
         respx.get("https://hex.pm/api/packages/cowlib/releases/2.12.1").mock(
-            return_value=httpx.Response(200, json={"requirements": {}})
+            return_value=httpx.Response(200, json={"version": "2.12.1", "requirements": {}})
         )
         respx.post("https://api.deps.dev/v3alpha/versionbatch").mock(
             return_value=httpx.Response(200, json={"responses": []})
@@ -7006,7 +7006,7 @@ class TestHexEcosystem:
                 )
             )
             respx.get(f"https://hex.pm/api/packages/{name}/releases/{version}").mock(
-                return_value=httpx.Response(200, json={"requirements": {}})
+                return_value=httpx.Response(200, json={"version": version, "requirements": {}})
             )
 
         def check(*flags: str):
@@ -9734,7 +9734,7 @@ class TestDepsDevBatchHitShortcut:
         # Maven Central per-POM mock returns BSD-3-Clause; deps.dev batch
         # returns Apache-2.0. The result must be the batch's value if the
         # shortcut fires. Transitive walker hits deps.dev's MAVEN
-        # :dependencies endpoint, mocked here with an empty subgraph.
+        # :dependencies endpoint, mocked here with a graph of the package alone.
         (tmp_path / "pom.xml").write_text(
             '<project xmlns="http://maven.apache.org/POM/4.0.0">'
             "<modelVersion>4.0.0</modelVersion>"
@@ -9762,7 +9762,24 @@ class TestDepsDevBatchHitShortcut:
         respx.get(
             "https://api.deps.dev/v3/systems/MAVEN/packages/"
             "com.google.guava%3Aguava/versions/32.1.3-jre:dependencies"
-        ).mock(return_value=httpx.Response(200, json={"nodes": [], "edges": []}))
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "nodes": [
+                        {
+                            "versionKey": {
+                                "system": "MAVEN",
+                                "name": "com.google.guava:guava",
+                                "version": "32.1.3-jre",
+                            },
+                            "relation": "SELF",
+                        }
+                    ],
+                    "edges": [],
+                },
+            )
+        )
         # Maven Central POM mock — never reached if batch shortcut fires.
         respx.get(
             "https://repo.maven.apache.org/maven2/com/google/guava/guava/"

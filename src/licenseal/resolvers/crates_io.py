@@ -184,11 +184,11 @@ def fetch_rust_dependencies(
     registry-walk transitive expansion.
 
     ``complete`` is False when the dependency list could not be determined:
-    the fetch failed, ``dependencies`` is not a list, or an entry is not an
-    object naming a crate, a requirement on it, and a known kind. The entries
-    that could be read are returned all the same; one of an unknown kind is
-    among them, since it may ship. A ``dependencies`` that is absent or
-    ``null`` declares nothing.
+    the fetch failed, ``dependencies`` is not a list, which it is for a crate
+    without any as well, or an entry is not an object naming a crate, a
+    requirement on it, and a known kind. The entries that could be read are
+    returned all the same; one of an unknown kind is among them, since it may
+    ship.
 
     Entries flagged `optional` are skipped: they are built only when a
     feature enables them, and the registry walk has no feature resolution,
@@ -203,8 +203,6 @@ def fetch_rust_dependencies(
     if data is None:
         return [], False
     deps = data.get("dependencies")
-    if deps is None:
-        return [], True
     if not isinstance(deps, list):
         return [], False
     complete = True

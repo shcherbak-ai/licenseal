@@ -316,6 +316,94 @@ _MAVEN_GRAPH_URL = (
 )
 
 
+_PYPI = "https://pypi.org/pypi/parent/1.0.0/json"
+_CRATE = "https://crates.io/api/v1/crates/parent/1.0.0/dependencies"
+_GEM = "https://rubygems.org/api/v2/rubygems/parent/versions/1.0.0.json"
+_RELEASE = "https://hex.pm/api/packages/parent/releases/1.0.0"
+_NPM_VERSION = "https://registry.npmjs.org/parent/1.0.0"
+
+
+class TestAnswerThatIsNotTheDocumentAskedFor:
+    """A JSON object that is not the document of the version asked for does not
+    say that the version has no dependencies."""
+
+    @staticmethod
+    def _project(tmp_path: Path, url: str) -> str:
+        """A project that pins ``parent`` in the ecosystem of ``url``; the manifest's name."""
+        name, text = {
+            _NPM_VERSION: ("package.json", '{"dependencies": {"parent": "1.0.0"}}'),
+            _PYPI: ("requirements.txt", "parent==1.0.0\n"),
+            _CRATE: ("Cargo.toml", '[dependencies]\nparent = "=1.0.0"\n'),
+            _GEM: ("Gemfile", 'gem "parent", "= 1.0.0"\n'),
+            _RELEASE: ("rebar.config", '{deps, [{parent, "1.0.0"}]}.\n'),
+        }[url]
+        (tmp_path / name).write_text(text)
+        return name
+
+    @respx.mock
+    @pytest.mark.parametrize("body", [{}, {"error": "not found"}, {"message": "try again"}])
+    @pytest.mark.parametrize("url", [_NPM_VERSION, _PYPI, _CRATE, _GEM, _RELEASE])
+    def test_object_of_another_kind(self, tmp_path: Path, url: str, body: dict):
+        manifest = self._project(tmp_path, url)
+        _json(url, body)
+        assert _scan(tmp_path) == (
+            {"parent": "==1.0.0"},
+            [(manifest, _unread("parent 1.0.0"))],
+        )
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("url", "body"),
+        [
+            (_NPM_VERSION, {"name": "parent"}),
+            (_NPM_VERSION, {"version": "2.0.0"}),
+            (_NPM_VERSION, {"version": ["1.0.0"]}),
+            (_PYPI, {"info": {}}),
+            (_PYPI, {"info": {"version": "2.0.0", "requires_dist": None}}),
+            (_PYPI, {"info": {"version": "2.0.0", "requires_dist": []}}),
+            (_CRATE, {"dependencies": None}),
+            (_CRATE, {"errors": [{"detail": "Not Found"}]}),
+            (_GEM, {"number": "1.0.0"}),
+            (_GEM, {"number": "1.0.0", "dependencies": None}),
+            (_GEM, {"number": "1.0.0", "dependencies": {"development": []}}),
+            (_GEM, {"number": "1.0.0", "dependencies": {"runtime": None}}),
+            (_GEM, {"number": "2.0.0", "dependencies": {"runtime": []}}),
+            (_RELEASE, {"version": "1.0.0"}),
+            (_RELEASE, {"version": "1.0.0", "requirements": None}),
+            (_RELEASE, {"version": "2.0.0", "requirements": {}}),
+            (_RELEASE, {"requirements": {}}),
+        ],
+    )
+    def test_document_without_the_version_or_the_list(self, tmp_path: Path, url: str, body: dict):
+        manifest = self._project(tmp_path, url)
+        _json(url, body)
+        assert _scan(tmp_path) == (
+            {"parent": "==1.0.0"},
+            [(manifest, _unread("parent 1.0.0"))],
+        )
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("url", "body"),
+        [
+            (_NPM_VERSION, {"version": "1.0.0"}),
+            (_PYPI, {"info": {"version": "1.0.0", "requires_dist": None}}),
+            # Another spelling of the version.
+            (_PYPI, {"info": {"version": "1.0"}}),
+            (_CRATE, {"dependencies": []}),
+            (_GEM, {"number": "1.0.0", "dependencies": {"runtime": [], "development": []}}),
+            (_GEM, {"number": "1.0", "dependencies": {"runtime": []}}),
+            (_RELEASE, {"version": "1.0.0", "requirements": {}}),
+        ],
+    )
+    def test_package_without_dependencies_is_the_control(
+        self, tmp_path: Path, url: str, body: dict
+    ):
+        self._project(tmp_path, url)
+        _json(url, body)
+        assert _scan(tmp_path) == ({"parent": "==1.0.0"}, [])
+
+
 def _maven_node(name: str, version: str, relation: str) -> dict:
     return {
         "versionKey": {"system": "MAVEN", "name": name, "version": version},

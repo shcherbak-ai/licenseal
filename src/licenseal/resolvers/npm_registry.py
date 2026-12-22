@@ -23,7 +23,7 @@ from licenseal.resolvers.http import (
     object_field,
     quote_coordinate,
 )
-from licenseal.resolvers.version_selection import resolve_npm_spec
+from licenseal.resolvers.version_selection import resolve_npm_spec, satisfies
 
 _NPM_REGISTRY_URL = "https://registry.npmjs.org"
 # A prerelease (``-rc.1``), build metadata (``+build.5``), or the first and
@@ -202,6 +202,13 @@ def _resolve_version(
     return resolve_npm_spec(package_data, pinned or spec) or pinned, package_data
 
 
+def _is_version(described: object, version: str) -> bool:
+    """Whether the version a document names is ``version``, in any spelling of it."""
+    return isinstance(described, str) and (
+        described == version or satisfies(Ecosystem.NPM, described, f"={version}") is True
+    )
+
+
 def _version_entry(package_data: dict | None, version: str) -> dict | None:
     """The entry a package document has for ``version``: that version's own metadata."""
     versions = package_data.get("versions") if package_data is not None else None
@@ -330,10 +337,10 @@ def fetch_npm_dependencies(
     origin and no constraint. It is not the registry package of its name.
 
     ``complete`` is False when the dependency list could not be determined:
-    the fetch failed, one of those fields is present and is not an object, or
-    an entry has no name or no spec that is a string. Whatever could be read
-    is returned all the same. A field that is absent or ``null`` declares
-    nothing.
+    the fetch failed, the document does not name the version asked for, one
+    of those fields is present and is not an object, or an entry has no name
+    or no spec that is a string. Whatever could be read is returned all the
+    same. A field that is absent or ``null`` declares nothing.
 
     Children inherit ``parent_group``: a transitive only reachable through
     a devDep stays in the dev group so the dev → warning downgrade applies
@@ -346,7 +353,7 @@ def fetch_npm_dependencies(
     data = fetcher(_version_url(name, version), client)
     if data is None:
         return [], False
-    complete = True
+    complete = _is_version(data.get("version"), version)
     out: list[Dependency] = []
     seen: set[str] = set()
     peer_meta = object_field(data, "peerDependenciesMeta")

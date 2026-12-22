@@ -479,7 +479,7 @@ def _mock_hex(name: str, license_id: str) -> None:
         )
     )
     respx.get(f"https://hex.pm/api/packages/{name}/releases/1.0.0").mock(
-        return_value=httpx.Response(200, json={"requirements": {}})
+        return_value=httpx.Response(200, json={"version": "1.0.0", "requirements": {}})
     )
 
 

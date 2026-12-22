@@ -43,6 +43,7 @@ from licenseal.resolvers.http import (
     Fetcher,
     fetch_registry_json,
     fetch_registry_text,
+    object_field,
     quote_coordinate,
 )
 from licenseal.resolvers.version_selection import satisfies, select_version
@@ -152,6 +153,11 @@ def _resolved_version_from_entry(entry: dict) -> str:
     if isinstance(version, str) and version:
         return version
     return ""
+
+
+def _is_version(described: str, version: str) -> bool:
+    """Whether the version a document names is ``version``, in any spelling of it."""
+    return described == version or satisfies(Ecosystem.RUBY, described, f"= {version}") is True
 
 
 def _unknown(dep: Dependency, version: str = "") -> LicenseInfo:
@@ -332,26 +338,19 @@ def fetch_rubygems_dependencies(
     posture as PHP / npm / Python).
 
     ``complete`` is False when the dependency list could not be determined:
-    the fetch failed, ``dependencies`` is not an object, its ``runtime`` is
-    not a list, or an entry is not an object naming a gem and, as a string,
-    its requirements. The entries that could be read are returned all the
-    same. A ``dependencies`` or a ``runtime`` that is absent or ``null``
-    declares nothing.
+    the fetch failed, the document does not name the version asked for,
+    ``dependencies`` is not an object with a ``runtime`` list, which it is for
+    a gem without any as well, or an entry is not an object naming a gem and,
+    as a string, its requirements. The entries that could be read are returned
+    all the same.
     """
     data = fetcher(_rubygems_version_url(name, version), client)
     if not isinstance(data, dict):
         return [], False
-    deps_field = data.get("dependencies")
-    if deps_field is None:
-        return [], True
-    if not isinstance(deps_field, dict):
-        return [], False
-    runtime = deps_field.get("runtime")
-    if runtime is None:
-        return [], True
+    runtime = object_field(data, "dependencies").get("runtime")
     if not isinstance(runtime, list):
         return [], False
-    complete = True
+    complete = _is_version(_resolved_version_from_entry(data), version)
     out: list[Dependency] = []
     seen: set[str] = set()
     for entry in runtime:

@@ -39,7 +39,7 @@ import httpx
 from licenseal.analysis.spdx import read_license_array
 from licenseal.models import Dependency, DependencyGroup, Ecosystem, LicenseInfo
 from licenseal.resolvers.http import Fetcher, fetch_registry_json, quote_coordinate
-from licenseal.resolvers.version_selection import select_version
+from licenseal.resolvers.version_selection import satisfies, select_version
 
 _HEX_REGISTRY_URL = "https://hex.pm"
 
@@ -196,6 +196,13 @@ def _select_version(spec: str, data: dict) -> str:
     return select_version(Ecosystem.HEX, spec, published) or ""
 
 
+def _is_version(described: object, version: str) -> bool:
+    """Whether the version a document names is ``version``, in any spelling of it."""
+    return isinstance(described, str) and (
+        described == version or satisfies(Ecosystem.HEX, described, f"== {version}") is True
+    )
+
+
 def _unknown(dep: Dependency, version: str = "") -> LicenseInfo:
     """UNKNOWN, at the version the project pins when it pins one."""
     return LicenseInfo(
@@ -275,20 +282,18 @@ def fetch_hex_dependencies(
     deps transitively).
 
     ``complete`` is False when the dependency list could not be determined:
-    the fetch failed, ``requirements`` is not a map, one of its keys is blank,
-    or an entry's ``requirement`` is not a string. The requirements that could
-    be read are returned all the same. A ``requirements`` that is absent or
-    ``null`` declares nothing.
+    the fetch failed, the document does not name the release asked for,
+    ``requirements`` is not a map, which it is for a release without any as
+    well, one of its keys is blank, or an entry's ``requirement`` is not a
+    string. The requirements that could be read are returned all the same.
     """
     data = fetcher(_hex_release_url(name, version), client)
     if not isinstance(data, dict):
         return [], False
     requirements = data.get("requirements")
-    if requirements is None:
-        return [], True
     if not isinstance(requirements, dict):
         return [], False
-    complete = True
+    complete = _is_version(data.get("version"), version)
     out: list[Dependency] = []
     # ``requirements`` is a JSON object keyed by dependency name, so the keys
     # are already unique — no dedup pass needed (unlike the array-shaped

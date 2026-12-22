@@ -643,17 +643,17 @@ def _fetch_deps_dev_dependencies(
     The third element tells whether the graph was read in full. It was not
     when the fetch failed (a version deps.dev does not know answers 404),
     the response carries an ``error``, ``nodes`` or ``edges`` is not a list,
-    a node is not a named, versioned package, or an edge does not lead from
-    one listed node to another. What could be read is returned all the same.
-    A ``nodes`` or an ``edges`` that is absent or ``null`` lists nothing.
+    ``nodes`` is empty, a node is not a named, versioned package, or an edge
+    does not lead from one listed node to another. What could be read is
+    returned all the same. An ``edges`` that is absent or ``null`` lists
+    nothing.
     """
     data = fetcher(url, client)
     if data is None:
         return ([], [], False)
+    # A package without dependencies is a graph of one node, never of none.
     raw_nodes = data.get("nodes")
-    if raw_nodes is None:
-        raw_nodes = []
-    if not isinstance(raw_nodes, list):
+    if not isinstance(raw_nodes, list) or not raw_nodes:
         return ([], [], False)
     complete = not data.get("error")
 

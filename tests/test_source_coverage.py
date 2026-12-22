@@ -101,7 +101,7 @@ def _mock_registries() -> None:
         )
     )
     respx.get("https://hex.pm/api/packages/shared/releases/1.0.0").mock(
-        return_value=httpx.Response(200, json={"requirements": {}})
+        return_value=httpx.Response(200, json={"version": "1.0.0", "requirements": {}})
     )
     respx.get("https://cran.r-project.org/src/contrib/PACKAGES").mock(
         return_value=httpx.Response(200, text="Package: shared\nVersion: 1.0.0\nLicense: GPL-3\n")

@@ -24,7 +24,6 @@ from licenseal.resolvers.http import (
     _trim_for_cache,
     _trim_rubygems_gem,
     _trim_rubygems_version,
-    fetch_registry_json,
 )
 from licenseal.resolvers.rubygems import (
     _extract_homepage_url,
@@ -404,29 +403,6 @@ class TestFetchRubygemsDependencies:
             )
             assert complete is False
         assert children == []
-
-    @respx.mock
-    def test_no_dependencies_field(self):
-        respx.get(_rubygems_version_url("x", "1.0")).mock(
-            return_value=httpx.Response(200, json={"name": "x", "number": "1.0"})
-        )
-        with httpx.Client() as client:
-            children, complete = fetch_rubygems_dependencies("x", "1.0", client, parent_depth=0)
-            assert complete is True
-        assert children == []
-
-    @respx.mock
-    @pytest.mark.parametrize("dependencies", [{}, {"runtime": None}, {"development": []}])
-    def test_no_runtime_list_declares_nothing(self, dependencies):
-        # With and without the cache: the trim keeps the same shape.
-        respx.get(_rubygems_version_url("x", "1.0")).mock(
-            return_value=httpx.Response(200, json={"number": "1.0", "dependencies": dependencies})
-        )
-        with httpx.Client() as client:
-            for fetcher in (fetch_registry_json, RegistryCache().fetch):
-                assert fetch_rubygems_dependencies(
-                    "x", "1.0", client, parent_depth=0, fetcher=fetcher
-                ) == ([], True)
 
     @respx.mock
     def test_non_dict_dependencies(self):

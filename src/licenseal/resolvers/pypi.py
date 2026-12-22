@@ -732,10 +732,11 @@ def fetch_python_dependencies(
     constraint. It is not PyPI's package of its name.
 
     ``complete`` is False when the dependency list could not be determined:
-    the fetch failed, ``info`` or ``requires_dist`` is not of the type PyPI
-    documents, or an entry is one ``packaging`` does not parse. The entries
-    that could be read are returned all the same. A ``requires_dist`` that
-    is absent or ``null`` declares nothing.
+    the fetch failed, ``info`` does not name the release asked for,
+    ``requires_dist`` is not of the type PyPI documents, or an entry is one
+    ``packaging`` does not parse. The entries that could be read are returned
+    all the same. A ``requires_dist`` that is absent or ``null`` declares
+    nothing.
 
     ``fetcher`` defaults to a direct HTTP fetch; the walker passes a
     cache-backed fetcher so the response is reused for license resolution.
@@ -744,9 +745,10 @@ def fetch_python_dependencies(
     info = data.get("info") if data is not None else None
     if not isinstance(info, dict):
         return [], False
+    asked_for = _same_release(info.get("version"), version)
     requires = info.get("requires_dist")
     if requires is None:
-        return [], True
+        return [], asked_for
     if not isinstance(requires, list):
         return [], False
     parsed = [parse_requirement(raw) if isinstance(raw, str) else None for raw in requires]
@@ -771,4 +773,4 @@ def fetch_python_dependencies(
         for req in others
         if _marker_passes_with_extras(req.marker, extras)
     ]
-    return children, len(read) == len(parsed)
+    return children, asked_for and len(read) == len(parsed)

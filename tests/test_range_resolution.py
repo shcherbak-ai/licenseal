@@ -486,7 +486,7 @@ class TestHex:
         Its license is per package: the one of the release published last.
         """
         for version in self._PUBLISHED:
-            _json(f"{self._PACKAGE}/releases/{version}", {"requirements": {}})
+            _json(f"{self._PACKAGE}/releases/{version}", {"version": version, "requirements": {}})
         return _json(
             self._PACKAGE,
             {

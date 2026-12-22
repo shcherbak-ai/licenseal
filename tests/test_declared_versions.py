@@ -790,7 +790,7 @@ class TestOneStanzaPerReviewKey:
             )
         )
         respx.get("https://hex.pm/api/packages/real_pkg/releases/1.0.0").mock(
-            return_value=httpx.Response(200, json={"requirements": {}})
+            return_value=httpx.Response(200, json={"version": "1.0.0", "requirements": {}})
         )
         _refuse_everything_else()
 

@@ -1482,7 +1482,7 @@ class TestFetchPythonDependencies:
     def test_returns_empty_when_no_requires_dist(self):
 
         respx.get("https://pypi.org/pypi/foo/1.0.0/json").mock(
-            return_value=httpx.Response(200, json={"info": {}})
+            return_value=httpx.Response(200, json={"info": {"version": "1.0.0"}})
         )
         with httpx.Client() as client:
             assert fetch_python_dependencies("foo", "1.0.0", client, parent_depth=0) == ([], True)
@@ -1525,7 +1525,7 @@ class TestFetchPythonDependencies:
         respx.get("https://pypi.org/pypi/foo/1.0.0/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"requires_dist": ["pkg>=1.0"]}},
+                json={"info": {"version": "1.0.0", "requires_dist": ["pkg>=1.0"]}},
             )
         )
         with httpx.Client() as client:
@@ -1575,6 +1575,7 @@ class TestFetchNpmDependencies:
             return_value=httpx.Response(
                 200,
                 json={
+                    "version": "1.0.0",
                     "dependencies": {"a": "^1.0"},
                     "peerDependencies": {"b": "^2.0"},
                     "optionalDependencies": {"c": "^3.0"},
@@ -1663,6 +1664,7 @@ class TestFetchNpmDependencies:
             return_value=httpx.Response(
                 200,
                 json={
+                    "version": "1.0.0",
                     "dependencies": {
                         "string-width-cjs": "npm:string-width@^4.2.0",
                         "react-is-18": "npm:react-is@^18",
@@ -1688,7 +1690,7 @@ class TestFetchNpmDependencies:
     def _children(document: dict) -> tuple[list[tuple[str, str, str]], bool]:
         """``(name, constraint, origin)`` of each child ``pkg-a 1.0.0`` declares."""
         respx.get("https://registry.npmjs.org/pkg-a/1.0.0").mock(
-            return_value=httpx.Response(200, json=document)
+            return_value=httpx.Response(200, json={"version": "1.0.0", **document})
         )
         with httpx.Client() as client:
             deps, complete = fetch_npm_dependencies(
@@ -1824,7 +1826,7 @@ class TestFetchNpmDependencies:
         respx.get("https://registry.npmjs.org/foo/1.0.0").mock(
             return_value=httpx.Response(
                 200,
-                json={"dependencies": {"a": "^1.0", "b": "^2.0"}},
+                json={"version": "1.0.0", "dependencies": {"a": "^1.0", "b": "^2.0"}},
             )
         )
         with httpx.Client() as client:
@@ -1845,7 +1847,7 @@ class TestFetchNpmDependencies:
         respx.get("https://registry.npmjs.org/foo/1.0.0").mock(
             return_value=httpx.Response(
                 200,
-                json={"dependencies": {"a": "^1.0"}},
+                json={"version": "1.0.0", "dependencies": {"a": "^1.0"}},
             )
         )
         with httpx.Client() as client:
@@ -2197,10 +2199,9 @@ class TestFetchRustDependencies:
             assert fetch_rust_dependencies("foo", "1.0.0", client, parent_depth=0) == ([], False)
 
     @respx.mock
-    @pytest.mark.parametrize("body", [{}, {"dependencies": None}, {"dependencies": []}])
-    def test_absent_or_empty_dependencies_field_declares_nothing(self, body):
+    def test_empty_dependencies_field_declares_nothing(self):
         respx.get("https://crates.io/api/v1/crates/foo/1.0.0/dependencies").mock(
-            return_value=httpx.Response(200, json=body)
+            return_value=httpx.Response(200, json={"dependencies": []})
         )
         with httpx.Client() as client:
             assert fetch_rust_dependencies("foo", "1.0.0", client, parent_depth=0) == ([], True)
@@ -3165,7 +3166,13 @@ class TestPythonPublishedRequirements:
     def test_direct_reference_keeps_its_origin(self, reference, origin):
         respx.get("https://pypi.org/pypi/pkg-a/1.0.0/json").mock(
             return_value=httpx.Response(
-                200, json={"info": {"requires_dist": [f'fork[x] @ {reference} ; extra == "a"']}}
+                200,
+                json={
+                    "info": {
+                        "version": "1.0.0",
+                        "requires_dist": [f'fork[x] @ {reference} ; extra == "a"'],
+                    }
+                },
             )
         )
         with httpx.Client() as client:
@@ -5632,14 +5639,14 @@ class TestFetchMavenDependencies:
         assert edges == []
 
     @respx.mock
-    def test_returns_empty_when_nodes_field_missing(self):
+    def test_answer_without_nodes_leaves_the_root_unread(self):
         respx.get(
             "https://api.deps.dev/v3/systems/MAVEN/packages/"
             "com.example%3Aa/versions/1.0:dependencies"
         ).mock(return_value=httpx.Response(200, json={}))
         with httpx.Client() as client:
             nodes, edges, unread = fetch_maven_dependencies("com.example:a", "1.0", client)
-            assert unread == []
+            assert unread == [("com.example:a", "1.0")]
         assert nodes == []
         assert edges == []
 
@@ -5869,6 +5876,9 @@ class TestFetchMavenDependencies:
                 id="error-envelope",
             ),
             pytest.param(httpx.Response(200, json={"error": "no graph"}), id="error-alone"),
+            pytest.param(httpx.Response(200, json={}), id="empty-answer"),
+            pytest.param(httpx.Response(200, json={"nodes": []}), id="no-nodes"),
+            pytest.param(httpx.Response(200, json={"nodes": None}), id="null-nodes"),
             pytest.param(httpx.Response(200, json={"nodes": {"0": _SELF}}), id="nodes-not-a-list"),
             pytest.param(
                 httpx.Response(200, json={"nodes": [_SELF, "junk", _CHILD]}),
@@ -5907,8 +5917,6 @@ class TestFetchMavenDependencies:
             pytest.param({"nodes": [_SELF, _CHILD], "error": ""}, id="empty-error"),
             pytest.param({"nodes": [_SELF, _CHILD]}, id="no-error-field"),
             pytest.param({"nodes": [_SELF]}, id="no-dependencies"),
-            pytest.param({"nodes": []}, id="no-nodes"),
-            pytest.param({"nodes": None}, id="null-nodes"),
         ],
     )
     def test_graph_read_in_full_leaves_nothing_unread(self, body):

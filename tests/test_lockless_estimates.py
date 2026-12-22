@@ -433,11 +433,20 @@ class TestRegistryWalkPerEcosystem:
         _json(f"{gems}/v1/gems/ranged.json", {"version": "1.3.0"})
         _json(
             f"{gems}/v2/rubygems/ranged/versions/1.3.0.json",
-            {"dependencies": {"runtime": [{"name": "child", "requirements": ">= 0"}]}},
+            {
+                "number": "1.3.0",
+                "dependencies": {"runtime": [{"name": "child", "requirements": ">= 0"}]},
+            },
         )
         _json(f"{gems}/v1/gems/child.json", {"version": "0.5.0"})
-        _json(f"{gems}/v2/rubygems/child/versions/0.5.0.json", {"dependencies": {"runtime": []}})
-        _json(f"{gems}/v2/rubygems/exact/versions/2.0.0.json", {"dependencies": {"runtime": []}})
+        _json(
+            f"{gems}/v2/rubygems/child/versions/0.5.0.json",
+            {"number": "0.5.0", "dependencies": {"runtime": []}},
+        )
+        _json(
+            f"{gems}/v2/rubygems/exact/versions/2.0.0.json",
+            {"number": "2.0.0", "dependencies": {"runtime": []}},
+        )
 
         rows, missing = _scan(tmp_path)
         assert rows == {
@@ -462,11 +471,14 @@ class TestRegistryWalkPerEcosystem:
         _json(f"{hexpm}/ranged", {"latest_stable_version": "1.2.0"})
         _json(
             f"{hexpm}/ranged/releases/1.2.0",
-            {"requirements": {"child": {"requirement": "~> 0.1", "optional": False}}},
+            {
+                "version": "1.2.0",
+                "requirements": {"child": {"requirement": "~> 0.1", "optional": False}},
+            },
         )
         _json(f"{hexpm}/child", {"latest_stable_version": "0.1.5"})
-        _json(f"{hexpm}/child/releases/0.1.5", {"requirements": {}})
-        _json(f"{hexpm}/exact/releases/2.0.0", {"requirements": {}})
+        _json(f"{hexpm}/child/releases/0.1.5", {"version": "0.1.5", "requirements": {}})
+        _json(f"{hexpm}/exact/releases/2.0.0", {"version": "2.0.0", "requirements": {}})
 
     @respx.mock
     def test_hex_mix(self, tmp_path: Path):

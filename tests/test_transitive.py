@@ -8740,7 +8740,7 @@ class TestHexLockfileFirstPath:
             )
         )
         respx.get("https://hex.pm/api/packages/jason/releases/1.4.4").mock(
-            return_value=httpx.Response(200, json={"requirements": {}})
+            return_value=httpx.Response(200, json={"version": "1.4.4", "requirements": {}})
         )
         from licenseal.discovery import discover_all_dependencies
 

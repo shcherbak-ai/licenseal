@@ -357,9 +357,9 @@ class TestFetchHexDependencies:
             assert fetch_hex_dependencies("x", "1.0", client, parent_depth=0) == ([], False)
 
     @respx.mock
-    def test_no_requirements_field(self):
+    def test_empty_requirements_field_declares_nothing(self):
         respx.get(_hex_release_url("x", "1.0")).mock(
-            return_value=httpx.Response(200, json={"version": "1.0"})
+            return_value=httpx.Response(200, json={"version": "1.0", "requirements": {}})
         )
         with httpx.Client() as client:
             assert fetch_hex_dependencies("x", "1.0", client, parent_depth=0) == ([], True)
