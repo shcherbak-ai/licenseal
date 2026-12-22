@@ -31,6 +31,7 @@ import re
 from collections.abc import Collection
 from pathlib import Path
 
+from licenseal.discovery._read import followed_inside
 from licenseal.discovery._walk import is_walked_directory
 
 # What an origin reads when a lockfile marks a package as not coming from the
@@ -120,15 +121,17 @@ def repository_key(url: str) -> str:
     return key.rstrip("/").removesuffix(".git")
 
 
-def _location(origin: str) -> tuple[str, str] | None:
+def _location(origin: str, labels: bool) -> tuple[str, str] | None:
     """The kind of place an origin names and the place itself, or ``None``.
 
     A repository and a URL are returned as their :func:`repository_key`,
     without the revision or the hash; a path as written, with forward
     slashes. ``None`` for an origin that names no place: an unrecorded
-    source, or a lockfile's source label (``Bioconductor``).
+    source, or a lockfile's source label (``Bioconductor``). A label looks
+    like the path of a directory beside the manifest (``shared``), so
+    ``labels`` says whether the origin can be one.
     """
-    if origin == UNRECORDED or origin.isalpha():
+    if origin == UNRECORDED or (labels and origin.isalpha()):
         return None
     repository = _ANY_VCS_PREFIX_RE.match(origin)
     if repository:
@@ -144,7 +147,7 @@ def _location(origin: str) -> tuple[str, str] | None:
 
 def is_remote(origin: str) -> bool:
     """Whether an origin names a repository or a URL, as opposed to a path or no place."""
-    location = _location(origin)
+    location = _location(origin, labels=False)
     return location is not None and location[0] != "path"
 
 
@@ -201,7 +204,12 @@ def _same_path(locked: str, declared: str, declared_dir: str, locked_dir: str | 
 
 
 def same_source(
-    locked: str, declared: str, declared_dir: str = "", locked_dir: str | None = None
+    locked: str,
+    declared: str,
+    declared_dir: str = "",
+    locked_dir: str | None = None,
+    *,
+    labels: bool = False,
 ) -> bool | None:
     """Whether the origin a lockfile records and the origin a manifest declares are one source.
 
@@ -209,10 +217,11 @@ def same_source(
     names; one URL, whatever hash; or one path. ``declared_dir`` is the
     directory of the declaring manifest, relative to the scanned directory,
     and ``locked_dir`` the directory the lockfile's path is written from,
-    when that is known. ``None`` when either origin names no place that can
-    be compared.
+    when that is known. ``labels`` is set for an ecosystem whose lockfiles
+    can record a source label in place of a location (R). ``None`` when either
+    origin names no place that can be compared.
     """
-    first, second = _location(locked), _location(declared)
+    first, second = _location(locked, labels), _location(declared, labels)
     if first is None or second is None:
         return None
     (locked_kind, locked_place), (declared_kind, declared_place) = first, second
@@ -255,11 +264,11 @@ def path_origin(path: str, base_dir: Path, scan_root: Path) -> str | None:
     if is_rooted(normalized):
         return written
     try:
-        resolved = (base_dir / normalized).resolve()
         root = scan_root.resolve()
-        own = resolved.is_relative_to(root) and is_walked_directory(resolved, root)
+        directory = followed_inside(base_dir.resolve() / normalized, root)
+        own = directory is not None and is_walked_directory(directory, root)
     except (OSError, ValueError, RuntimeError):
-        # A link loop or a name the filesystem rejects: not shown to be the
-        # project's own code.
+        # Nothing there, or a name the filesystem rejects: not shown to be
+        # the project's own code.
         return written
     return None if own else written

@@ -854,6 +854,43 @@ class TestSourcesThatAreNotRepositories:
         assert _rows(data) == [("shared", "Bioconductor", "0.9.0", "UNKNOWN", "a/DESCRIPTION")]
         assert _registry_requests() == []
 
+    @respx.mock
+    @pytest.mark.parametrize("path", ["vendor", "vendor/shared"])
+    def test_path_of_letters_only_is_a_path(self, tmp_path, path):
+        # Elsewhere than in an R lockfile, ``vendor`` is a directory and no
+        # source label: the repository does not cover it.
+        poetry = '[tool.poetry]\nname = "{0}"\n[tool.poetry.dependencies]\nshared = {{ {1} }}\n'
+        _write(
+            tmp_path / "pyproject.toml",
+            poetry.format("a", 'git = "https://git.example.org/team/shared.git"'),
+        )
+        _write(
+            tmp_path / "poetry.lock",
+            """\
+            [[package]]
+            name = "shared"
+            version = "1.0"
+            [package.source]
+            type = "git"
+            url = "https://git.example.org/team/shared.git"
+            resolved_reference = "abc"
+            [metadata]
+            lock-version = "2.1"
+            """,
+        )
+        _write(tmp_path / "sub" / "pyproject.toml", poetry.format("b", f'path = "{path}"'))
+        _write(tmp_path / "sub" / path / "README.md", "")
+        _mock_registries()
+
+        _, data = _check_json(tmp_path)
+
+        locked = "git+https://git.example.org/team/shared.git@abc"
+        assert _rows(data) == [
+            ("shared", locked, "1.0", "UNKNOWN", "pyproject.toml"),
+            ("shared", path, "", "UNKNOWN", "sub/pyproject.toml"),
+        ]
+        assert _registry_requests() == []
+
 
 _REPOSITORY = "git+https://github.com/team/shared"
 
@@ -889,14 +926,20 @@ class TestSameSource:
             # A path is no repository and no URL.
             ("../shared", _REPOSITORY, False),
             ("https://dl.example.org/shared-1.0.tgz", "../shared-1.0.tgz", False),
+            # Letters only are a path like any other.
+            ("shared", _REPOSITORY, False),
+            ("shared", "other", False),
             # Nothing to compare: the origin names no place.
-            ("Bioconductor", _REPOSITORY, None),
-            (_REPOSITORY, "Bioconductor", None),
             (UNRECORDED, "../shared", None),
         ],
     )
     def test_repositories_and_urls(self, locked, declared, expected):
         assert same_source(locked, declared) is expected
+
+    def test_source_label_of_an_ecosystem_that_has_them_names_no_place(self):
+        assert same_source("Bioconductor", _REPOSITORY, labels=True) is None
+        assert same_source(_REPOSITORY, "Bioconductor", labels=True) is None
+        assert same_source("../shared", _REPOSITORY, labels=True) is False
 
     @pytest.mark.parametrize(
         ("locked", "declared", "declared_dir", "expected"),

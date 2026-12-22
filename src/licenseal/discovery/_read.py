@@ -69,6 +69,7 @@ __all__ = [
     "collect_read_diagnostics",
     "decode_lockfile_text",
     "decode_text",
+    "followed_inside",
     "is_link",
     "links_inside",
     "load_json",
@@ -180,6 +181,19 @@ def record_unexpected_type(path: Path, what: str) -> None:
     section keeps a file with many bad entries to one line.
     """
     _record(path, f"{what} has an unexpected type; ignored", is_gap=True)
+
+
+def record_unread_declaration(manifest: Path, what: str) -> None:
+    """Record that a dependency declaration in ``manifest`` cannot be read (a gap).
+
+    ``what`` names it: a requirement by its start, a computed list by the
+    option that holds it. The rest of the manifest is still read.
+    """
+    _record(
+        manifest,
+        f"{what} could not be read; the dependencies it declares may be missing",
+        is_gap=True,
+    )
 
 
 def typed_field(
@@ -477,18 +491,23 @@ _MAX_LINKS = 40
 
 
 def _link_target(link: Path) -> Path | None:
-    """Where the symbolic link ``link`` leads, or ``None`` when that is not in the scan.
+    """Where the symbolic link ``link`` leads, or ``None`` when that is not in the scan."""
+    scan_root = _SCAN_ROOT.get()
+    if scan_root is None:
+        return None
+    return followed_inside(link.parent.resolve() / link.name, scan_root.resolve())
+
+
+def followed_inside(path: Path, root: Path) -> Path | None:
+    """Where ``path`` leads once its links are followed, or ``None`` when that is not in ``root``.
 
     ``Path.resolve`` would do, but it looks at every path on the way, and one
     outside the scanned directory can be a network share or a device. So the
     links are followed here, a path component at a time, and nothing outside
-    the scanned directory is looked at.
+    ``root`` is looked at. ``path`` is absolute and ``root`` resolved. The
+    result is spelled as it is on disk. Raises ``OSError`` when there is
+    nothing at ``path``.
     """
-    scan_root = _SCAN_ROOT.get()
-    if scan_root is None:
-        return None
-    root = scan_root.resolve()
-    path = link.parent.resolve() / link.name
     for _ in range(_MAX_LINKS):
         current = Path(path.anchor)
         parts = path.parts[1:]
@@ -505,7 +524,7 @@ def _link_target(link: Path) -> Path | None:
                 path = current.parent.joinpath(target, *parts[index:])
                 break
         else:
-            return current if current.is_relative_to(root) else None
+            return current.resolve() if current.is_relative_to(root) else None
     return None
 
 

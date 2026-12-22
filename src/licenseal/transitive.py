@@ -344,6 +344,7 @@ def _same_source(
         declared.origin,
         posixpath.dirname(declared.source),
         None if written_in is None else posixpath.dirname(written_in.source),
+        labels=row.ecosystem is Ecosystem.R,
     )
 
 

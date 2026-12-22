@@ -45,7 +45,15 @@ from licenseal.review import (
     source_review_key,
 )
 from licenseal.transitive import resolve_transitive
-from tests._helpers import _check_json, _dirs, _file_diagnostics, _no_registry, _write
+from tests._helpers import (
+    _check_json,
+    _dirs,
+    _file_diagnostics,
+    _link,
+    _no_registry,
+    _record_path_io,
+    _write,
+)
 
 # What a manifest is recorded with when it declares an off-registry
 # dependency and no lockfile holds a row for it.
@@ -208,6 +216,25 @@ class TestOriginStrings:
         assert path_origin("generated", tmp_path, tmp_path) is None
         with scan_scope(tmp_path, frozenset({tmp_path.resolve()})):
             assert path_origin("kept", tmp_path, tmp_path) == "kept"
+
+    def test_path_through_a_link(self, tmp_path, monkeypatch):
+        # A link is followed to a directory the scan reads. What one that
+        # leads out of the scan names is not looked at: it can be a share.
+        project = tmp_path / "project"
+        _dirs(project, "libs/a")
+        _dirs(tmp_path, "elsewhere/a")
+        links = {
+            project / "inside": "libs",
+            project / "outside": "../elsewhere",
+            project / "share": r"\\example.invalid\share",
+            project / "circle": "circle",
+        }
+        _link(monkeypatch, links)
+        looked_at = _record_path_io(monkeypatch, "elsewhere")
+        assert path_origin("inside/a", project, project) is None
+        for written in ("outside/a", "share/a", "circle/a", "../elsewhere/a"):
+            assert path_origin(written, project, project) == written
+        assert not [path for _, path in looked_at if "elsewhere" in path or "example" in path]
 
     def test_path_outside_the_scanned_directory_is_reported_as_written(self, tmp_path):
         project = tmp_path / "project"
