@@ -18,11 +18,14 @@ RubyGems itself writes included. A name, license, or dependency that isn't
 one (a constant, an ENV read, a method call, an interpolated string) is not
 read: the name and the license count as undeclared, and a dependency is
 recorded as an analysis gap. So is a dependency added in another way than by
-these calls (``<receiver>.dependencies << dependency``).
+these calls (``<receiver>.dependencies << dependency``). When the lockfile
+beside the gemspec holds its gem, it lists what the gem requires at run time,
+and that last gap is one of a scan with the dev dependencies only.
 """
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from licenseal.discovery._read import decode_text, record_unread_declaration
@@ -36,6 +39,7 @@ from licenseal.discovery.ruby._code import (
     read_string,
     read_strings,
 )
+from licenseal.discovery.ruby.lockfiles import LOCKFILE_NAMES, locked_own_gems
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Key of a gem name in the name sets and graphs below. Gem names are compared
@@ -56,6 +60,9 @@ _ADDING_METHODS = frozenset(
     {"<<", "concat", "push", "append", "unshift", "prepend", "insert", "replace"}
 )
 _SENDING_METHODS = frozenset({"send", "__send__", "public_send"})
+
+# What a gap names when a gemspec uses one of them.
+_ADDED_IN_ANOTHER_WAY = "a dependency that no `add_dependency` call adds"
 
 
 def _extract_license_from_text(text: str) -> str:
@@ -141,7 +148,7 @@ def _parse_gemspec_text(
             continue
         if method not in _DEPENDENCY_CALLS:
             if _adds_in_another_way(code, at):
-                unread.append("a dependency that no `add_dependency` call adds")
+                unread.append(_ADDED_IN_ANOTHER_WAY)
             at += 1
             continue
         call = read_call(code, at)
@@ -171,10 +178,26 @@ def workspace_gemspec_names(
         text = decode_text(gemspec)
         if text is None:
             continue
-        # Without a readable name, the file's: ``activerecord.gemspec`` →
-        # ``activerecord``.
-        names.add(_key(_extract_name_from_text(text) or gemspec.stem))
+        names.add(_gem_key(gemspec, text))
     return frozenset(names)
+
+
+def _gem_key(gemspec: Path, text: str) -> str:
+    """Identity key of the gem a gemspec builds.
+
+    Without a readable name, the file's: ``activerecord.gemspec`` →
+    ``activerecord``.
+    """
+    return _key(_extract_name_from_text(text) or gemspec.stem)
+
+
+def _is_locked(gemspec: Path, text: str, scan_root: Path) -> bool:
+    """Whether a lockfile beside a gemspec holds its gem, with what the gem requires."""
+    return any(
+        os.path.lexists(lockfile)
+        and _gem_key(gemspec, text) in locked_own_gems(lockfile, scan_root)
+        for lockfile in map(gemspec.with_name, LOCKFILE_NAMES)
+    )
 
 
 def _walk_gemspecs(
@@ -195,11 +218,14 @@ def discover_gemspec_dependencies(
     *,
     exclude_paths: frozenset[Path] = frozenset(),
     workspace_names: frozenset[str] = frozenset(),
+    lockfiles_read: bool = True,
 ) -> tuple[list[Dependency], int]:
     """Discover deps from every ``*.gemspec`` in the tree.
 
     ``workspace_names`` filters out monorepo sibling references (the gemspecs
     of a multi-gem repo reference each other). The filter count is returned alongside.
+    ``lockfiles_read`` says whether the scan reads Gemfile.lock files. One that
+    does settles the gemspecs beside them with :func:`record_locked_gemspecs`.
     """
     out: list[Dependency] = []
     filtered = 0
@@ -212,8 +238,27 @@ def discover_gemspec_dependencies(
         out.extend(deps)
         filtered += own
         for what in unread:
-            record_unread_declaration(gemspec, what)
+            if not (
+                what == _ADDED_IN_ANOTHER_WAY
+                and lockfiles_read
+                and _is_locked(gemspec, text, project_path)
+            ):
+                record_unread_declaration(gemspec, what)
     return out, filtered
+
+
+def record_locked_gemspecs(project_path: Path, *, exclude_paths: frozenset[Path]) -> None:
+    """Record what each gemspec whose gem is locked can still hide: development dependencies.
+
+    Bundler locks those only for a ``gemspec`` call in the Gemfile.
+    """
+    for gemspec in _walk_gemspecs(project_path, exclude_paths=exclude_paths):
+        text = decode_text(gemspec) or ""
+        _, _, unread = _parse_gemspec_text(text, "")
+        if _ADDED_IN_ANOTHER_WAY in unread and _is_locked(gemspec, text, project_path):
+            record_unread_declaration(
+                gemspec, _ADDED_IN_ANOTHER_WAY, hidden="only development dependencies"
+            )
 
 
 def detect_project_license_gemspec(gemspec: Path) -> str:

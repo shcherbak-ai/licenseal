@@ -26,7 +26,10 @@ another shape, and a term with a bracket or a literal that is not closed, is
 an analysis gap; what can be read of the file is still reported.
 
 A ``rebar.config.script`` is Erlang code that computes the configuration, with
-or without a ``rebar.config`` beside it. Its presence is an analysis gap.
+or without a ``rebar.config`` beside it. Its presence is an analysis gap. rebar3
+runs it before it writes ``rebar.lock``, so a ``rebar.lock`` beside it lists the
+dependencies it adds to the default profile, and the gap is then one of a scan
+with the dev dependencies only.
 """
 
 from __future__ import annotations
@@ -35,7 +38,11 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from licenseal.discovery._origin import UNRECORDED, is_own_by_name
-from licenseal.discovery._read import decode_text, record_unread_declaration
+from licenseal.discovery._read import (
+    decode_text,
+    partly_read_files,
+    record_unread_declaration,
+)
 from licenseal.discovery._tokens import UNENDED, UNPAIRED, Code, Kind, Range
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.hex._erlang import (
@@ -45,6 +52,7 @@ from licenseal.discovery.hex._erlang import (
     source_origin,
     tuple_parts,
 )
+from licenseal.discovery.hex.rebar_lock import find_rebar_lockfiles
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Key of a package name in the name sets below (see ``Ecosystem.identity``).
@@ -52,6 +60,9 @@ _key = Ecosystem.HEX.identity
 
 # rebar3 profiles whose deps are development-only.
 _DEV_PROFILES = ("test", "dev")
+
+# What a gap names in a ``rebar.config.script``.
+_COMPUTED = "a configuration that code computes"
 
 
 def _values_for(code: Code, terms: list[Range], key: str) -> Iterator[Range]:
@@ -166,8 +177,13 @@ def discover_rebar_config_dependencies(
     *,
     exclude_paths: frozenset[Path] = frozenset(),
     workspace_names: frozenset[str] = frozenset(),
+    lockfiles_read: bool = True,
 ) -> tuple[list[Dependency], int]:
-    """Discover direct deps from every ``rebar.config`` in the tree."""
+    """Discover direct deps from every ``rebar.config`` in the tree.
+
+    ``lockfiles_read`` says whether the scan reads rebar.lock files. One that
+    does settles the scripts beside them with :func:`record_locked_scripts`.
+    """
     out: list[Dependency] = []
     filtered = 0
     for rebar_config in walk_project_files(
@@ -187,8 +203,37 @@ def discover_rebar_config_dependencies(
                 filtered += 1
                 continue
             out.append(dep)
-    for script in walk_project_files(
-        project_path, "rebar.config.script", exclude_paths=exclude_paths
-    ):
-        record_unread_declaration(script, "a configuration that code computes")
+    for script, locked in _scripts(project_path, exclude_paths):
+        if not (locked and lockfiles_read):
+            record_unread_declaration(script, _COMPUTED)
     return out, filtered
+
+
+def _scripts(project_path: Path, exclude_paths: frozenset[Path]) -> list[tuple[Path, bool]]:
+    """Every ``rebar.config.script``, with whether a ``rebar.lock`` is beside it."""
+    locks = find_rebar_lockfiles(project_path, exclude_paths=exclude_paths)
+    locked = {lockfile.parent for lockfile in locks}
+    return [
+        (script, script.parent in locked)
+        for script in walk_project_files(
+            project_path, "rebar.config.script", exclude_paths=exclude_paths
+        )
+    ]
+
+
+def record_locked_scripts(
+    project_path: Path, *, exclude_paths: frozenset[Path], include_dev: bool
+) -> None:
+    """Record what each script beside a ``rebar.lock`` can still hide, once the lockfiles are read.
+
+    That is the dependencies of its profiles, which concern a scan with the
+    dev dependencies, and any dependency when the lockfile was not read.
+    """
+    unread = {lockfile.parent for lockfile in partly_read_files("rebar.lock")}
+    for script, locked in _scripts(project_path, exclude_paths):
+        if script.parent in unread:
+            record_unread_declaration(script, _COMPUTED)
+        elif locked and include_dev:
+            record_unread_declaration(
+                script, _COMPUTED, hidden="only the dependencies of its profiles"
+            )

@@ -18,7 +18,7 @@ What licenseal reads in a Bundler project. The rules that hold for every ecosyst
 
 ## What is not read
 
-A `Gemfile` and a gemspec are Ruby code, which licenseal does not run. A dependency that is known only when the code runs (`eval_gemfile`, a `gem` call in a loop, a version in a constant) is an [analysis gap](../concepts/check-failures.md#analysis-gaps), and what can be read of it is reported. A path that starts at `__dir__` or `__FILE__` is read.
+A `Gemfile` and a gemspec are Ruby code, which licenseal does not run. A dependency that is known only when the code runs (`eval_gemfile`, a `gem` call in a loop, a version in a constant) is an [analysis gap](../concepts/check-failures.md#analysis-gaps), and what can be read of it is reported. One that a gemspec adds without `add_dependency` is a gap only with `--dev` when the `Gemfile.lock` beside it holds the gem. A path that starts at `__dir__` or `__FILE__` is read.
 
 A gemspec dependency on a gem whose gemspec is in the project is the project's own code. A `Gemfile` gem is that only with a `path` to it.
 

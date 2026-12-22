@@ -455,7 +455,9 @@ def record_unmapped_repositories(
     )
 
 
-def record_unread_declaration(manifest: Path, what: str, *, all_named: bool = False) -> None:
+def record_unread_declaration(
+    manifest: Path, what: str, *, hidden: str = "dependencies", all_named: bool = False
+) -> None:
     """Record that ``manifest`` declares dependencies in a form that is not read (a gap).
 
     The parser recognised a declaration, or code that produces some, and
@@ -463,12 +465,13 @@ def record_unread_declaration(manifest: Path, what: str, *, all_named: bool = Fa
     ``mix.exs``, a ``setup.py`` or a Makefile runs, a requirement line that
     is not a requirement. What could be read is in the report. ``what`` names
     the construct in the parser's own words; of the manifest's text it holds
-    at most a coordinate or the start of a requirement line. ``all_named``
-    says that it hides no dependency: the report has the one it is about.
+    at most a coordinate or the start of a requirement line. ``hidden`` says
+    which dependencies it can hide, when a lockfile lists the others, and
+    ``all_named`` that it hides none: the report has the one it is about.
     """
     _record(
         manifest,
-        f"holds {what}, which is not read; dependencies may be missing or incomplete",
+        f"holds {what}, which is not read; {hidden} may be missing or incomplete",
         is_gap=True,
         all_named=all_named,
     )

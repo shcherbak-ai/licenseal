@@ -303,6 +303,7 @@ def _discover_all_dependencies(
         project_path,
         exclude_paths=exclude_paths,
         workspace_names=ruby_workspace_names,
+        lockfiles_read=lockfiles_read,
     )
     deps.extend(gemspec_deps)
     gemfile_deps, gemfile_filtered = discover_gemfile_dependencies(
@@ -329,6 +330,7 @@ def _discover_all_dependencies(
         project_path,
         exclude_paths=exclude_paths,
         workspace_names=hex_workspace_names,
+        lockfiles_read=lockfiles_read,
     )
     deps.extend(rebar_deps)
     erlang_mk_deps, erlang_mk_filtered = discover_erlang_mk_dependencies(

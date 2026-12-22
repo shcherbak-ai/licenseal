@@ -77,6 +77,7 @@ from licenseal.discovery.hex.mix_lock import (
     find_mix_lockfiles,
     parse_mix_lock,
 )
+from licenseal.discovery.hex.rebar_config import record_locked_scripts
 from licenseal.discovery.hex.rebar_lock import find_rebar_lockfiles, parse_rebar_lock
 from licenseal.discovery.java.gradle_lockfile import (
     find_gradle_lockfiles,
@@ -107,7 +108,7 @@ from licenseal.discovery.r.description import workspace_r_names
 from licenseal.discovery.r.packrat import find_packrat_lockfiles, parse_packrat_lock
 from licenseal.discovery.r.renv_lock import find_renv_lockfiles, parse_renv_lock
 from licenseal.discovery.ruby.gemfile import collect_dev_direct_names
-from licenseal.discovery.ruby.gemspec import workspace_gemspec_names
+from licenseal.discovery.ruby.gemspec import record_locked_gemspecs, workspace_gemspec_names
 from licenseal.discovery.ruby.lockfiles import (
     find_gemfile_lockfiles,
     parse_gemfile_lock,
@@ -917,6 +918,8 @@ def resolve_transitive(
         locked = _settle(locked)
         out.extend(locked)
         out.extend(_walk_uncovered(Ecosystem.RUBY, locked, set()))
+        if include_dev:
+            record_locked_gemspecs(project_path, exclude_paths=exclude_paths)
         handled.add(Ecosystem.RUBY)
 
     # Hex transitive resolution. mix.lock (Elixir) carries the full edge
@@ -970,6 +973,7 @@ def resolve_transitive(
             )
 
         out.extend(_walk_uncovered(Ecosystem.HEX, locked, set(), rowless=_mix_path_dep_is_locked))
+        record_locked_scripts(project_path, exclude_paths=exclude_paths, include_dev=include_dev)
         handled.add(Ecosystem.HEX)
 
     # R / CRAN transitive resolution. renv.lock / packrat.lock give the pinned

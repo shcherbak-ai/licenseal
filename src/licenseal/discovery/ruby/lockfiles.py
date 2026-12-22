@@ -61,6 +61,7 @@ from two sources has a row for each.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from licenseal._graph import compute_direct_ancestors
@@ -72,6 +73,9 @@ from licenseal.models import Dependency, DependencyGroup, Ecosystem
 # Key of a gem name in the name sets and graphs below. Gem names are compared
 # as written: two that differ only in case are two gems.
 _key = Ecosystem.RUBY.identity
+
+# Bundler's lockfile, and its name beside a ``gems.rb``.
+LOCKFILE_NAMES = ("Gemfile.lock", "gems.locked")
 
 # RubyGems platform suffixes we recognize on lockfile spec lines. The
 # Bundler regex strips ``-platform`` from ``version-platform`` so a spec
@@ -93,7 +97,7 @@ def find_gemfile_lockfiles(
     """
     return walk_project_files_matching(
         project_path,
-        lambda name: name in ("Gemfile.lock", "gems.locked"),
+        LOCKFILE_NAMES.__contains__,
         exclude_paths=exclude_paths,
     )
 
@@ -151,46 +155,33 @@ def _section_origin(
     return url_origin(remote)
 
 
-def parse_gemfile_lock(
-    path: Path,
-    *,
-    direct_names: set[str],
-    dev_direct_names: set[str],
-    include_dev: bool,
-    scan_root: Path | None = None,
-) -> list[Dependency]:
-    """Parse ``Gemfile.lock`` into a list of Dependencies.
-
-    ``direct_names`` is the set of gem names (identity keys) declared at the
-    top level of any Gemfile in the project. Used to mark entries as
-    depth=0 vs depth=1 and as roots for direct-ancestor attribution. The
-    lockfile's own DEPENDENCIES are added to it: a Gemfile is code, and can
-    declare a gem in a form that is not read.
-
-    ``dev_direct_names`` is the subset of ``direct_names``
-    declared only in dev groups (``:development``, ``:test``). Used to
-    attribute group via reverse-BFS through the edge graph.
-
-    With ``include_dev=False``, DEV-attributed entries are filtered out
-    (mirrors the PHP / Python posture).
-
-    ``scan_root`` is the scanned directory, the lockfile's own directory when
-    omitted. A PATH spec that the scan reads gets no row.
-    """
-    text = decode_lockfile_text(path)
-    if text is None:
-        return []
-    scan_root = scan_root or path.parent
+@dataclass
+class _Lock:
+    """What the lines of a lockfile hold."""
 
     # The specs: (name, version, origin), each once. The origin is empty for
     # a registry gem and None for a PATH spec of this project.
-    specs: dict[tuple[str, str, str | None], None] = {}
-    # Edges: name key -> set of child name keys.
-    edges: dict[str, set[str]] = {}
+    specs: dict[tuple[str, str, str | None], None] = field(default_factory=dict)
+    # Name key -> set of child name keys.
+    edges: dict[str, set[str]] = field(default_factory=dict)
+    # Name keys of the gems under DEPENDENCIES.
+    listed: set[str] = field(default_factory=set)
+
+    @property
+    def own(self) -> set[str]:
+        """Name keys of the project's own gems."""
+        return {_key(name) for name, _version, origin in self.specs if origin is None}
+
+
+def _read_lock(path: Path, scan_root: Path) -> _Lock:
+    """Read the lines of a lockfile; one that cannot be used holds nothing."""
+    lock = _Lock()
+    text = decode_lockfile_text(path)
+    if text is None:
+        return lock
 
     section: str = ""
     options: dict[str, str] = {}
-    listed: set[str] = set()  # name keys of the gems under DEPENDENCIES
     in_specs = False
     current_spec: str | None = None  # name key of the most recent 4-space spec
     # Lines where the lockfile names a gem: inside a ``specs:`` block, or
@@ -233,36 +224,72 @@ def parse_gemfile_lock(
                 if not name:
                     continue
                 origin = _section_origin(section, options, path.parent, scan_root)
-                specs[name, version, origin] = None
+                lock.specs[name, version, origin] = None
                 current_spec = _key(name)
-                edges.setdefault(current_spec, set())
+                lock.edges.setdefault(current_spec, set())
             elif indent == 6 and current_spec is not None:
                 # ``<child> (<constraint>)`` — edge from current_spec.
                 child_name = _parse_dep_line(content)
                 # pragma: no branch - 6-space lines always carry a name
                 if child_name:  # pragma: no branch
-                    edges[current_spec].add(_key(child_name))
+                    lock.edges[current_spec].add(_key(child_name))
             continue
 
         # ``DEPENDENCIES`` section: each line is ``name`` or
         # ``name (constraint)``, optional trailing ``!``.
         if section == "DEPENDENCIES":
             entries += 1
-            listed.add(_key(_parse_dep_line(line)))
+            lock.listed.add(_key(_parse_dep_line(line)))
 
         # Other sections (PLATFORMS / RUBY VERSION / BUNDLED WITH / CHECKSUMS)
         # are informational — no per-line action needed.
 
-    record_unread_entries(path, entries, len(specs))
+    record_unread_entries(path, entries, len(lock.specs))
+    return lock
+
+
+def locked_own_gems(path: Path, scan_root: Path) -> set[str]:
+    """Identity keys of the project's own gems that a lockfile holds, with what they require."""
+    return _read_lock(path, scan_root).own
+
+
+def parse_gemfile_lock(
+    path: Path,
+    *,
+    direct_names: set[str],
+    dev_direct_names: set[str],
+    include_dev: bool,
+    scan_root: Path | None = None,
+) -> list[Dependency]:
+    """Parse ``Gemfile.lock`` into a list of Dependencies.
+
+    ``direct_names`` is the set of gem names (identity keys) declared at the
+    top level of any Gemfile in the project. Used to mark entries as
+    depth=0 vs depth=1 and as roots for direct-ancestor attribution. The
+    lockfile's own DEPENDENCIES are added to it: a Gemfile is code, and can
+    declare a gem in a form that is not read.
+
+    ``dev_direct_names`` is the subset of ``direct_names``
+    declared only in dev groups (``:development``, ``:test``). Used to
+    attribute group via reverse-BFS through the edge graph.
+
+    With ``include_dev=False``, DEV-attributed entries are filtered out
+    (mirrors the PHP / Python posture).
+
+    ``scan_root`` is the scanned directory, the lockfile's own directory when
+    omitted. A PATH spec that the scan reads gets no row.
+    """
+    lock = _read_lock(path, scan_root or path.parent)
+    specs, edges = lock.specs, lock.edges
     if not specs:
         return []
 
     # What the project's own gems require is in their gemspecs, which are code
     # and can declare it in a form that is not read. The lockfile lists it: it
     # is a production dependency of the project, whatever else needs it.
-    own = {_key(name) for name, _version, origin in specs if origin is None}
+    own = lock.own
     own_requirements = {child for name in own for child in edges[name]}
-    direct_names = direct_names | (listed - own) | own_requirements
+    direct_names = direct_names | (lock.listed - own) | own_requirements
     dev_direct_names = dev_direct_names - own_requirements
 
     # Attribute group via reverse-BFS. PROD roots first (a dep reachable

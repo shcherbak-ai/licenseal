@@ -1628,3 +1628,152 @@ class TestCheckCommand:
         assert data["diagnostics"] == [
             {"path": lockfile, "reason": _NEWER, "severity": "recovered"}
         ]
+
+
+class TestGapThatALockfileSettlesForProduction:
+    """Code beside a lockfile that lists every production dependency the code adds.
+
+    Only what the lockfile does not list can be missing, which concerns a
+    scan with the dev dependencies.
+    """
+
+    _HOLDS = "holds {}, which is not read; {} may be missing or incomplete"
+    _SCRIPT = _HOLDS.format("a configuration that code computes", "dependencies")
+    _PROFILES = _HOLDS.format(
+        "a configuration that code computes", "only the dependencies of its profiles"
+    )
+    _WRITE = "a dependency that no `add_dependency` call adds"
+    _GEMSPEC = _HOLDS.format(_WRITE, "dependencies")
+    _DEVELOPMENT = _HOLDS.format(_WRITE, "only development dependencies")
+    # Another gap of a gemspec, which stays as it is.
+    _COMPUTED_NAME = _HOLDS.format(
+        "a dependency whose name is not a string literal", "dependencies"
+    )
+
+    _GEM_LOCK = """\
+        PATH
+          remote: .
+          specs:
+            acme (0.1.0)
+              rack (~> 2.0)
+
+        GEM
+          remote: https://rubygems.org/
+          specs:
+            rack (2.2.8)
+
+        DEPENDENCIES
+          acme!
+        """
+
+    @staticmethod
+    def _script(tmp_path: Path, lock: str = _REBAR_LOCK, *, below: str = "") -> Path:
+        _write(tmp_path / "rebar.lock", lock)
+        return _write(tmp_path / below / "rebar.config.script", "[{deps, [ranch]} | CONFIG].\n")
+
+    @staticmethod
+    def _gemspec(tmp_path: Path, name: str = 's.name = "acme"') -> Path:
+        body = f"{name}\ns.dependencies.concat SHARED\ns.add_dependency NAME\n"
+        return _write(tmp_path / "acme.gemspec", f"Gem::Specification.new do |s|\n{body}end\n")
+
+    @pytest.mark.parametrize("include_dev", [False, True])
+    def test_script_beside_a_rebar_lock(self, tmp_path: Path, include_dev):
+        script = self._script(tmp_path)
+        rows, diags = _resolve(tmp_path, include_dev=include_dev)
+        assert rows == TestRebarLock._PINNED
+        assert _gaps(diags) == ({(script, self._PROFILES)} if include_dev else set())
+
+    @pytest.mark.parametrize("include_dev", [False, True])
+    def test_script_beside_a_rebar_lock_that_is_not_read(self, tmp_path: Path, include_dev):
+        script = self._script(tmp_path, _REBAR_LOCK[:40])
+        rows, diags = _resolve(tmp_path, include_dev=include_dev)
+        assert rows == set()
+        assert _gaps(diags) == {
+            (tmp_path / "rebar.lock", "is not valid Erlang; skipped"),
+            (script, self._SCRIPT),
+        }
+
+    def test_script_in_another_directory_than_the_rebar_lock(self, tmp_path: Path):
+        script = self._script(tmp_path, below="apps/one")
+        _, diags = _resolve(tmp_path, include_dev=False)
+        assert _gaps(diags) == {(script, self._SCRIPT)}
+
+    @respx.mock
+    def test_script_in_the_report(self, tmp_path: Path):
+        self._script(tmp_path)
+        _write(tmp_path / "rebar.config", '{deps, [{cowlib, "2.12.1"}]}.\n')
+        _mock_hex("cowlib", "2.12.1")
+        _mock_hex("ranch", "1.8.0")
+
+        result, data = _check_json(tmp_path, "--no-dev")
+        assert (result.exit_code, data["diagnostics"]) == (0, [])
+
+        # Without the transitive step no lockfile is read, in either mode.
+        for flags, reason in (
+            (["--dev"], self._PROFILES),
+            (["--no-dev", "--no-transitive"], self._SCRIPT),
+            (["--dev", "--no-transitive"], self._SCRIPT),
+        ):
+            result, data = _check_json(tmp_path, *flags)
+            assert result.exit_code == 1
+            assert data["diagnostics"] == [
+                {"path": "rebar.config.script", "reason": reason, "severity": "gap"}
+            ]
+
+    @pytest.mark.parametrize("lockfile", ["Gemfile.lock", "gems.locked"])
+    @pytest.mark.parametrize("name", ['s.name = "acme"', "s.name = NAME"])
+    @pytest.mark.parametrize("include_dev", [False, True])
+    def test_gemspec_whose_gem_is_locked(self, tmp_path: Path, include_dev, name, lockfile):
+        gemspec = self._gemspec(tmp_path, name)
+        _write(tmp_path / lockfile, textwrap.dedent(self._GEM_LOCK))
+        rows, diags = _resolve(tmp_path, include_dev=include_dev)
+        assert rows == {("rack", "==2.2.8", PROD)}
+        settled = {(gemspec, self._DEVELOPMENT)} if include_dev else set()
+        assert _gaps(diags) == {(gemspec, self._COMPUTED_NAME), *settled}
+
+    @pytest.mark.parametrize("include_dev", [False, True])
+    @pytest.mark.parametrize(
+        ("old", "new", "gap"),
+        [
+            ("acme", "other", set()),
+            # The published gem of that name, not the one of this project.
+            ("PATH\n  remote: .\n", "GEM\n  remote: https://rubygems.org/\n", set()),
+            ("GEM\n", "<<<<<<< HEAD\nGEM\n", {_CONFLICT}),
+        ],
+        ids=["another-gem", "registry-gem", "conflict"],
+    )
+    def test_gemspec_whose_gem_is_not_locked(self, tmp_path: Path, old, new, gap, include_dev):
+        gemspec = self._gemspec(tmp_path)
+        lock = _write(
+            tmp_path / "Gemfile.lock", textwrap.dedent(self._GEM_LOCK).replace(old, new, 2)
+        )
+        _, diags = _resolve(tmp_path, include_dev=include_dev)
+        assert _gaps(diags) == {
+            (gemspec, self._GEMSPEC),
+            (gemspec, self._COMPUTED_NAME),
+            *((lock, reason) for reason in gap),
+        }
+
+    @pytest.mark.parametrize("mode", ["--no-dev", "--dev"])
+    def test_gemspec_without_the_transitive_step(self, tmp_path: Path, mode):
+        self._gemspec(tmp_path)
+        _write(tmp_path / "Gemfile.lock", textwrap.dedent(self._GEM_LOCK))
+        _, data = _check_json(tmp_path, mode, "--no-transitive")
+        assert {diag["reason"] for diag in data["diagnostics"]} == {
+            self._GEMSPEC,
+            self._COMPUTED_NAME,
+        }
+
+    @pytest.mark.parametrize("include_dev", [False, True])
+    def test_mix_lock_does_not_tell_what_is_production(self, tmp_path: Path, include_dev):
+        # It lists the packages of every environment and says of none whether
+        # production needs it: the gap stays in both modes.
+        mix_exs = _write(
+            tmp_path / "mix.exs",
+            "defmodule A.MixProject do\n  use Shared.MixProject, app: :a\nend\n",
+        )
+        _write(tmp_path / "mix.lock", _MIX_LOCK)
+        rows, diags = _resolve(tmp_path, include_dev=include_dev)
+        assert rows == TestMixLock._PINNED
+        reason = self._HOLDS.format("a project that another module defines", "dependencies")
+        assert _gaps(diags) == {(mix_exs, reason)}
