@@ -37,7 +37,7 @@ A path dependency that points into a skipped or excluded directory is reported a
 
 ## Lockfiles are read wherever they are found
 
-A lockfile is read wherever it is found in the scanned tree, with or without a manifest beside it. A sample or test-data lockfile outside the skipped directories therefore adds its packages to the report; exclude its directory with `--exclude-dirs`. Two npm exceptions: a lockfile under a directory named `test` or `tests` is not read, and when one directory holds several npm lockfiles only the first of `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock` is read.
+A lockfile is read wherever it is found in the scanned tree, with or without a manifest beside it. A sample or test-data lockfile outside the skipped directories therefore adds its packages to the report; exclude its directory with `--exclude-dirs`. Two exceptions: an npm lockfile under a directory named `test` or `tests` is not read, and when one directory holds several npm or several Python lockfiles only the first of `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, or of `uv.lock`, `poetry.lock`, `Pipfile.lock`, is read.
 
 ## Monorepos
 

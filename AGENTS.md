@@ -186,7 +186,7 @@ A direct dependency must resolve to one version in both modes: the registry walk
 
 **Lockfiles.**
 
-- A lockfile is parsed whenever it exists, with the two npm exceptions `find_npm_lockfiles` makes. `resolve_transitive` gates each lockfile branch on the lockfile being found, never on discovery having produced a direct dep for that ecosystem.
+- A lockfile is parsed whenever it exists, with the two exceptions `find_npm_lockfiles` makes and the one of `find_python_lockfiles` (one lockfile per directory). `resolve_transitive` gates each lockfile branch on the lockfile being found, never on discovery having produced a direct dep for that ecosystem.
 - When none of a lockfile's packages is a discovered direct dep, the parser keeps every package as `prod` with no ancestors instead of dropping the whole file as orphans (a format with its own dev/prod split keeps it).
 - A lockfile's entry for one of the project's own packages is never a row. In the Hex, Ruby, and R branches, and in their manifest parsers, a dependency that names a registry, a repository, or a URL is not one, whatever packages the project holds: never drop it for its name (`_origin.is_own_by_name`). A name alone decides only where nothing else is stated: in a gemspec, a `DESCRIPTION` without a remote for the package, an edge of the CRAN index, and an erlang.mk dependency without a `dep_` line.
 
