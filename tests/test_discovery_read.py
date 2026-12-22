@@ -8,6 +8,7 @@ import pytest
 
 from licenseal.discovery._read import (
     ReadDiagnostic,
+    check_lockfile_version,
     collect_read_diagnostics,
     decode_text,
     load_json,
@@ -347,6 +348,62 @@ class TestStructuredLoaders:
             assert loader(p) is None
         assert len(diags) == 1 and diags[0].is_gap
         assert diags[0].reason == f"is not valid {fmt}; skipped"
+
+    @pytest.mark.parametrize(
+        ("loader", "document", "fmt"),
+        [
+            pytest.param(load_json, '{"a": ' + "9" * 4301 + "}", "JSON", id="json-long-integer"),
+            pytest.param(load_toml, "a = " + "9" * 4301, "TOML", id="toml-long-integer"),
+            pytest.param(load_toml, "a = 2001-99-99", "TOML", id="toml-date"),
+            pytest.param(load_yaml, "a: " + "9" * 4301, "YAML", id="yaml-long-integer"),
+            pytest.param(load_yaml, "a: 2001-99-99", "YAML", id="yaml-date"),
+            pytest.param(load_yaml, "a: 2001-01-01 99:99:99", "YAML", id="yaml-time"),
+            pytest.param(load_yaml, "a: 2001-01-01T00:00:00+99:99", "YAML", id="yaml-offset"),
+            pytest.param(load_yaml, "a: 1" + ":0" * 200 + ".0", "YAML", id="yaml-base-60-float"),
+            pytest.param(load_yaml, 'a: "\\UFFFFFFFF"', "YAML", id="yaml-escape"),
+            pytest.param(
+                load_yaml, "%YAML 1." + "9" * 4301 + "\n---\na: b", "YAML", id="yaml-directive"
+            ),
+            # A tag forces a scalar into a constructor that was written for the
+            # scalars the resolver would have sent it.
+            pytest.param(load_yaml, "a: !!int x", "YAML", id="yaml-tagged-integer"),
+            pytest.param(load_yaml, "a: !!int ''", "YAML", id="yaml-empty-integer"),
+            pytest.param(load_yaml, "a: !!bool x", "YAML", id="yaml-tagged-boolean"),
+            pytest.param(load_yaml, "a: !!timestamp x", "YAML", id="yaml-tagged-timestamp"),
+        ],
+    )
+    def test_value_the_parser_cannot_convert_is_gap(self, tmp_path: Path, loader, document, fmt):
+        # The document is well-formed; converting one value in it raises
+        # something other than the parser's own error.
+        p = tmp_path / "manifest"
+        p.write_text(document + "\n", encoding="utf-8", newline="\n")
+        with collect_read_diagnostics() as diags:
+            assert loader(p) is None
+        assert [(d.path, d.reason, d.is_gap) for d in diags] == [
+            (p, f"is not valid {fmt}; skipped", True)
+        ]
+
+    @pytest.mark.parametrize(
+        ("name", "loader", "document"),
+        [
+            ("uv.lock", load_toml, "version = 0x" + "f" * 5000),
+            ("pnpm-lock.yaml", load_yaml, "version: 0x" + "f" * 5000),
+        ],
+    )
+    def test_version_too_long_to_print_is_unknown(self, tmp_path: Path, name, loader, document):
+        # A hexadecimal integer has no digit limit when it is read, and one
+        # when it is written out in decimal.
+        p = tmp_path / name
+        p.write_text(document + "\n", encoding="utf-8", newline="\n")
+        data = loader(p)
+        with collect_read_diagnostics() as diags:
+            assert check_lockfile_version(p, data["version"], frozenset({1})) is True
+        assert [(d.reason, d.is_gap) for d in diags] == [
+            (
+                "declares a lockfile version the parser does not know; read on a best-effort basis",
+                False,
+            )
+        ]
 
     def test_load_yaml_ok(self, tmp_path: Path):
         p = tmp_path / "f.yaml"

@@ -11,8 +11,8 @@ loaders here BOM-detect, fall back to latin-1 for text, and hand XML raw bytes
 to its encoding-aware parser. TOML is the exception to the fallback: its
 specification requires UTF-8, so a TOML file that is not valid UTF-8 is not
 valid TOML and is a gap. Nothing here raises on file content: bytes that
-can't be decoded, and documents nested too deeply to parse, are recorded as
-gaps like any other parse failure.
+can't be decoded, documents nested too deeply to parse, and values the parser
+can't convert are recorded as gaps like any other parse failure.
 
 **2. Surface gaps, never silently.** For a license scanner a silent skip is the
 worst error class: "0 problems" then means *either* "nothing wrong" *or* "I
@@ -61,6 +61,7 @@ from typing import Any, TypeVar, cast
 import yaml
 
 __all__ = [
+    "YAML_CONTENT_ERRORS",
     "ReadDiagnostic",
     "check_lockfile_version",
     "collect_read_diagnostics",
@@ -234,7 +235,13 @@ def check_lockfile_version(
     """
     if declared is None:
         return True
-    match = _VERSION_MAJOR_RE.match(str(declared))
+    try:
+        written = str(declared)
+    except (ValueError, RecursionError):
+        # An integer with more digits than the interpreter will write out (a
+        # hexadecimal one is read whatever its length), or a nested value.
+        written = ""
+    match = _VERSION_MAJOR_RE.match(written)
     major = int(match.group(1)) if match else None
     if major in known:
         return True
@@ -549,12 +556,27 @@ def read_xml_bytes(path: Path) -> bytes | None:
     return read_bytes(path)
 
 
+# What ``yaml.safe_load`` raises on file content. Its constructors convert a
+# scalar with ``int``, ``float``, ``chr``, ``datetime``, or a table lookup, and
+# let what those raise on a value they cannot convert (a date in month 99, an
+# integer past the interpreter's digit limit, ``!!bool x``) through as it is.
+YAML_CONTENT_ERRORS = (
+    yaml.YAMLError,
+    ValueError,
+    OverflowError,
+    LookupError,
+    AttributeError,
+    RecursionError,
+)
+
+
 def load_json(path: Path) -> Any | None:
     """Read + parse a JSON manifest, recording a read or parse failure as a gap.
 
     Decoding goes through :func:`decode_text` (BOM-aware, latin-1 safety net),
     so a stray byte can't drop an otherwise-valid lockfile. A document nested
-    past the interpreter's recursion limit is a parse failure like any other.
+    past the interpreter's recursion limit, and one with an integer past its
+    digit limit, are parse failures like any other.
     """
     raw = decode_text(path)
     if raw is None:
@@ -580,7 +602,7 @@ def load_toml(path: Path) -> dict[str, Any] | None:
         return None
     try:
         return tomllib.loads(raw)
-    except (tomllib.TOMLDecodeError, RecursionError):
+    except (ValueError, RecursionError):  # TOMLDecodeError is a ValueError subclass
         record_parse_failure(path, "TOML")
         return None
 
@@ -592,6 +614,6 @@ def load_yaml(path: Path) -> Any | None:
         return None
     try:
         return yaml.safe_load(raw)
-    except (yaml.YAMLError, RecursionError):
+    except YAML_CONTENT_ERRORS:
         record_parse_failure(path, "YAML")
         return None
