@@ -304,29 +304,32 @@ def _go_proxy_requests(tmp_path, module: str, version: str) -> list[str]:
 
 
 class TestGoModulePathInTheUrl:
-    """A module path keeps the ``/`` between its elements; each element is encoded."""
+    """Go downloads nothing under a path that is not a module path, and nothing is asked."""
 
     @respx.mock
     @pytest.mark.parametrize(
-        ("module", "requested"),
+        "module",
         [
-            (
-                "example.com/victim?x=1",
-                ["proxy.golang.org/example.com/victim%3Fx%3D1/@v/v1.0.0.mod"],
-            ),
-            (
-                "example.com/victim#frag",
-                ["proxy.golang.org/example.com/victim%23frag/@v/v1.0.0.mod"],
-            ),
-            (
-                "example.com/%2e%2e/other",
-                ["proxy.golang.org/example.com/%252e%252e/other/@v/v1.0.0.mod"],
-            ),
-            ("example.com/victim/../other", []),
+            "example.com/victim?x=1",
+            "example.com/victim#frag",
+            "example.com/%2e%2e/other",
+            "example.com/victim/../other",
+            "victim/other",
         ],
     )
-    def test_module_path(self, tmp_path, module, requested):
-        assert _go_proxy_requests(tmp_path, module, "v1.0.0") == requested
+    def test_malformed_module_path(self, tmp_path, module):
+        assert _go_proxy_requests(tmp_path, module, "v1.0.0") == []
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("version", "requested"),
+        [
+            ("v1.0.0?x=1", ["proxy.golang.org/example.com/lib/@v/v1.0.0%3Fx%3D1.mod"]),
+            ("v1.0.0/../v2", []),
+        ],
+    )
+    def test_version(self, tmp_path, version, requested):
+        assert _go_proxy_requests(tmp_path, "example.com/lib", version) == requested
 
 
 # A well-formed coordinate, the call that looks it up, and the request made.

@@ -65,7 +65,6 @@ from licenseal.discovery.go.go_mod import (
     apply_replaces,
     lists_all_requirements,
     read_go_workspace,
-    work_replaces_for,
 )
 from licenseal.discovery.go.lockfile import find_go_lockfiles, parse_go_sum_entries
 from licenseal.discovery.hex.erlang_mk import workspace_hex_names
@@ -1163,14 +1162,13 @@ def _record_unlisted_go_requirements(
     :func:`read_go_workspace`).
     """
     for go_mod in walk_project_files(project_path, "go.mod", exclude_paths=exclude_paths):
-        text = decode_text(go_mod)
-        if text is None or lists_all_requirements(text):
+        parsed = _parse_go_mod(decode_text(go_mod) or "")
+        if lists_all_requirements(parsed):
             continue
-        requires, replaces, _ = _parse_go_mod(text)
         unlocked = [
             requirement
             for requirement in apply_replaces(
-                requires, replaces, work_replaces_for(go_mod, work_replaces)
+                parsed.requires, parsed.replaces, work_replaces.get(go_mod, {})
             )
             if requirement[0] not in workspace_local and requirement not in locked
         ]
@@ -2326,8 +2324,7 @@ def _fetch_go_edge_graph(
         # The ``replace`` directives of this go.mod are not applied: Go honours
         # them only in the main module, so the module's requirements are its
         # edges as written.
-        requires, _replaces, _tools = _parse_go_mod(text)
-        return {_go_key(req_path) for req_path, _ in requires}
+        return {_go_key(req_path) for req_path, _ in _parse_go_mod(text).requires}
 
     # Carry the caller's context into the go.mod-fetch workers (see
     # licenseal._concurrency): a bare pool fetches in an empty context.

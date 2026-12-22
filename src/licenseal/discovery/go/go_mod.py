@@ -1,7 +1,7 @@
 """Parse ``go.mod`` files into direct Dependency entries.
 
-Go modules declare their direct deps in ``go.mod``'s ``require`` block(s).
-The format is line-based, lightly structured:
+Go modules declare their direct deps in ``go.mod``'s ``require`` directives.
+The file is read by its grammar (:func:`_directives`), a line at a time:
 
     module example.com/myproject
 
@@ -37,8 +37,9 @@ a real dependency the project ships. It is NOT a dev marker.
 The ``tool`` directive (Go 1.24+) IS the dev marker: it lists *import paths*
 of developer tools used at build / test time but not bundled into the main
 binary. Each tool import path is a sub-path of a module path that also
-appears in ``require``; we match each tool entry to its module by
-longest-prefix lookup and mark that direct dep as ``DependencyGroup.DEV``.
+appears in ``require``, or of one of the project's own modules; we match each
+tool entry to its module by longest-prefix lookup and mark that direct dep as
+``DependencyGroup.DEV``.
 
 ``replace`` directives rewrite a module reference, in the single-line and the
 ``replace ( ... )`` block form. A ``replace`` to another module/version is
@@ -64,22 +65,24 @@ resolver wouldn't see it anyway (it's not in ``require``); ignored here.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+from collections.abc import Collection, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from licenseal.discovery._origin import path_origin
-from licenseal.discovery._read import decode_text, rejected_path_reference
+from licenseal.discovery._read import (
+    decode_text,
+    followed_inside,
+    record_unfollowed_reference,
+    record_unread_declaration,
+    rejected_path_reference,
+)
 from licenseal.discovery._walk import walk_project_files
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
-
-_REQUIRE_LINE_RE = re.compile(r"^\s*(?P<path>\S+)\s+(?P<version>\S+)(?:\s*//\s*indirect\b)?\s*$")
-_REPLACE_SPEC_RE = re.compile(
-    r"^\s*(?P<old>\S+)(?:\s+(?P<old_version>\S+))?"
-    r"\s*=>\s*"
-    r"(?P<new>\S+)(?:\s+(?P<new_version>\S+))?"
-    r"\s*$"
-)
-_TOOL_LINE_RE = re.compile(r"^\s*(?P<path>\S+)\s*$")
 
 # ``(old_path, old_version)`` → ``(new_path, new_version)``; ``new_version`` is
 # ``None`` for a local-path replacement, where ``new_path`` is that path.
@@ -87,159 +90,185 @@ _TOOL_LINE_RE = re.compile(r"^\s*(?P<path>\S+)\s*$")
 # every version of the module.
 _Replaces = dict[tuple[str, str | None], tuple[str, str | None]]
 
-# The ``replace`` directives of ``go.work``, keyed by the resolved ``go.mod`` of
-# each module they apply to.
+# The ``replace`` directives of ``go.work``, keyed by the ``go.mod`` of each
+# module they apply to, as the directory walk spells it.
 WorkReplaces = dict[Path, _Replaces]
 
+# What comes next on a line, by the lexical rules of the Go modules reference: a
+# token, a comment, or the end. A token is an interpreted or a raw string, a
+# punctuation mark, or a run of other characters, which a comment ends. A quote
+# that nothing closes starts such a run, and :func:`_value` refuses it. The
+# possessive quantifiers keep the scan linear in the length of the line.
+_LEXEME_RE = re.compile(
+    r"[ \t\r]*+(?://.*|$|"
+    r'(?P<token>"(?:[^"\\]|\\.)*+"|`[^`]*+`|[()\[\]{},]|(?:(?!//)[^\s()\[\]{},])++))'
+)
 
-def _record_replace(spec: str, replaces: _Replaces) -> None:
-    """Add one ``old [version] => new [version]`` spec to ``replaces``.
+# The directives read here. The others (``exclude``, ``retract``, ``toolchain``,
+# one of a later Go version) name no dependency.
+_DIRECTIVES = frozenset({"module", "go", "require", "replace", "tool", "use"})
 
-    A spec that does not have that shape is skipped.
+# What the path of a directory starts with, on any system. After ``=>`` it tells
+# a directory from a module.
+_DIRECTORY_RE = re.compile(r"\.{1,2}(?:$|[/\\])|[/\\]|[A-Za-z]:")
+
+# The first element of a module path, a host name, and each of its elements.
+_HOST_RE = re.compile(r"[a-z0-9][a-z0-9.-]*")
+_PATH_ELEMENT_RE = re.compile(r"[A-Za-z0-9._~-]+")
+
+
+def is_module_path(path: str) -> bool:
+    """Whether ``path`` can name a published module, by the rules of the Go modules reference.
+
+    Go downloads nothing under any other path, so no registry is asked about one.
     """
-    m = _REPLACE_SPEC_RE.match(spec)
-    if not m:
-        return
-    # A replacement with no version is a local path (``=> ../some-dir``).
-    replaces[m.group("old"), m.group("old_version")] = (m.group("new"), m.group("new_version"))
+    elements = path.split("/")
+    return (
+        "." in elements[0]
+        and _HOST_RE.fullmatch(elements[0]) is not None
+        and all(
+            _PATH_ELEMENT_RE.fullmatch(element) and element.strip(".") == element
+            for element in elements
+        )
+    )
 
 
-def _parse_go_mod(
-    text: str,
-) -> tuple[list[tuple[str, str]], _Replaces, list[str]]:
-    """Return (requires, replaces, tools).
+@dataclass
+class GoMod:
+    """What a ``go.mod`` or a ``go.work`` declares.
 
-    ``requires`` is a list of ``(module_path, version)`` from all ``require``
-    blocks (both bracketed and single-line). The ``// indirect`` marker is
-    preserved as part of the line scan but discarded — we don't surface it
-    on ``Dependency`` (Go's PROD/DEV distinction comes from the ``tool``
-    directive, not from ``indirect``).
-
-    ``replaces`` maps ``(old_path, old_version)`` → ``(new_path,
-    new_version)``, from both single-line directives and ``replace ( ... )``
-    blocks. ``new_version`` is ``None`` for a local-path replacement, whose
-    ``new_path`` is the path. ``old_version`` is ``None`` for a directive
-    without one, which covers every version.
-
-    ``tools`` is a list of import paths from any ``tool`` block(s) — used
-    by the discovery layer to mark the corresponding require'd modules as
-    ``DependencyGroup.DEV``.
+    ``requires`` holds ``(module_path, version)`` pairs; an ``// indirect``
+    comment on one is no different from any other comment. ``replaces`` maps
+    ``(old_path, old_version)`` → ``(new_path, new_version)``, see
+    :data:`_Replaces`. ``tools`` holds import paths and ``uses`` the
+    directories of a ``go.work``. ``unread`` names the lines that could not be
+    read, for :func:`record_unread_declaration`.
     """
-    requires: list[tuple[str, str]] = []
-    replaces: _Replaces = {}
-    tools: list[str] = []
-    in_require_block = False
-    in_tool_block = False
-    in_replace_block = False
-    for raw in text.splitlines():
-        line = _strip_line_comment_with_marker(raw)
-        stripped = line.strip()
-        if not stripped:
-            continue
 
-        if in_require_block:
-            if stripped == ")":
-                in_require_block = False
-                continue
-            m = _REQUIRE_LINE_RE.match(line)
-            if m:
-                requires.append((m.group("path"), m.group("version")))
-            continue
+    module: str = ""
+    go: str = ""
+    requires: list[tuple[str, str]] = field(default_factory=list)
+    replaces: _Replaces = field(default_factory=dict)
+    tools: list[str] = field(default_factory=list)
+    uses: list[str] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)
 
-        if in_tool_block:
-            if stripped == ")":
-                in_tool_block = False
-                continue
-            m = _TOOL_LINE_RE.match(line)
-            if m:
-                tools.append(m.group("path"))
-            continue
+    def take(self, directive: str, args: list[str | None]) -> bool:
+        """Add one directive, or return False when it does not have the form Go gives it.
 
-        if in_replace_block:
-            if stripped == ")":
-                in_replace_block = False
-                continue
-            _record_replace(line, replaces)
-            continue
-
-        if stripped.startswith("require ("):
-            in_require_block = True
-            continue
-
-        if stripped.startswith("require "):
-            # Single-line require: "require <path> <version>"
-            rest = stripped[len("require ") :].strip()
-            parts = rest.split()
-            if len(parts) >= 2:
-                requires.append((parts[0], parts[1]))
-            continue
-
-        if stripped.startswith("tool ("):
-            in_tool_block = True
-            continue
-
-        if stripped.startswith("tool "):
-            # Single-line tool: "tool <import-path>". The ``startswith("tool ")``
-            # match guarantees at least one char follows the keyword + space,
-            # so ``rest`` is always non-empty after lstrip.
-            tools.append(stripped[len("tool ") :].strip())
-            continue
-
-        if stripped.startswith("replace ("):
-            in_replace_block = True
-            continue
-
-        if stripped.startswith("replace "):
-            _record_replace(stripped[len("replace ") :], replaces)
-
-    return requires, replaces, tools
+        An argument is ``None`` when it could not be read. Of ``module`` and
+        ``go``, which a file holds once, the first one counts.
+        """
+        match directive, args:
+            case "module", [str(path)]:
+                self.module = self.module or path
+            case "go", [str(version)]:
+                self.go = self.go or version
+            case "require", [str(path), str(version)]:
+                self.requires.append((path, version))
+            case "tool", [str(path)]:
+                self.tools.append(path)
+            case "use", [str(directory)]:
+                self.uses.append(directory)
+            case "replace", [str(old), "=>", *new] | [str(old), str(_), "=>", *new]:
+                old_version = None if args[1] == "=>" else args[1]
+                match new:
+                    case [str(path)] if _DIRECTORY_RE.match(path):
+                        self.replaces[old, old_version] = (path, None)
+                    case [str(path), str(version)] if not _DIRECTORY_RE.match(path):
+                        self.replaces[old, old_version] = (path, version)
+                    case _:
+                        return False
+            case _:
+                return False
+        return True
 
 
-def _strip_line_comment_with_marker(line: str) -> str:
-    """Strip ``// ...`` except preserve ``// indirect`` for the require-line regex.
+def _tokens(line: str) -> list[str] | None:
+    """The tokens of a line as written, or ``None`` when it holds a character Go refuses."""
+    tokens: list[str] = []
+    position = 0
+    while position < len(line):
+        lexeme = _LEXEME_RE.match(line, position)
+        if lexeme is None:
+            return None
+        if lexeme["token"]:
+            tokens.append(lexeme["token"])
+        position = lexeme.end()
+    return tokens
 
-    The require regex consumes ``// indirect`` itself; only strip *other*
-    comments. Detect ``// indirect`` as a whole token (case-sensitive per
-    the Go spec) and leave it in place.
+
+def _value(written: str) -> str | None:
+    """What a token stands for, or ``None`` when that is nothing.
+
+    A punctuation mark, an empty string, a string with an escape that is not
+    one, and a quote inside an unquoted token stand for nothing. An empty token
+    is a line that could not be read.
     """
-    idx = line.find("//")
-    if idx < 0:
-        return line
-    tail = line[idx:].strip()
-    if tail == "// indirect" or tail.startswith("// indirect "):
-        # Keep the marker so the require regex can match it.
-        return line
-    return line[:idx]
+    if written in "()[]{},":
+        return None
+    if len(written) > 1 and written[0] == written[-1] == "`":
+        return written[1:-1] or None
+    if written.startswith('"'):
+        try:
+            # Go has escapes that JSON has not (``\x41``); a path needs none.
+            return json.loads(written, strict=False) or None
+        except ValueError:
+            return None
+    return None if re.search("[\"'`]", written) else written
 
 
-def _extract_module_declaration(text: str) -> str | None:
-    """Return the module path declared on the ``module <path>`` line, or None.
+def _directives(text: str) -> Iterator[tuple[str, list[str]]]:
+    """The directives of ``text``, each with its arguments as written.
 
-    Handles bare and quoted forms (``module "github.com/foo/bar"`` is valid).
+    A directive in a block comes with the keyword of the block. A line that
+    cannot be read, or a block that does not end, is one empty argument.
     """
-    for raw in text.splitlines():
-        stripped = _strip_line_comment_with_marker(raw).strip()
-        if stripped.startswith("module "):
-            value = stripped[len("module ") :].strip()
-            # Quoted form: ``module "github.com/foo/bar"``.
-            if value.startswith('"') and value.endswith('"') and len(value) >= 2:
-                value = value[1:-1]
-            return value or None
-    return None
+    block = ""
+    for line in text.split("\n"):
+        tokens = _tokens(line)
+        if tokens is None:
+            yield block, [""]
+        elif block and tokens[:1] == [")"]:
+            if len(tokens) > 1:
+                yield block, [""]
+            block = ""
+        elif block and tokens:
+            yield block, tokens
+        elif tokens[1:] == ["("]:
+            block = tokens[0]
+        elif tokens and tokens[1:] != ["(", ")"]:
+            yield tokens[0], tokens[1:]
+    if block:
+        yield block, [""]
 
 
-# The ``go`` directive names a Go version: ``go 1.22``, ``go 1.21.0``,
-# ``go 1.21rc1``. Its major and minor decide how much a ``go.mod`` lists. Both
-# are bounded, so a run of digits no interpreter will convert is simply not a
-# version.
-_GO_DIRECTIVE_RE = re.compile(r"^go\s+(\d{1,9})\.(\d{1,9})(?!\d)")
+def _parse_go_mod(text: str) -> GoMod:
+    """Read the text of a ``go.mod`` or a ``go.work``, whose syntax is the same.
+
+    A line that cannot be read is noted in ``unread``, and the rest is read.
+    """
+    parsed = GoMod()
+    for directive, tokens in _directives(text):
+        if directive in _DIRECTIVES:
+            if not parsed.take(directive, [_value(token) for token in tokens]):
+                parsed.unread.append(f"a malformed `{directive}` directive")
+        elif not directive.isalpha():
+            parsed.unread.append("a malformed line")
+    return parsed
+
+
+# The version a ``go`` directive names: ``1.22``, ``1.21.0``, ``1.21rc1``. Its
+# major and minor decide how much a ``go.mod`` lists. Both are bounded, so a run
+# of digits no interpreter will convert is simply not a version.
+_GO_VERSION_RE = re.compile(r"(\d{1,9})\.(\d{1,9})(?!\d)")
 
 # First Go version at which ``go.mod`` lists every module needed to build the
 # main module's packages and tests, indirect requirements included.
 _LISTS_ALL_REQUIREMENTS_SINCE = (1, 17)
 
 
-def lists_all_requirements(text: str) -> bool:
+def lists_all_requirements(go_mod: GoMod) -> bool:
     """Whether a ``go.mod`` lists every module its packages and tests need.
 
     From ``go 1.17`` on it does: there is a ``require`` for each module that
@@ -248,11 +277,8 @@ def lists_all_requirements(text: str) -> bool:
     file with no ``go`` directive is read as ``go 1.16``. A directive that is
     not a version is treated like a missing one.
     """
-    for raw in text.splitlines():
-        m = _GO_DIRECTIVE_RE.match(_strip_line_comment_with_marker(raw).strip())
-        if m:
-            return (int(m.group(1)), int(m.group(2))) >= _LISTS_ALL_REQUIREMENTS_SINCE
-    return False
+    m = _GO_VERSION_RE.match(go_mod.go)
+    return m is not None and (int(m[1]), int(m[2])) >= _LISTS_ALL_REQUIREMENTS_SINCE
 
 
 def _replacement(
@@ -296,40 +322,8 @@ def apply_replaces(
     return resolved
 
 
-def _parse_go_work_use_directories(text: str) -> list[str]:
-    """Return directory paths from go.work's ``use`` directive(s).
-
-    ``go.work`` syntax mirrors go.mod's. ``use ./dir`` is single-line;
-    ``use ( ... )`` is the bracketed block form. The ``replace``
-    directives of ``go.work`` are read by :func:`_parse_go_mod`.
-    """
-    out: list[str] = []
-    in_use_block = False
-    for raw in text.splitlines():
-        stripped = _strip_line_comment_with_marker(raw).strip()
-        if not stripped:
-            continue
-        if in_use_block:
-            if stripped == ")":
-                in_use_block = False
-                continue
-            # Each line is a directory path; may be quoted. Empty strings
-            # (e.g. ``use ( "" )``, pathological) flow through and resolve
-            # to ``project_path`` itself downstream — already covered by
-            # the in-tree walk, so harmless.
-            out.append(stripped.strip('"'))
-            continue
-        if stripped.startswith("use ("):
-            in_use_block = True
-            continue
-        if stripped.startswith("use "):
-            out.append(stripped[len("use ") :].strip().strip('"'))
-            continue
-    return out
-
-
-def _is_test_fixture_go_mod(gm_path: Path) -> bool:
-    """True if ``gm_path`` lives under a Go ``testdata/`` fixtures directory.
+def _is_test_fixture_go_mod(gm_path: Path, project_path: Path) -> bool:
+    """True if ``gm_path`` lives under a Go ``testdata/`` fixtures directory of the project.
 
     Go convention: any path component named ``testdata`` holds ancillary
     data for tests and is ignored by the Go toolchain itself (``go build``
@@ -337,9 +331,42 @@ def _is_test_fixture_go_mod(gm_path: Path) -> bool:
     fixture ``go.mod`` files declaring fake or intentionally-colliding
     module paths inside ``testdata/`` — when those declarations get added
     to the workspace-local set they shadow real third-party requires of
-    the same path and the dep silently disappears from the report.
+    the same path and the dep silently disappears from the report. The path
+    the project itself is kept under says nothing about it.
     """
-    return "testdata" in gm_path.parts
+    return "testdata" in gm_path.relative_to(project_path).parts
+
+
+def _used_go_mod(project_path: Path, use_dir: str) -> Path | None:
+    """The ``go.mod`` of the module that ``go.work`` names ``use_dir``, or ``None``.
+
+    Only a relative path is followed, out of the scanned directory as well: a
+    ``use`` can name a checkout beside the project. One that stays inside must
+    do so through its links too, and is returned as the directory walk spells
+    it. A directory that is not there, or holds no ``go.mod``, is passed over.
+    Any other reason not to look at one is a gap on ``go.work``.
+    """
+    go_work = project_path / "go.work"
+    # Lexical, and ahead of every filesystem call.
+    if rejected_path_reference(go_work, use_dir):
+        return None
+    root = project_path.resolve()
+    target = root / use_dir
+    try:
+        directory = root / os.path.relpath(target, root)
+        if ".." not in directory.parts:
+            inside = followed_inside(target, root)
+            if inside is None:
+                record_unfollowed_reference(go_work, use_dir, "links out of the scanned directory")
+                return None
+            directory = project_path / inside.relative_to(root)
+        (directory / "go.mod").stat(follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, ValueError):
+        record_unfollowed_reference(go_work, use_dir, "cannot be looked at")
+        return None
+    return directory / "go.mod"
 
 
 def read_go_workspace(
@@ -359,9 +386,7 @@ def read_go_workspace(
     2. The repo root has a ``go.work`` whose ``use ./dir`` directive points
        at a directory containing a ``go.mod`` (covers explicit multi-module
        workspaces, including ``use ../sibling`` targets outside the project
-       tree). Only relative ``use`` directories are followed: a rooted,
-       drive-qualified, UNC or device path is recorded as a gap on
-       ``go.work`` and never reaches the filesystem.
+       tree). Which directories are followed is up to :func:`_used_go_mod`.
 
     These modules are filtered from registry resolution: licenseal can't
     fetch their license from deps.dev because they aren't published
@@ -371,77 +396,58 @@ def read_go_workspace(
     ``go.mod`` files under ``testdata/`` are excluded — see
     :func:`_is_test_fixture_go_mod`.
 
-    The second item maps the ``go.mod`` of each ``use`` directory, resolved,
-    to the ``replace`` directives of ``go.work``: the files those directives
-    apply to (see :func:`work_replaces_for`). It is empty when ``go.work``
-    holds no ``replace``.
+    The second item maps the ``go.mod`` of each ``use`` directory to the
+    ``replace`` directives of ``go.work``, which apply to those files and to
+    no other of the scanned tree. It is empty when ``go.work`` holds no
+    ``replace``.
     """
-    local: set[str] = set()
-
-    for gm in walk_project_files(project_path, "go.mod", exclude_paths=exclude_paths):
-        if _is_test_fixture_go_mod(gm):
+    go_mods = [
+        gm
+        for gm in walk_project_files(project_path, "go.mod", exclude_paths=exclude_paths)
+        if not _is_test_fixture_go_mod(gm, project_path)
+    ]
+    work_replaces: WorkReplaces = {}
+    # The walk lists go.work without looking at what a link there points at.
+    for go_work in walk_project_files(project_path, "go.work", exclude_paths=exclude_paths):
+        if go_work.parent != project_path:
             continue
-        text = decode_text(gm)
-        if text is None:
-            continue
-        module_path = _extract_module_declaration(text)
-        if module_path:
-            local.add(module_path)
-
-    go_work = project_path / "go.work"
-    work_text = decode_text(go_work) if go_work.is_file() else None
-    if work_text is None:
-        return local, {}
-    used: list[Path] = []
-    for use_dir in _parse_go_work_use_directories(work_text):
-        # Only relative ``use`` directories are followed. The check is
-        # lexical and precedes ``resolve()``, which is itself filesystem I/O.
-        if rejected_path_reference(go_work, use_dir):
-            continue
-        target = (project_path / use_dir).resolve()
-        gm = target / "go.mod"
-        if not gm.is_file():
-            continue
-        used.append(gm)
-        text = decode_text(gm)
-        if text is None:
-            continue
-        module_path = _extract_module_declaration(text)
-        if module_path:
-            local.add(module_path)
-
-    _, work_replaces, _ = _parse_go_mod(work_text)
-    return local, dict.fromkeys(used, work_replaces) if work_replaces else {}
+        work = _parse_go_mod(decode_text(go_work) or "")
+        for what in work.unread:
+            record_unread_declaration(go_work, what)
+        used = [gm for use in work.uses if (gm := _used_go_mod(project_path, use)) is not None]
+        go_mods += used
+        if work.replaces:
+            work_replaces = dict.fromkeys(used, work.replaces)
+    local = {_parse_go_mod(decode_text(gm) or "").module for gm in go_mods}
+    return local - {""}, work_replaces
 
 
-def work_replaces_for(go_mod: Path, work_replaces: WorkReplaces) -> _Replaces:
-    """Return the ``go.work`` ``replace`` directives that apply to ``go_mod``.
-
-    ``work_replaces`` is the second item of :func:`read_go_workspace`. The
-    directives apply to the modules ``go.work`` lists with ``use``, and to no
-    other ``go.mod`` of the scanned tree.
-    """
-    return work_replaces.get(go_mod.resolve(), {}) if work_replaces else {}
-
-
-def _module_for_tool_path(tool_path: str, module_paths: list[str]) -> str | None:
-    """Match a tool import path to the longest-prefix module path.
+def _tool_modules(tools: list[str], module_paths: Collection[str]) -> set[str]:
+    """The modules that hold the packages ``tools`` names.
 
     Tool entries in ``go.mod`` are *import paths* like
-    ``golang.org/x/tools/cmd/stringer``; the corresponding require'd entry
-    is the *module path* ``golang.org/x/tools``. Longest-prefix wins so
-    that a tool from a sub-module routes to the most-specific parent
-    module that's actually in the require list.
+    ``golang.org/x/tools/cmd/stringer``; the module that holds one is the
+    longest of ``module_paths`` that is a prefix of it, by path elements
+    (``golang.org/x/tools``). A tool of none of them is left out.
 
-    Returns the module path or None if no require entry matches.
+    The module paths are kept as a tree of their elements, so that the cost
+    grows with the length of the paths and not with the number of pairs.
     """
-    best: str | None = None
-    for mp in module_paths:
-        if (tool_path == mp or tool_path.startswith(mp + "/")) and (
-            best is None or len(mp) > len(best)
-        ):
-            best = mp
-    return best
+    tree: dict[str | None, Any] = {}
+    for module_path in module_paths:
+        node = tree
+        for element in module_path.split("/"):
+            node = node.setdefault(element, {})
+        node[None] = module_path
+    found: set[str] = set()
+    for tool in tools:
+        node, module = tree, None
+        for element in tool.split("/"):
+            node = node.get(element, {})
+            module = node.get(None, module)
+        if module is not None:
+            found.add(module)
+    return found
 
 
 def discover_go_mod_dependencies(
@@ -461,9 +467,13 @@ def discover_go_mod_dependencies(
     ``use`` directive — see :func:`read_go_workspace`). The ``replace``
     directives of ``go.work`` are applied to the modules it lists with ``use``.
 
-    Tool deps (matched via the ``tool`` directive's import path → require'd
-    module path) surface as ``DependencyGroup.DEV``; everything else is
-    ``DependencyGroup.PROD``.
+    Tool deps surface as ``DependencyGroup.DEV``; everything else is
+    ``DependencyGroup.PROD``. A tool belongs to one of the required modules or
+    to a module of the project, all under the names they have before
+    ``replace``: what a requirement is replaced by keeps its group.
+
+    A line that cannot be read, and a module path under which Go downloads
+    nothing, is a gap on the ``go.mod``.
 
     Polyglot setups commonly nest Go modules (e.g. ``cli/go.mod`` next to a
     web frontend's ``package.json``); each nested ``go.mod`` is the truth
@@ -474,45 +484,39 @@ def discover_go_mod_dependencies(
     out: list[Dependency] = []
     filtered = 0
     for gm in walk_project_files(project_path, "go.mod", exclude_paths=exclude_paths):
-        text = decode_text(gm)
-        if text is None:
-            continue
-        requires, replaces, tools = _parse_go_mod(text)
-        from_work = work_replaces_for(gm, work_replaces)
-        source = gm.relative_to(project_path).as_posix()
-
-        # Resolve replace rewrites first so the tool-to-module match runs
-        # against the post-replace module paths.
-        resolved: list[tuple[str, str, str]] = []  # (module, version, origin)
-        for path, version in requires:
-            new_path, new_version, in_go_work = _replacement(path, version, replaces, from_work)
-            if new_version is not None:
-                resolved.append((new_path, new_version, ""))
-                continue
-            # Replaced by a local path, relative to the file that holds the
-            # directive. One the scan reads is the project's own module; any
-            # other is a dependency no registry describes.
-            base_dir = project_path if in_go_work else gm.parent
-            origin = path_origin(new_path, base_dir, project_path)
-            if origin is not None:
-                resolved.append((path, "", origin))
-
-        resolved_paths = [r[0] for r in resolved]
-        tool_modules = {mp for t in tools if (mp := _module_for_tool_path(t, resolved_paths))}
-
-        for module, module_version, origin in resolved:
-            if module in workspace_local:
+        parsed = _parse_go_mod(decode_text(gm) or "")
+        unread = parsed.unread
+        from_work = work_replaces.get(gm, {})
+        tool_modules = _tool_modules(
+            parsed.tools, {path for path, _ in parsed.requires} | {parsed.module} | workspace_local
+        )
+        for path, version in parsed.requires:
+            name, new_version, in_go_work = _replacement(path, version, parsed.replaces, from_work)
+            origin = ""
+            if new_version is None:
+                # Replaced by a local path, relative to the file that holds the
+                # directive. One the scan reads is the project's own module; any
+                # other is a dependency no registry describes.
+                base_dir = project_path if in_go_work else gm.parent
+                local_origin = path_origin(name, base_dir, project_path)
+                if local_origin is None:
+                    continue
+                name, new_version, origin = path, "", local_origin
+            if name in workspace_local:
                 filtered += 1
-                continue
-            group = DependencyGroup.DEV if module in tool_modules else DependencyGroup.PROD
-            out.append(
-                Dependency(
-                    name=module,
-                    version_constraint=module_version,
-                    ecosystem=Ecosystem.GO,
-                    group=group,
-                    source=source,
-                    origin=origin,
+            elif not origin and not is_module_path(name):
+                unread.append("a malformed module path")
+            else:
+                out.append(
+                    Dependency(
+                        name=name,
+                        version_constraint=new_version,
+                        ecosystem=Ecosystem.GO,
+                        group=DependencyGroup.DEV if path in tool_modules else DependencyGroup.PROD,
+                        source=gm.relative_to(project_path).as_posix(),
+                        origin=origin,
+                    )
                 )
-            )
+        for what in unread:
+            record_unread_declaration(gm, what)
     return out, filtered

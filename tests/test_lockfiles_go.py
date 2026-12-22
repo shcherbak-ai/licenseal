@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+
+from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery.go.lockfile import find_go_lockfiles, parse_go_sum_entries
+from tests._helpers import _gaps
 
 
 class TestParseGoSumEntries:
@@ -32,14 +36,49 @@ class TestParseGoSumEntries:
             ("github.com/beta", "v2.0.0"),
         ]
 
-    def test_malformed_lines_skipped(self, tmp_path):
+    @pytest.mark.parametrize(
+        "row",
+        [
+            "incomplete",
+            "two fields",
+            "github.com/bad v1.0.0 h1:hash trailing",
+            # Go downloads nothing under these paths.
+            "victim/other v1.0.0 h1:hash",
+            "github.com/bad?x=1 v1.0.0 h1:hash",
+        ],
+    )
+    def test_malformed_row_is_a_gap_and_the_rest_is_read(self, tmp_path, row):
+        go_sum = tmp_path / "go.sum"
+        go_sum.write_text(f"{row}\n\ngithub.com/good v1.0.0 h1:hash\n", encoding="utf-8")
+        with collect_read_diagnostics() as diags:
+            entries = parse_go_sum_entries(go_sum)
+        assert entries == [("github.com/good", "v1.0.0")]
+        assert _gaps(diags) == {
+            (
+                go_sum,
+                "holds a malformed row, which is not read; "
+                "dependencies may be missing or incomplete",
+            )
+        }
+
+    def test_merge_conflict_markers_are_a_gap(self, tmp_path):
         go_sum = tmp_path / "go.sum"
         go_sum.write_text(
-            "incomplete\ntwo fields\ngithub.com/good v1.0.0 h1:hash\n",
+            "<<<<<<< HEAD\ngithub.com/a v1.0.0 h1:h\n=======\n"
+            "github.com/a v1.1.0 h1:h\n>>>>>>> topic\n",
             encoding="utf-8",
         )
-        entries = parse_go_sum_entries(go_sum)
-        assert entries == [("github.com/good", "v1.0.0")]
+        with collect_read_diagnostics() as diags:
+            assert parse_go_sum_entries(go_sum) == []
+        assert _gaps(diags) == {(go_sum, "contains merge-conflict markers; skipped")}
+
+    @pytest.mark.parametrize("content", ["", "\n", "github.com/a v1.0.0/go.mod h1:h\r\n"])
+    def test_lockfile_without_a_module_to_report_is_clean(self, tmp_path, content):
+        go_sum = tmp_path / "go.sum"
+        go_sum.write_text(content, encoding="utf-8", newline="\n")
+        with collect_read_diagnostics() as diags:
+            assert parse_go_sum_entries(go_sum) == []
+        assert diags == []
 
     def test_missing_file_returns_empty(self, tmp_path):
         nonexistent = tmp_path / "nonexistent.sum"

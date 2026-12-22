@@ -521,7 +521,7 @@ class TestCheckCommand:
                 '<Project>\n  <Import Project="\\\\example.invalid\\share\\external.props" />\n'
                 "</Project>\n",
             ),
-            ("go.work", 'go 1.22\n\nuse "\\\\example.invalid\\share\\module"\n'),
+            ("go.work", "go 1.22\n\nuse \\\\example.invalid\\share\\module\n"),
         ],
     )
     def test_non_relative_manifest_reference_is_a_gap(

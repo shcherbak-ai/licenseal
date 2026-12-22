@@ -10,13 +10,19 @@ from licenseal.discovery import discover_all_dependencies
 from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery.go.go_mod import (
     _is_test_fixture_go_mod,
-    _module_for_tool_path,
     _parse_go_mod,
+    _tool_modules,
     discover_go_mod_dependencies,
+    is_module_path,
     lists_all_requirements,
 )
 from licenseal.models import DependencyGroup, Ecosystem
-from tests._helpers import _NON_RELATIVE_PATH_VALUES, _record_path_io
+from tests._helpers import _NON_RELATIVE_PATH_VALUES, _link, _record_path_io, _write
+
+
+def _parsed(text: str) -> tuple:
+    parsed = _parse_go_mod(text)
+    return parsed.requires, parsed.replaces, parsed.tools
 
 
 class TestListsAllRequirements:
@@ -38,7 +44,8 @@ class TestListsAllRequirements:
         ],
     )
     def test_go_117_or_later(self, directive):
-        assert lists_all_requirements(f"module example.com/app\n\n{directive}\n") is True
+        parsed = _parse_go_mod(f"module example.com/app\n\n{directive}\n")
+        assert lists_all_requirements(parsed) is True
 
     @pytest.mark.parametrize(
         "directive",
@@ -60,10 +67,11 @@ class TestListsAllRequirements:
         ],
     )
     def test_below_117_or_no_usable_directive(self, directive):
-        assert lists_all_requirements(f"module example.com/app\n\n{directive}\n") is False
+        parsed = _parse_go_mod(f"module example.com/app\n\n{directive}\n")
+        assert lists_all_requirements(parsed) is False
 
     def test_first_directive_decides(self):
-        assert lists_all_requirements("go 1.16\ngo 1.22\n") is False
+        assert lists_all_requirements(_parse_go_mod("go 1.16\ngo 1.22\n")) is False
 
 
 class TestParseGoMod:
@@ -78,7 +86,7 @@ require (
     github.com/baz/qux v0.4.5
 )
 """
-        requires, replaces, tools = _parse_go_mod(text)
+        requires, replaces, tools = _parsed(text)
         assert ("github.com/foo/bar", "v1.2.3") in requires
         assert ("github.com/baz/qux", "v0.4.5") in requires
         assert replaces == {}
@@ -92,33 +100,33 @@ require (
     github.com/baz/qux v0.4.5 // indirect
 )
 """
-        requires, _, _ = _parse_go_mod(text)
+        requires, _, _ = _parsed(text)
         names = {r[0] for r in requires}
         assert "github.com/foo/bar" in names
         assert "github.com/baz/qux" in names
 
     def test_single_line_require_without_block(self):
         text = "require github.com/single/dep v1.0.0\n"
-        requires, _, _ = _parse_go_mod(text)
+        requires, _, _ = _parsed(text)
         assert requires == [("github.com/single/dep", "v1.0.0")]
 
     def test_replace_to_other_module(self):
         # The version on the left of ``=>`` is part of the key: the directive
         # covers that version only.
         text = "replace github.com/old/path v1.0.0 => github.com/new/path v2.0.0\n"
-        _, replaces, _ = _parse_go_mod(text)
+        _, replaces, _ = _parsed(text)
         assert replaces == {
             ("github.com/old/path", "v1.0.0"): ("github.com/new/path", "v2.0.0"),
         }
 
     def test_replace_without_old_version_covers_every_version(self):
         text = "replace github.com/old/path => github.com/new/path v2.0.0\n"
-        _, replaces, _ = _parse_go_mod(text)
+        _, replaces, _ = _parsed(text)
         assert replaces == {("github.com/old/path", None): ("github.com/new/path", "v2.0.0")}
 
     def test_replace_to_local_path_records_the_path(self):
         text = "replace github.com/local/dep => ../local-dir\n"
-        _, replaces, _ = _parse_go_mod(text)
+        _, replaces, _ = _parsed(text)
         assert replaces == {("github.com/local/dep", None): ("../local-dir", None)}
 
     def test_replace_block(self):
@@ -139,7 +147,7 @@ replace (
 require github.com/after v2.0.0
 replace github.com/old/e => github.com/fork/e v3.0.0
 """
-        requires, replaces, _ = _parse_go_mod(text)
+        requires, replaces, _ = _parsed(text)
         assert replaces == {
             ("github.com/old/a", None): ("github.com/fork/a", "v1.0.1"),
             ("github.com/old/b", "v1.2.0"): ("github.com/fork/b", "v1.2.1"),
@@ -152,7 +160,7 @@ replace github.com/old/e => github.com/fork/e v3.0.0
         assert requires == [("github.com/kept", "v1.0.0"), ("github.com/after", "v2.0.0")]
 
     def test_empty_replace_block(self):
-        requires, replaces, _ = _parse_go_mod("replace (\n)\nrequire github.com/foo v1.0.0\n")
+        requires, replaces, _ = _parsed("replace (\n)\nrequire github.com/foo v1.0.0\n")
         assert replaces == {}
         assert requires == [("github.com/foo", "v1.0.0")]
 
@@ -161,7 +169,7 @@ replace github.com/old/e => github.com/fork/e v3.0.0
 require github.com/foo v1.0.0
 exclude github.com/bad/dep v9.9.9
 """
-        requires, _, _ = _parse_go_mod(text)
+        requires, _, _ = _parsed(text)
         assert requires == [("github.com/foo", "v1.0.0")]
 
     def test_inline_comments_stripped(self):
@@ -170,7 +178,7 @@ require (
     github.com/foo v1.0.0 // some non-indirect comment
 )
 """
-        requires, _, _ = _parse_go_mod(text)
+        requires, _, _ = _parsed(text)
         assert requires == [("github.com/foo", "v1.0.0")]
 
     def test_multiple_require_blocks(self):
@@ -183,12 +191,12 @@ require (
     github.com/b v2.0.0
 )
 """
-        requires, _, _ = _parse_go_mod(text)
+        requires, _, _ = _parsed(text)
         assert ("github.com/a", "v1.0.0") in requires
         assert ("github.com/b", "v2.0.0") in requires
 
     def test_empty_input_yields_empty(self):
-        requires, replaces, tools = _parse_go_mod("")
+        requires, replaces, tools = _parsed("")
         assert requires == []
         assert replaces == {}
         assert tools == []
@@ -200,7 +208,7 @@ require (
     github.com/valid v1.0.0
 )
 """
-        requires, _, _ = _parse_go_mod(text)
+        requires, _, _ = _parsed(text)
         assert requires == [("github.com/valid", "v1.0.0")]
 
     def test_replace_block_malformed_skipped(self):
@@ -208,14 +216,219 @@ require (
 replace garbage
 require github.com/foo v1.0.0
 """
-        requires, replaces, _ = _parse_go_mod(text)
+        requires, replaces, _ = _parsed(text)
         assert requires == [("github.com/foo", "v1.0.0")]
         assert replaces == {}
 
     def test_single_line_require_with_missing_version_skipped(self):
         text = "require github.com/incomplete\n"
-        requires, _, _ = _parse_go_mod(text)
+        requires, _, _ = _parsed(text)
         assert requires == []
+
+
+class TestGoModGrammar:
+    """go.mod is read by the lexical rules of the Go modules reference, not by the
+    look of its lines."""
+
+    _LIB = [("example.org/lib", "v1.0.0")]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "require example.org/lib v1.0.0",
+            "require\texample.org/lib\tv1.0.0",
+            "  require   example.org/lib   v1.0.0  ",
+            "require example.org/lib v1.0.0\r\n",
+            "require example.org/lib v1.0.0// indirect",
+            "require example.org/lib v1.0.0 // indirect",
+            "require example.org/lib v1.0.0 // indirect, kept for a build tag",
+            "require example.org/lib v1.0.0 //indirect",
+            'require example.org/lib v1.0.0 // see ) and " and `',
+            # A character that ends a line elsewhere does not end a comment.
+            "require example.org/lib v1.0.0 // a\x0brequire example.org/b v1.0.0",
+            "require example.org/lib v1.0.0 // a\u2028require example.org/b v1.0.0",
+            'require "example.org/lib" "v1.0.0"',
+            'require "example.org\\/lib" v1.0.0',
+            "require `example.org/lib` `v1.0.0`",
+            "require(\nexample.org/lib v1.0.0\n)",
+            "require  (\nexample.org/lib v1.0.0\n)",
+            "require\t( // why\n\n// a comment\nexample.org/lib v1.0.0 // indirect\n) // end",
+            "require (\r\n\texample.org/lib v1.0.0\r\n)\r\n",
+            "require ()\nrequire ( )\nrequire example.org/lib v1.0.0",
+            "exclude (\nexample.org/bad v1.0.0\n)\nrequire example.org/lib v1.0.0",
+            "retract [v1.0.0, v1.1.0] // broken\nrequire example.org/lib v1.0.0",
+            "retract (\n\tv1.0.0\n\t[v1.1.0, v1.2.0]\n)\nrequire example.org/lib v1.0.0",
+            # A directive of a later Go version.
+            "ignore ./node_modules\nsomething new here\nrequire example.org/lib v1.0.0",
+        ],
+    )
+    def test_requirement_is_read(self, text):
+        parsed = _parse_go_mod(text)
+        assert (parsed.requires, parsed.unread) == (self._LIB, [])
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "example.org/no-version",
+            "example.org/a v1.0.0 v2.0.0",
+            "example.org/a v1.0.0 /* why */",
+            "example.org/a (",
+            '"example.org/a v1.0.0',
+            "`example.org/a v1.0.0",
+            "example.org/a' v1.0.0",
+            '"example.org/\\q" v1.0.0',
+            "example.org/a\x0bv1.0.0",
+            "[example.org/a v1.0.0]",
+            'example.org/a ""',
+            "example.org/a ``",
+            "a ( )",
+        ],
+    )
+    def test_line_that_cannot_be_read_costs_that_line_only(self, line):
+        for text in (
+            f"require (\n{line}\nexample.org/lib v1.0.0\n)\n",
+            f"require {line}\nrequire example.org/lib v1.0.0\n",
+        ):
+            parsed = _parse_go_mod(text)
+            assert parsed.requires == self._LIB
+            assert parsed.unread[0] in {"a malformed `require` directive", "a malformed line"}
+
+    @pytest.mark.parametrize(
+        "text, unread",
+        [
+            ("require", ["a malformed `require` directive"]),
+            # A block that does not end, or ends in the middle of a line.
+            ("require (\nexample.org/lib v1.0.0\n", ["a malformed `require` directive"]),
+            ("require (\nexample.org/lib v1.0.0\n) x\n", ["a malformed `require` directive"]),
+            # The two sides of an unresolved merge.
+            (
+                "<<<<<<< HEAD\nrequire example.org/lib v1.0.0\n=======\n>>>>>>> topic\n",
+                ["a malformed line"] * 3,
+            ),
+            (")\nrequire example.org/lib v1.0.0", ["a malformed line"]),
+            ("module\nrequire example.org/lib v1.0.0", ["a malformed `module` directive"]),
+            ("tool a b\nrequire example.org/lib v1.0.0", ["a malformed `tool` directive"]),
+        ],
+    )
+    def test_what_is_not_read_is_named(self, text, unread):
+        parsed = _parse_go_mod(text)
+        assert parsed.unread == unread
+        assert parsed.requires in (self._LIB, [])
+
+    @pytest.mark.parametrize(
+        "spec, replaces",
+        [
+            ("a => b.org/b v1", {("a", None): ("b.org/b", "v1")}),
+            ("a v0 => b.org/b v1", {("a", "v0"): ("b.org/b", "v1")}),
+            ('"a" => "./b dir"', {("a", None): ("./b dir", None)}),
+            ("a => .", {("a", None): (".", None)}),
+            ("a => ..", {("a", None): ("..", None)}),
+            ("a => ../b", {("a", None): ("../b", None)}),
+            ("a => ..\\b", {("a", None): ("..\\b", None)}),
+            ("a => /b", {("a", None): ("/b", None)}),
+            ("a => C:/b", {("a", None): ("C:/b", None)}),
+        ],
+    )
+    def test_replace_is_read(self, spec, replaces):
+        parsed = _parse_go_mod(f"replace {spec}\n")
+        assert (parsed.replaces, parsed.unread) == (replaces, [])
+
+    @pytest.mark.parametrize(
+        "spec",
+        [
+            "a",
+            "a =>",
+            "=> b.org/b v1",
+            "a=>b.org/b v1",
+            "a v0 v1 => b.org/b v1",
+            "a => b.org/b v1 v2",
+            # A module needs a version, and a directory cannot have one.
+            "a => b.org/b",
+            "a => ./b v1",
+        ],
+    )
+    def test_replace_that_go_refuses_is_not_read(self, spec):
+        parsed = _parse_go_mod(f"replace {spec}\n")
+        assert (parsed.replaces, parsed.unread) == ({}, ["a malformed `replace` directive"])
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "replace " + "=>" * 200_000,
+            "replace " + "=> " * 200_000,
+            "replace a" + " " * 200_000 + "b",
+            "require " + '"' * 200_001,
+            "require " + '"\\' * 200_000,
+            "require " + "`" * 200_001,
+            "require " + "/" * 200_001,
+            "require " + "( " * 200_000,
+            "\t" * 400_000 + "\x0b",
+        ],
+        ids=range(9),
+    )
+    def test_cost_does_not_grow_with_the_square_of_a_line(self, text):
+        # Quadratic, each of these takes minutes.
+        assert _parse_go_mod(text).requires == []
+
+    def test_unread_line_is_a_gap_of_the_scan(self, tmp_path):
+        go_mod = _write(
+            tmp_path / "go.mod",
+            """\
+            module example.com/app
+
+            require (
+                example.org/lib
+                example.org/lib v1.0.0
+            )
+            """,
+        )
+        with collect_read_diagnostics() as diags:
+            deps, _filtered = discover_go_mod_dependencies(tmp_path)
+        assert [(d.name, d.version_constraint) for d in deps] == self._LIB
+        assert [(d.path, d.reason, d.is_gap) for d in diags] == [
+            (
+                go_mod,
+                "holds a malformed `require` directive, which is not read; "
+                "dependencies may be missing or incomplete",
+                True,
+            )
+        ]
+
+    @pytest.mark.parametrize("line", ["corp/lib v1.0.0", "example.org/a?x=1 v1.0.0"])
+    def test_malformed_module_path_is_a_gap_and_no_dependency(self, tmp_path, line):
+        go_mod = _write(tmp_path / "go.mod", f"require {line}\nrequire example.org/lib v1.0.0\n")
+        with collect_read_diagnostics() as diags:
+            deps, filtered = discover_go_mod_dependencies(tmp_path)
+        assert [(d.name, d.version_constraint) for d in deps] == self._LIB
+        assert filtered == 0
+        assert [(d.path, d.is_gap) for d in diags] == [(go_mod, True)]
+        assert "a malformed module path" in diags[0].reason
+
+    def test_module_path_without_a_host_needs_a_replacement_or_a_module(self, tmp_path):
+        # Go takes such a module from the project or from what replaces it, and
+        # never downloads it.
+        _write(tmp_path / "lib" / "go.mod", "module corp/lib\n")
+        _write(
+            tmp_path / "go.mod",
+            """\
+            require (
+                corp/lib v0.0.0
+                corp/fork v0.0.0
+                corp/beside v0.0.0
+            )
+            replace (
+                corp/fork => example.org/fork v1.0.0
+                corp/beside => ../beside
+            )
+            """,
+        )
+        with collect_read_diagnostics() as diags:
+            deps, filtered = discover_go_mod_dependencies(tmp_path)
+        assert [(d.name, d.origin) for d in deps] == [
+            ("example.org/fork", ""),
+            ("corp/beside", "../beside"),
+        ]
+        assert (filtered, diags) == (1, [])
 
 
 class TestParseGoModToolDirective:
@@ -234,69 +447,102 @@ tool (
     example.com/build/cmd/generator
 )
 """
-        _, _, tools = _parse_go_mod(text)
+        _, _, tools = _parsed(text)
         assert "golang.org/x/tools/cmd/stringer" in tools
         assert "example.com/build/cmd/generator" in tools
 
     def test_single_line_tool_directive(self):
         text = "tool golang.org/x/tools/cmd/stringer\n"
-        _, _, tools = _parse_go_mod(text)
+        _, _, tools = _parsed(text)
         assert tools == ["golang.org/x/tools/cmd/stringer"]
 
     def test_empty_tool_block(self):
         text = "tool (\n)\n"
-        _, _, tools = _parse_go_mod(text)
+        _, _, tools = _parsed(text)
         assert tools == []
 
     def test_malformed_tool_block_line_skipped(self):
-        # A blank or malformed line inside a ``tool ( ... )`` block shouldn't
-        # crash or add a garbage entry. ``_TOOL_LINE_RE`` requires a single
-        # non-whitespace token; multi-token lines don't match.
+        # A malformed line inside a ``tool ( ... )`` block shouldn't crash or
+        # add a garbage entry: a tool is a single argument.
         text = """
 tool (
     valid.tool/path/cmd/x
     two tokens
 )
 """
-        _, _, tools = _parse_go_mod(text)
+        _, _, tools = _parsed(text)
         assert tools == ["valid.tool/path/cmd/x"]
 
 
-class TestModuleForToolPath:
-    """Match a tool import path to its require'd module via longest prefix."""
+class TestToolModules:
+    """The module of a tool is the longest module path that is a prefix of its import path."""
 
-    def test_exact_match(self):
-        assert (
-            _module_for_tool_path("golang.org/x/tools", ["golang.org/x/tools"])
-            == "golang.org/x/tools"
-        )
-
-    def test_subpath_matches_parent_module(self):
-        assert (
-            _module_for_tool_path(
-                "golang.org/x/tools/cmd/stringer",
-                ["golang.org/x/tools"],
-            )
-            == "golang.org/x/tools"
-        )
-
-    def test_longest_prefix_wins(self):
-        # Two require'd modules; one is a sub-module of the other.
-        assert (
-            _module_for_tool_path(
+    @pytest.mark.parametrize(
+        "tool, module_paths, module",
+        [
+            ("golang.org/x/tools", ["golang.org/x/tools"], "golang.org/x/tools"),
+            ("golang.org/x/tools/cmd/stringer", ["golang.org/x/tools"], "golang.org/x/tools"),
+            # Two required modules, one of them a sub-module of the other.
+            (
                 "example.com/a/b/cmd/tool",
-                ["example.com/a", "example.com/a/b"],
-            )
-            == "example.com/a/b"
-        )
+                ["example.com/a", "example.com/a/b", "example.com/a/b/c"],
+                "example.com/a/b",
+            ),
+            ("golang.org/x/tools", ["example.com/other"], None),
+            # The boundary is the ``/`` between two elements.
+            ("example.com/foobar", ["example.com/foo"], None),
+            ("example.com/foo", ["example.com/foo/bar"], None),
+        ],
+    )
+    def test_longest_prefix(self, tool, module_paths, module):
+        assert _tool_modules([tool], module_paths) == ({module} if module else set())
 
-    def test_no_match_returns_none(self):
-        assert _module_for_tool_path("golang.org/x/tools", ["example.com/other"]) is None
+    def test_cost_does_not_grow_with_the_square_of_the_file(self):
+        deep = "example.com" + "/a" * 200_000
+        many = [f"example.com/m{i}" for i in range(20_000)]
+        tools = [deep, *(f"{module}/cmd/x" for module in many)]
+        assert _tool_modules(tools, [deep, *many]) == {deep, *many}
 
-    def test_prefix_only_matches_on_path_boundary(self):
-        # ``example.com/foo`` is NOT a prefix of ``example.com/foobar`` —
-        # the boundary is the ``/`` separator.
-        assert _module_for_tool_path("example.com/foobar", ["example.com/foo"]) is None
+
+class TestModulePath:
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "github.com/Team/mod",
+            "gopkg.in/yaml.v3",
+            "example.org",
+            "x-y.example.org/a_b/c~d/v2",
+            "k8s.io/api",
+        ],
+    )
+    def test_path_go_downloads_a_module_under(self, path):
+        assert is_module_path(path) is True
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "",
+            "corp/lib",
+            "Example.org/lib",
+            "-x.example.org/lib",
+            ".example.org/lib",
+            "example.org./lib",
+            "example.org//lib",
+            "example.org/lib/",
+            "/example.org/lib",
+            "example.org/../lib",
+            "example.org/.lib",
+            "example.org/lib.",
+            "example.org/lib?x=1",
+            "example.org/lib#a",
+            "example.org/%2e%2e/lib",
+            "example.org/l\u0131b",
+            "https://example.org/lib",
+            "example.org/lib\n",
+        ],
+    )
+    def test_path_it_downloads_nothing_under(self, path):
+        assert is_module_path(path) is False
 
 
 class TestDiscoverGoModDependencies:
@@ -372,6 +618,61 @@ replace github.com/local => ./local
         assert [(d.name, d.origin, d.group) for d in deps] == [
             ("github.com/local/gen", "../gen", DependencyGroup.DEV)
         ]
+
+    @pytest.mark.parametrize(
+        "replacement, expected",
+        [
+            ("example.net/fork/gen v0.5.1", ("example.net/fork/gen", DependencyGroup.DEV)),
+            ("../gen", ("example.com/kit/gen", DependencyGroup.DEV)),
+            # A directory the scan walks is the project's own code.
+            (".", None),
+        ],
+        ids=["module", "local-path", "own"],
+    )
+    @pytest.mark.parametrize("in_go_work", [False, True])
+    def test_tool_belongs_to_a_module_as_it_is_required(
+        self, tmp_path, replacement, expected, in_go_work
+    ):
+        # The tool is in example.com/kit/gen, whatever replaces that module:
+        # never in example.com/kit, which ships.
+        directive = f"replace example.com/kit/gen => {replacement}\n"
+        (tmp_path / "go.mod").write_text(
+            "module example.org/app\n"
+            "require example.com/kit v1.0.0\n"
+            "require example.com/kit/gen v0.5.0\n"
+            "tool example.com/kit/gen/cmd/mk\n" + ("" if in_go_work else directive),
+            encoding="utf-8",
+        )
+        if in_go_work:
+            (tmp_path / "go.work").write_text("use .\n" + directive, encoding="utf-8")
+        deps, _filtered = discover_go_mod_dependencies(tmp_path)
+        assert [(d.name, d.group) for d in deps] == [
+            ("example.com/kit", DependencyGroup.PROD),
+            *([expected] if expected else []),
+        ]
+
+    def test_replacement_under_the_path_of_a_tool_is_production(self, tmp_path):
+        # What example.com/lib is replaced by has the path of the tool, and is
+        # not the module the tool is in.
+        (tmp_path / "go.mod").write_text(
+            "require example.com/lib v1.0.0\n"
+            "replace example.com/lib => example.com/kit v1.0.0\n"
+            "tool example.com/kit/cmd/mk\n",
+            encoding="utf-8",
+        )
+        deps, _filtered = discover_go_mod_dependencies(tmp_path)
+        assert [(d.name, d.group) for d in deps] == [("example.com/kit", DependencyGroup.PROD)]
+
+    @pytest.mark.parametrize("own", ["go.mod", "sub/go.mod"])
+    def test_tool_of_the_project_marks_no_dependency(self, tmp_path, own):
+        # example.com/kit/app holds the tool; example.com/kit is a dependency
+        # whose path happens to be the start of its path.
+        _write(tmp_path / "go.mod", "module example.org/other\n")
+        _write(tmp_path / own, "module example.com/kit/app\n")
+        with (tmp_path / "go.mod").open("a", encoding="utf-8") as go_mod:
+            go_mod.write("require example.com/kit v1.0.0\ntool example.com/kit/app/cmd/mk\n")
+        deps, _filtered = discover_go_mod_dependencies(tmp_path)
+        assert [(d.name, d.group) for d in deps] == [("example.com/kit", DependencyGroup.PROD)]
 
     def test_workspace_module_replaced_by_an_unread_path_is_still_filtered(self, tmp_path):
         # The module is declared by a go.mod of the scanned tree, so it is
@@ -770,13 +1071,10 @@ class TestGoWorkUsePathConfinement:
     any filesystem call and recorded as a gap on ``go.work``.
     """
 
-    # The ``//host/share`` spelling cannot survive go.work parsing (see
-    # ``test_double_slash_use_is_cut_off_as_a_comment``); every other
-    # non-relative spelling reaches the lexical check.
-    @pytest.mark.parametrize("value", [v for v in _NON_RELATIVE_PATH_VALUES if "//" not in v])
+    @pytest.mark.parametrize("value", _NON_RELATIVE_PATH_VALUES)
     def test_non_relative_use_never_reaches_filesystem(self, tmp_path, monkeypatch, value):
         go_work = tmp_path / "go.work"
-        go_work.write_text(f'go 1.22\n\nuse (\n    ./sub\n    "{value}"\n)\n', encoding="utf-8")
+        go_work.write_text(f"go 1.22\n\nuse (\n    ./sub\n    `{value}`\n)\n", encoding="utf-8")
         (tmp_path / "sub").mkdir()
         (tmp_path / "sub" / "go.mod").write_text("module example.com/sub\n", encoding="utf-8")
         (tmp_path / "go.mod").write_text(
@@ -792,13 +1090,12 @@ class TestGoWorkUsePathConfinement:
             deps, filtered = discover_all_dependencies(tmp_path)
 
         assert [call for call in calls if "example.invalid" in call[1]] == []
-        # The recorder is live: the relative ``use`` beside it was resolved,
+        # The recorder is live: the relative ``use`` beside it was looked at,
         # and its go.mod probed and read.
-        assert ("resolve", str(tmp_path / "sub")) in calls
-        sub_go_mod = {
+        assert ("stat", str(tmp_path / "sub")) in calls
+        assert {"stat", "open"} <= {
             method for method, path in calls if Path(path).parts[-2:] == ("sub", "go.mod")
         }
-        assert {"is_file", "open"} <= sub_go_mod
         assert [d.name for d in deps] == ["github.com/external"]
         assert filtered["go"] == 1
 
@@ -818,36 +1115,93 @@ class TestGoWorkUsePathConfinement:
         assert (deps, filtered) == ([], 0)
         assert [d.path for d in diags if d.is_gap] == [go_work]
 
-    def test_double_slash_use_is_cut_off_as_a_comment(self, tmp_path, monkeypatch):
-        # ``//`` starts a line comment in go.work, so a forward-slash UNC
-        # value is truncated to an empty directory before it is ever treated
-        # as a path. Nothing reaches the filesystem under that name.
-        (tmp_path / "go.work").write_text(
-            'go 1.22\n\nuse "//example.invalid/share/target"\n', encoding="utf-8"
-        )
+    @pytest.mark.parametrize(
+        "use, gaps",
+        [
+            # ``//`` starts a comment outside a string: a ``use`` of nothing.
+            ("use //example.invalid/share/target", 1),
+            ("use . //example.invalid/share/target", 0),
+            # Inside one it does not.
+            ('use "//example.invalid/share/target"', 1),
+            ('use "// indirect //example.invalid/share/target"', 1),
+        ],
+    )
+    def test_double_slash_is_a_comment_outside_a_string_only(
+        self, tmp_path, monkeypatch, use, gaps
+    ):
+        go_work = tmp_path / "go.work"
+        go_work.write_text(f"go 1.22\n\n{use}\n", encoding="utf-8")
         calls = _record_path_io(monkeypatch, "example.invalid")
         with collect_read_diagnostics() as diags:
             deps, filtered = discover_go_mod_dependencies(tmp_path)
 
         assert [call for call in calls if "example.invalid" in call[1]] == []
         assert (deps, filtered) == ([], 0)
+        assert [d.path for d in diags if d.is_gap] == [go_work] * gaps
+
+    @pytest.mark.parametrize(
+        "use_dir", ["./" + "a" * 40_000, "../" + "b/" * 40_000], ids=["inside", "outside"]
+    )
+    def test_name_the_filesystem_refuses_ends_no_scan(self, tmp_path, use_dir):
+        go_work = _write(tmp_path / "go.work", f"use {use_dir}\nuse ./sub\n")
+        _write(tmp_path / "sub" / "go.mod", "module example.com/sub\n")
+        _write(tmp_path / "go.mod", "require example.com/sub v0.0.0\n")
+        with collect_read_diagnostics() as diags:
+            assert discover_go_mod_dependencies(tmp_path) == ([], 1)
+        assert [(d.path, d.is_gap) for d in diags] == [(go_work, True)]
+        assert "cannot be looked at" in diags[0].reason
+
+    def test_unreadable_go_work_line_is_a_gap(self, tmp_path):
+        go_work = _write(tmp_path / "go.work", "use ./a ./b\nuse ./sub\n")
+        _write(tmp_path / "sub" / "go.mod", "module example.com/sub\n")
+        _write(tmp_path / "go.mod", "require example.com/sub v0.0.0\n")
+        with collect_read_diagnostics() as diags:
+            assert discover_go_mod_dependencies(tmp_path) == ([], 1)
+        assert [(d.path, d.is_gap) for d in diags] == [(go_work, True)]
+        assert "a malformed `use` directive" in diags[0].reason
+
+    @pytest.mark.parametrize("use_dir", ["./link", "../project/link"])
+    def test_use_through_a_link_out_of_the_scanned_directory_is_not_followed(
+        self, tmp_path, monkeypatch, use_dir
+    ):
+        _write(tmp_path / "outside" / "go.mod", "module example.com/outside\n")
+        project = tmp_path / "project"
+        go_work = _write(project / "go.work", f"use {use_dir}\n")
+        _write(project / "go.mod", "require example.com/outside v1.0.0\n")
+        _link(monkeypatch, {project / "link": "../outside"})
+        with collect_read_diagnostics() as diags:
+            deps, filtered = discover_go_mod_dependencies(project)
+        assert ([d.name for d in deps], filtered) == (["example.com/outside"], 0)
+        assert [(d.path, d.is_gap) for d in diags] == [(go_work, True)]
+        assert "links out of the scanned directory" in diags[0].reason
+
+    def test_use_through_a_link_inside_the_scanned_directory_is_followed(
+        self, tmp_path, monkeypatch
+    ):
+        _write(tmp_path / "vendor" / "sub" / "go.mod", "module example.com/sub\n")
+        _write(tmp_path / "go.work", "use ./link\n")
+        _write(tmp_path / "go.mod", "require example.com/sub v1.0.0\n")
+        _link(monkeypatch, {tmp_path / "link": "vendor/sub"})
+        with collect_read_diagnostics() as diags:
+            assert discover_go_mod_dependencies(tmp_path) == ([], 1)
         assert diags == []
 
-    def test_comment_marker_cannot_smuggle_a_double_slash_value(self, tmp_path, monkeypatch):
-        # A line whose comment is the ``// indirect`` marker is kept whole by
-        # the comment stripper, so the value starts with ``//`` and is rejected
-        # by the lexical check instead.
-        go_work = tmp_path / "go.work"
-        go_work.write_text(
-            'go 1.22\n\nuse "// indirect //example.invalid/share/target"\n', encoding="utf-8"
-        )
+    def test_linked_go_work_is_not_looked_through(self, tmp_path, monkeypatch):
+        project = tmp_path / "project"
+        _write(project / "go.mod", "module example.com/app\n")
+        _write(project / "go.work", "")
+        _link(monkeypatch, {project / "go.work": "//example.invalid/share/go.work"})
         calls = _record_path_io(monkeypatch, "example.invalid")
         with collect_read_diagnostics() as diags:
-            deps, filtered = discover_go_mod_dependencies(tmp_path)
-
+            assert discover_go_mod_dependencies(project) == ([], 0)
         assert [call for call in calls if "example.invalid" in call[1]] == []
-        assert (deps, filtered) == ([], 0)
-        assert [d.path for d in diags if d.is_gap] == [go_work]
+        assert [(d.path, d.is_gap) for d in diags] == [(project / "go.work", True)]
+
+    def test_go_work_below_the_scanned_directory_is_not_read(self, tmp_path):
+        _write(tmp_path / "svc" / "go.work", "use .\nreplace example.org/lib => ../lib\n")
+        _write(tmp_path / "svc" / "go.mod", "require example.org/lib v1.0.0\n")
+        deps, _filtered = discover_go_mod_dependencies(tmp_path)
+        assert [(d.name, d.version_constraint) for d in deps] == [("example.org/lib", "v1.0.0")]
 
     def test_parent_relative_use_records_no_gap(self, tmp_path):
         # ``use ../sibling`` stays a relative reference: followed, no gap.
@@ -1040,26 +1394,37 @@ class TestGoWorkReplace:
 
 class TestIsTestFixtureGoMod:
     def test_top_level_go_mod_is_not_fixture(self, tmp_path):
-        assert _is_test_fixture_go_mod(tmp_path / "go.mod") is False
+        assert _is_test_fixture_go_mod(tmp_path / "go.mod", tmp_path) is False
 
     def test_testdata_at_any_depth_is_fixture(self, tmp_path):
         assert _is_test_fixture_go_mod(
-            tmp_path / "pkg" / "parser" / "testdata" / "normal" / "go.mod"
+            tmp_path / "pkg" / "parser" / "testdata" / "normal" / "go.mod", tmp_path
         )
-        assert _is_test_fixture_go_mod(tmp_path / "testdata" / "go.mod")
+        assert _is_test_fixture_go_mod(tmp_path / "testdata" / "go.mod", tmp_path)
         assert _is_test_fixture_go_mod(
-            tmp_path / "a" / "b" / "c" / "testdata" / "x" / "y" / "z" / "go.mod"
+            tmp_path / "a" / "b" / "c" / "testdata" / "x" / "y" / "z" / "go.mod", tmp_path
         )
 
     def test_similar_but_not_testdata_is_not_fixture(self, tmp_path):
         # Don't accidentally exclude legitimate paths whose components
         # merely contain the substring ``testdata`` — only the exact
         # directory name counts.
-        assert _is_test_fixture_go_mod(tmp_path / "mytestdata" / "go.mod") is False
-        assert _is_test_fixture_go_mod(tmp_path / "testdataset" / "go.mod") is False
+        assert _is_test_fixture_go_mod(tmp_path / "mytestdata" / "go.mod", tmp_path) is False
+        assert _is_test_fixture_go_mod(tmp_path / "testdataset" / "go.mod", tmp_path) is False
+
+    def test_directory_the_project_is_kept_in_does_not_count(self, tmp_path):
+        project = tmp_path / "testdata" / "project"
+        assert _is_test_fixture_go_mod(project / "go.mod", project) is False
+        assert _is_test_fixture_go_mod(project / "testdata" / "go.mod", project) is True
 
 
 class TestWorkspaceLocalTestdataFilter:
+    def test_project_kept_under_testdata_still_knows_its_modules(self, tmp_path):
+        project = tmp_path / "testdata" / "project"
+        _write(project / "lib" / "go.mod", "module example.com/lib\n")
+        _write(project / "go.mod", "require example.com/lib v0.0.0\n")
+        assert discover_go_mod_dependencies(project) == ([], 1)
+
     def test_testdata_go_mod_does_not_shadow_real_require(self, tmp_path):
         # A test fixture declares ``module golang.org/x/xerrors`` to exercise
         # the parser. Without the testdata filter, that declaration would

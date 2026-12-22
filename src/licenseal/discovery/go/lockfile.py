@@ -16,8 +16,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from licenseal.discovery._read import decode_text
+from licenseal.discovery._read import decode_lockfile_text, record_unread_declaration
 from licenseal.discovery._walk import walk_project_files
+from licenseal.discovery.go.go_mod import is_module_path
 
 
 def find_go_lockfiles(
@@ -34,17 +35,21 @@ def parse_go_sum_entries(path: Path) -> list[tuple[str, str]]:
 
     Drops the ``/go.mod``-suffixed rows (paired with each ``.zip`` row) and
     dedupes by ``(module, version)``. Returns the entries in the order they
-    first appear in the file.
+    first appear in the file. A line that is not a row is a gap, and so is a row
+    for a module path under which Go downloads nothing.
     """
-    text = decode_text(path)
+    text = decode_lockfile_text(path)
     if text is None:
         return []
 
     seen: set[tuple[str, str]] = set()
     out: list[tuple[str, str]] = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         parts = line.split()
-        if len(parts) < 3:
+        if not parts:
+            continue
+        if len(parts) != 3 or not is_module_path(parts[0]):
+            record_unread_declaration(path, "a malformed row")
             continue
         module_path, version = parts[0], parts[1]
         # ``<module> <version>/go.mod <h1:...>`` rows carry the suffix on the
