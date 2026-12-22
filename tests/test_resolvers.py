@@ -12,6 +12,7 @@ import pytest
 import respx
 
 from licenseal.analysis.compatibility import check_compatibility
+from licenseal.analysis.risk import KNOWN_SPDX_IDS, classify_risk
 from licenseal.models import (
     CompatibilityVerdict,
     Dependency,
@@ -4134,6 +4135,57 @@ class TestDepsDevMultiEntryGrouping:
         )
         assert info.license_id == license_id
         assert info.all_apply_license_id == all_apply
+
+    @pytest.mark.parametrize(
+        "licenses, license_id, verdict",
+        [
+            # The entry a publisher wrote as an expression binds both of its
+            # licenses, beside another entry as on its own.
+            (
+                ["GPL-2.0-only AND LGPL-2.1-only", "MIT"],
+                "GPL-2.0-only AND LGPL-2.1-only AND MIT",
+                CompatibilityVerdict.INCOMPATIBLE,
+            ),
+            (
+                ["CDDL-1.0 AND GPL-2.0-only", "GPL-2.0-only"],
+                "CDDL-1.0 AND GPL-2.0-only",
+                CompatibilityVerdict.INCOMPATIBLE,
+            ),
+            # An entry that cannot be read leaves the array unread.
+            (["MIT", "house terms"], "UNKNOWN", CompatibilityVerdict.UNKNOWN),
+            (["GPL-3.0-only", "house terms"], "UNKNOWN", CompatibilityVerdict.INCOMPATIBLE),
+        ],
+    )
+    @respx.mock
+    def test_entries_are_read_one_by_one(self, licenses, license_id, verdict):
+        info = self._resolve(licenses)
+        assert info.license_id == license_id
+        assert info.all_apply_license_id == ""
+        assert check_compatibility("MIT", info).verdict == verdict
+
+    def test_entry_that_is_a_list_keeps_both_readings(self):
+        licenses = {"licenses": ["MIT/GPL-3.0-only", "ISC"]}
+        info = _license_info_from_version_object(_go_dep(), "1.0.0", licenses, system="NPM")
+        assert info.license_id == "(GPL-3.0-only OR MIT) AND ISC"
+        assert info.all_apply_license_id == "GPL-3.0-only AND ISC AND MIT"
+        assert check_compatibility("MIT", info).verdict == CompatibilityVerdict.UNKNOWN
+        cargo = _license_info_from_version_object(_go_dep(), "1.0.0", licenses, system="CARGO")
+        assert cargo.license_id == "(GPL-3.0-only OR MIT) AND ISC"
+        assert cargo.all_apply_license_id == ""
+
+    @respx.mock
+    def test_array_longer_than_a_declared_string_is_judged(self):
+        # A module that bundles many projects lists the license of each.
+        permissive = sorted(
+            (name for name in KNOWN_SPDX_IDS if classify_risk(name) == RiskLevel.PERMISSIVE),
+            key=str.lower,
+        )[:120]
+        assert len(" AND ".join(permissive)) > 1000
+        info = self._resolve(permissive)
+        assert info.license_id == " AND ".join(permissive)
+        assert check_compatibility("MIT", info).verdict == CompatibilityVerdict.COMPATIBLE
+        info = self._resolve([*permissive, "GPL-3.0-only"])
+        assert check_compatibility("MIT", info).verdict == CompatibilityVerdict.INCOMPATIBLE
 
     @pytest.mark.parametrize(
         "licenses, expected",

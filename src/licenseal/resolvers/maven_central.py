@@ -46,6 +46,7 @@ import httpx
 from licenseal.analysis.spdx import (
     all_apply_reading,
     and_join_licenses,
+    conjoin_licenses,
     declares_unlisted_license,
     normalize_license,
     spdx_from_license_url,
@@ -576,9 +577,7 @@ def resolve_maven_central_license(
             resolved_version=pinned,
             from_registry=True,
             all_apply_license_id=(
-                normalize_license(and_join_licenses(all_apply_parts))
-                if all_apply_parts != normalized_parts
-                else ""
+                conjoin_licenses(all_apply_parts) if all_apply_parts != normalized_parts else ""
             ),
         )
 

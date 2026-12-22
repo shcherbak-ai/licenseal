@@ -29,6 +29,7 @@ from licenseal.analysis.spdx import (
     and_join_licenses,
     canonical_license_id,
     collapse_bundled_license_pairs,
+    conjoin_licenses,
     normalize_license,
 )
 from licenseal.cli import main
@@ -2289,9 +2290,8 @@ class TestDeprecatedIdPairConflicts:
     def test_survivor_of_a_collapsed_pair_conflicts_like_its_current_id(self):
         # In a deps.dev array, ``LGPL-3.0`` beside ``GPL-3.0`` collapses to
         # its LGPL entry, which a GPL-2.0-only project cannot take.
-        li = _make_license_info(
-            collapse_bundled_license_pairs(normalize_license("LGPL-3.0 AND GPL-3.0"))
-        )
+        entries = [normalize_license(entry) for entry in ("LGPL-3.0", "GPL-3.0")]
+        li = _make_license_info(conjoin_licenses(collapse_bundled_license_pairs(entries)))
         assert li.license_id == "LGPL-3.0-only"
         assert check_compatibility("GPL-2.0-only", li).verdict == CompatibilityVerdict.INCOMPATIBLE
 

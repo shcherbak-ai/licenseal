@@ -26,6 +26,10 @@ _MAX_LICENSE_LENGTH = 1000
 # anything longer is prose.
 _MAX_EXPRESSION_LENGTH = 200
 
+# Longest conjunction composed from the entries of a license list. It leaves
+# room for every license of a repository that bundles many projects.
+_MAX_CONJUNCTION_LENGTH = 10_000
+
 _EXPRESSION_OPERATORS = frozenset({"OR", "AND", "WITH"})
 
 _ASCII_LOWERCASE = str.maketrans(ascii_uppercase, ascii_lowercase)
@@ -1238,6 +1242,18 @@ def and_join_licenses(expressions: Iterable[str]) -> str:
     )
 
 
+def conjoin_licenses(expressions: Iterable[str]) -> str:
+    """Canonical conjunction of normalized license expressions.
+
+    For the entries of a license list, each normalized by itself: an entry
+    that is an expression stays one operand of the result, and the length of
+    the list does not count against the cap of a declared string, which
+    bounds each entry. ``UNKNOWN`` past :data:`_MAX_CONJUNCTION_LENGTH`.
+    """
+    conjunction = and_join_licenses(expressions)
+    return "UNKNOWN" if len(conjunction) > _MAX_CONJUNCTION_LENGTH else _canon(conjunction)
+
+
 _LGPL_VARIANT_RE = re.compile(
     r"^LGPL-(?P<ver>\d+(?:\.\d+)*)(?:-only|-or-later)?$",
     re.IGNORECASE,
@@ -1246,76 +1262,53 @@ _GPL_VARIANT_RE = re.compile(
     r"^GPL-(?P<ver>\d+(?:\.\d+)*)(?:-only|-or-later)?$",
     re.IGNORECASE,
 )
-_CDDL_GPL_CPE_AND_RE = re.compile(r"^CDDL-\d+(?:\.\d+)* AND GPL-2\.0-with-classpath-exception$")
+_CDDL_RE = re.compile(r"^CDDL-\d+(?:\.\d+)*$")
 
 
-def collapse_bundled_license_pairs(expr: str) -> str:
+def collapse_bundled_license_pairs(entries: list[str]) -> list[str]:
     """Rewrite the two license pairs a deps.dev array lists side by side
     without both binding.
 
-    For the conjunction a multi-entry deps.dev ``licenses`` array is joined
-    into, and nothing else: an entry there is a license text the matcher
-    found, not an operand a publisher wrote. An expression from any other
-    source, the join of a POM's ``<licenses>`` and a review entry keep their
-    operators and never pass through here.
+    For the normalized entries of a multi-entry deps.dev ``licenses`` array,
+    and nothing else: an entry there is a license text the matcher found, not
+    an operand a publisher wrote. An entry that is itself an expression is
+    left as it is. The entries of a POM's ``<licenses>`` never pass through
+    here.
 
     * ``LGPL-X.Y AND GPL-X.Y`` → ``LGPL-X.Y``. The LGPL license text
       embeds the GPL by reference (LGPL packages routinely ship both
       LICENSE files), so deps.dev's ``licensecheck`` returns both when
       it scans the source tree. Complying with LGPL already satisfies
-      GPL. Triggered when the AND-chain contains
+      GPL. Triggered when the array holds
       ``LGPL-X.Y[-only|-or-later]`` and any ``GPL-X.Y[-only|-or-later]``
       of the same X.Y; the GPL variants are dropped. The LGPL-2.1 +
       GPL-2.0 case is also covered (LGPL-2.1 explicitly references
       GPL-2.0).
 
-    * Exact ``CDDL-X.Y AND GPL-2.0-with-classpath-exception`` →
+    * Exactly ``CDDL-X.Y`` and ``GPL-2.0-with-classpath-exception`` →
       ``CDDL-X.Y OR GPL-2.0-with-classpath-exception``. The
       Sun/Oracle dual license used by ``javax.*`` APIs and most Jakarta
       EE specifications, whose two license texts arrive as two entries.
-      Narrow to the exact two-operand shape so an AND in a longer
-      compound, which may genuinely mean all-apply, is not reinterpreted.
-
-    ``expr`` is a normalized expression (:func:`normalize_license`), so
-    operand order is deterministic and string-matching is safe.
+      Narrow to an array of these two, so that a longer one, which may
+      genuinely mean all-apply, is not reinterpreted.
     """
-    # Exact-shape Sun/Oracle javax.* pattern: rewrite AND → OR.
-    if _CDDL_GPL_CPE_AND_RE.match(expr):
-        return expr.replace(" AND ", " OR ", 1)
+    cddl = [entry for entry in entries if _CDDL_RE.match(entry)]
+    if len(cddl) == 1 and set(entries) == {*cddl, "GPL-2.0-with-classpath-exception"}:
+        return [" OR ".join(entries)]
 
-    if " AND " not in expr:
-        return expr
-    parts = _split_top_level(expr, " AND ")
-
-    lgpl_versions: set[str] = set()
-    gpl_indices: list[tuple[int, str]] = []
-    for i, part in enumerate(parts):
-        lgpl_match = _LGPL_VARIANT_RE.match(part)
-        if lgpl_match:
-            lgpl_versions.add(lgpl_match.group("ver"))
-            continue
-        gpl_match = _GPL_VARIANT_RE.match(part)
-        if gpl_match:
-            gpl_indices.append((i, gpl_match.group("ver")))
-
-    if not lgpl_versions or not gpl_indices:
-        return expr
-
-    drop: set[int] = set()
-    for idx, gpl_ver in gpl_indices:
-        if gpl_ver in lgpl_versions:
-            drop.add(idx)
-            continue
-        # LGPL-2.1 explicitly references GPL-2.0 — same inclusion relation.
-        if gpl_ver == "2.0" and "2.1" in lgpl_versions:
-            drop.add(idx)
-
-    if not drop:
-        return expr
-    remaining = [p for j, p in enumerate(parts) if j not in drop]
-    if len(remaining) == 1:
-        return remaining[0]
-    return " AND ".join(remaining)
+    included: set[str] = set()
+    for entry in entries:
+        lgpl = _LGPL_VARIANT_RE.match(entry)
+        if lgpl:
+            included.add(lgpl.group("ver"))
+            if lgpl.group("ver") == "2.1":
+                # LGPL-2.1 explicitly references GPL-2.0.
+                included.add("2.0")
+    return [
+        entry
+        for entry in entries
+        if not ((gpl := _GPL_VARIANT_RE.match(entry)) and gpl.group("ver") in included)
+    ]
 
 
 def normalize_license(raw: str) -> str:
@@ -1398,7 +1391,7 @@ def all_apply_reading(raw: str, *, slash_is_choice: bool = False) -> str:
     (:func:`license_list_items`).
     """
     items = license_list_items(raw, slash_is_choice=slash_is_choice)
-    return normalize_license(and_join_licenses(items)) if items else ""
+    return conjoin_licenses(items) if items else ""
 
 
 def unresolved_list_readings(raw: str) -> tuple[str, str]:
@@ -1441,7 +1434,7 @@ def read_license_array(entries: Iterable[str]) -> tuple[str, str]:
     alternatives = _unconfirmed_alternatives(items)
     return (
         _canonicalize_spdx_operands(" OR ".join(items)),
-        normalize_license(and_join_licenses(alternatives)) if alternatives else "",
+        conjoin_licenses(alternatives) if alternatives else "",
     )
 
 

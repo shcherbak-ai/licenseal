@@ -43,6 +43,7 @@ from licenseal.analysis.spdx import (
     all_apply_reading,
     and_join_licenses,
     collapse_bundled_license_pairs,
+    conjoin_licenses,
     normalize_license,
     read_license_array,
 )
@@ -163,10 +164,8 @@ def _licenses_to_spdx(licenses_field: object, *, system: str = "") -> str:
     * For every other system, join with ``AND`` (the conservative /
       more-restrictive choice; the user can override via
       ``licenseal.review.toml``). An entry that is itself an ``OR``
-      expression is parenthesised, so every entry stays binding. Two pairs
-      of entries that the matcher reports side by side without both
-      binding are rewritten when the join is normalized
-      (:func:`~licenseal.analysis.spdx.collapse_bundled_license_pairs`).
+      expression is parenthesised, so every entry stays binding. The
+      license itself is read from the entries (:func:`_read_conjunction`).
 
     deps.dev surfaces ``"non-standard"`` for packages whose ``<licenseUrl>``
     (NuGet) or ``<license>`` (Maven) tag couldn't be matched to an SPDX
@@ -217,6 +216,28 @@ def _license_entries(licenses_field: object) -> list[str]:
         if entry not in collected:
             collected.append(entry)
     return collected
+
+
+def _read_conjunction(entries: list[str], *, slash_is_choice: bool) -> tuple[str, str]:
+    """``(license_id, all_apply_license_id)`` of an array whose entries all apply.
+
+    The entries are the license texts the matcher found side by side. Each is
+    read by itself, so an entry that is an expression keeps its operands and
+    the length of the array is no reason to read none of it. An entry that is
+    a comma- or slash-separated list keeps both readings. An entry that
+    cannot be read leaves the array unread.
+    """
+    choice = [normalize_license(entry) for entry in entries]
+    if "UNKNOWN" in choice:
+        return "UNKNOWN", ""
+    all_apply = [
+        all_apply_reading(entry, slash_is_choice=slash_is_choice) or read
+        for entry, read in zip(entries, choice, strict=True)
+    ]
+    return (
+        conjoin_licenses(collapse_bundled_license_pairs(choice)),
+        conjoin_licenses(collapse_bundled_license_pairs(all_apply)) if all_apply != choice else "",
+    )
 
 
 def _repo_url_from_links(links_field: object) -> str:
@@ -278,17 +299,16 @@ def _license_info_from_version_object(
     licenses = version_object.get("licenses")
     raw_license = _licenses_to_spdx(licenses, system=system)
     entries = _license_entries(licenses)
-    all_apply_license_id = ""
+    slash_is_choice = system == "CARGO"
     if system in _UNDEFINED_LIST_SYSTEMS:
         normalized, all_apply_license_id = read_license_array(entries)
     elif len(entries) > 1:
-        # Several entries are the license texts the matcher found side by
-        # side. Two such pairs do not both bind; an entry that is itself an
-        # expression is never rewritten.
-        normalized = collapse_bundled_license_pairs(normalize_license(raw_license))
+        normalized, all_apply_license_id = _read_conjunction(
+            entries, slash_is_choice=slash_is_choice
+        )
     else:
         normalized = normalize_license(raw_license)
-        all_apply_license_id = all_apply_reading(raw_license, slash_is_choice=system == "CARGO")
+        all_apply_license_id = all_apply_reading(raw_license, slash_is_choice=slash_is_choice)
     repo_url = _repo_url_from_links(version_object.get("links"))
 
     # ``versionKey.version`` echoes the version we asked for; prefer it over

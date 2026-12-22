@@ -16,6 +16,7 @@ from licenseal.analysis.spdx import (
     _ALTERNATIVES_BY_OWN_TERMS,
     _CLASSIFIER_MAP,
     _LICENSE_URL_PREFIXES,
+    _MAX_CONJUNCTION_LENGTH,
     _MAX_DECLARATION_LENGTH,
     _MAX_LICENSE_LENGTH,
     _NORMALIZATION_MAP,
@@ -24,6 +25,7 @@ from licenseal.analysis.spdx import (
     and_join_licenses,
     canonical_license_id,
     collapse_bundled_license_pairs,
+    conjoin_licenses,
     declares_proprietary,
     declares_unlisted_license,
     is_license_file_pointer,
@@ -955,6 +957,16 @@ class TestOversizedLicenseString:
         assert len(raw) == _MAX_LICENSE_LENGTH + 1
         assert normalize_license(raw) == "UNKNOWN"
 
+    def test_expression_of_many_licenses_reads_like_a_short_one(self):
+        licenses = ["0BSD", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause"]
+        licenses += ["BSD-3-Clause-LBNL", "BSD-3-Clause-Open-MPI", "BSL-1.0", "GPL-3.0-only"]
+        licenses += ["ISC", "libpng-2.0", "MIT", "MPL-2.0", "NCSA", "SomeVendor-1.0", "Zlib"]
+        for joined in (" AND ".join(licenses), " OR ".join(licenses)):
+            assert len(joined) > 200
+            assert normalize_license(joined) == joined
+        grouped = f"({' OR '.join(licenses)}) AND Unlicense"
+        assert normalize_license(grouped) == grouped
+
     def test_long_recognizable_shapes_are_unknown_over_the_cap(self):
         padding = "x" * _MAX_LICENSE_LENGTH
         # Each would resolve if it were short (see the controls below).
@@ -1593,86 +1605,95 @@ class TestLicenseNames:
 
 
 class TestBundledLicensePairs:
-    """The two pairs the deps.dev join rewrites in a multi-entry ``licenses``
-    array: a GPL text listed beside the LGPL that refers to it, and the
+    """The two pairs a multi-entry deps.dev ``licenses`` array is rewritten
+    for: a GPL text listed beside the LGPL that refers to it, and the
     Sun/Oracle CDDL + GPL-with-Classpath dual license listed as two entries.
 
-    :func:`collapse_bundled_license_pairs` takes the normalized join, as the
-    deps.dev resolver hands it over.
+    :func:`collapse_bundled_license_pairs` takes the normalized entries, as
+    the deps.dev resolver hands them over.
     """
 
     @staticmethod
-    def _joined(expression: str) -> str:
-        return collapse_bundled_license_pairs(normalize_license(expression))
+    def _collapsed(*entries: str) -> list[str]:
+        return collapse_bundled_license_pairs([normalize_license(entry) for entry in entries])
 
     def test_lgpl_and_gpl_same_version_collapses_to_lgpl(self):
-        # An LGPL package that also ships the GPL text, after operand canonicalization:
-        # GPL-3.0 AND GPL-3.0-or-later AND LGPL-3.0 → LGPL-3.0. The surviving
-        # LGPL operand is in its current spelling.
-        assert self._joined("LGPL-3.0 AND GPL-3.0") == "LGPL-3.0-only"
-        assert self._joined("GPL-3.0 AND LGPL-3.0") == "LGPL-3.0-only"
-        assert self._joined("GPL-3.0 AND GPL-3.0-or-later AND LGPL-3.0") == "LGPL-3.0-only"
-        assert self._joined("GPL-3.0+ AND LGPL-3.0+") == "LGPL-3.0-or-later"
+        # An LGPL package that also ships the GPL text. The surviving LGPL
+        # entry is in its current spelling.
+        assert self._collapsed("LGPL-3.0", "GPL-3.0") == ["LGPL-3.0-only"]
+        assert self._collapsed("GPL-3.0", "LGPL-3.0") == ["LGPL-3.0-only"]
+        assert self._collapsed("GPL-3.0", "GPL-3.0-or-later", "LGPL-3.0") == ["LGPL-3.0-only"]
+        assert self._collapsed("GPL-3.0+", "LGPL-3.0+") == ["LGPL-3.0-or-later"]
 
     def test_lgpl_2_1_and_gpl_2_0_collapses(self):
         # LGPL-2.1 explicitly references GPL-2.0 in its text — same
         # inclusion relationship as the matching-X.Y case.
-        assert self._joined("LGPL-2.1 AND GPL-2.0") == "LGPL-2.1-only"
-        assert self._joined("GPL-2.0-only AND LGPL-2.1-only") == "LGPL-2.1-only"
+        assert self._collapsed("LGPL-2.1", "GPL-2.0") == ["LGPL-2.1-only"]
+        assert self._collapsed("GPL-2.0-only", "LGPL-2.1-only") == ["LGPL-2.1-only"]
 
     def test_lgpl_only_and_gpl_or_later_variants_collapse(self):
         # ``-only`` / ``-or-later`` SPDX suffixes shouldn't block the
         # match — the inclusion relation is per license family, not
         # per exact identifier string.
-        assert self._joined("LGPL-3.0-only AND GPL-3.0-or-later") == "LGPL-3.0-only"
+        assert self._collapsed("LGPL-3.0-only", "GPL-3.0-or-later") == ["LGPL-3.0-only"]
 
-    def test_lgpl_without_gpl_left_alone(self):
-        assert self._joined("LGPL-3.0") == "LGPL-3.0-only"
-        assert self._joined("LGPL-3.0-only AND MIT") == "LGPL-3.0-only AND MIT"
+    @pytest.mark.parametrize(
+        "entries",
+        [
+            # The inclusion only goes one way.
+            ["LGPL-3.0-only"],
+            ["LGPL-3.0-only", "MIT"],
+            ["GPL-3.0-only"],
+            ["GPL-2.0-only", "GPL-3.0-only"],
+            # LGPL-3.0 references GPL-3.0, not GPL-2.0.
+            ["LGPL-3.0-only", "GPL-2.0-only"],
+            # An entry that is an expression is what somebody wrote, not two
+            # texts found side by side.
+            ["GPL-2.0-only AND LGPL-2.1-only", "MIT"],
+            ["GPL-3.0-only AND MIT", "LGPL-3.0-only"],
+            ["LGPL-3.0-only AND MIT", "GPL-3.0-only"],
+            ["CDDL-1.0 AND GPL-2.0-with-classpath-exception", "MIT"],
+            ["GPL-3.0-only OR LGPL-3.0-only", "MIT"],
+            # A longer array might genuinely be all-apply.
+            ["Apache-2.0", "CDDL-1.0", "GPL-2.0-with-classpath-exception"],
+            ["CDDL-1.0", "CDDL-1.1", "GPL-2.0-with-classpath-exception"],
+        ],
+    )
+    def test_any_other_array_is_left_alone(self, entries):
+        assert self._collapsed(*entries) == entries
 
-    def test_gpl_without_lgpl_left_alone(self):
-        # GPL by itself stays as-is — the inclusion only goes one way.
-        assert self._joined("GPL-3.0") == "GPL-3.0-only"
-        assert self._joined("GPL-2.0-only AND GPL-3.0-only") == "GPL-2.0-only AND GPL-3.0-only"
+    def test_lgpl_and_gpl_beside_other_licenses(self):
+        # Drop the GPL (LGPL subsumes it), keep Apache.
+        assert self._collapsed("Apache-2.0", "GPL-3.0", "LGPL-3.0") == [
+            "Apache-2.0",
+            "LGPL-3.0-only",
+        ]
 
-    def test_mismatched_versions_not_collapsed(self):
-        # LGPL-3.0 + GPL-2.0 is NOT a known inclusion pair (LGPL-3.0
-        # references GPL-3.0, not GPL-2.0). Keep AND.
-        assert self._joined("LGPL-3.0 AND GPL-2.0") == "GPL-2.0-only AND LGPL-3.0-only"
+    @pytest.mark.parametrize("cddl", ["CDDL-1.0", "CDDL-1.1"])
+    def test_cddl_and_gpl_classpath_exception_becomes_or(self, cddl):
+        # The Sun/Oracle javax.* dual license, listed as two entries.
+        choice = f"{cddl} OR GPL-2.0-with-classpath-exception"
+        assert self._collapsed(cddl, "GPL-2.0-with-classpath-exception") == [choice]
+        reversed_entries = self._collapsed("GPL-2.0-with-classpath-exception", cddl)
+        assert [normalize_license(entry) for entry in reversed_entries] == [choice]
 
-    def test_lgpl_and_gpl_chain_with_other_licenses(self):
-        # Mixed compound: LGPL+GPL+Apache. Drop the GPL (LGPL subsumes
-        # it), keep Apache. The result is the operand-canonical join of
-        # the remaining two.
-        assert self._joined("Apache-2.0 AND GPL-3.0 AND LGPL-3.0") == (
-            "Apache-2.0 AND LGPL-3.0-only"
-        )
 
-    def test_cddl_and_gpl_classpath_exception_becomes_or(self):
-        # The Sun/Oracle javax.* dual license, listed as two entries. Exact
-        # two-operand shape only.
-        assert (
-            self._joined("CDDL-1.0 AND GPL-2.0-with-classpath-exception")
-            == "CDDL-1.0 OR GPL-2.0-with-classpath-exception"
-        )
-        # CDDL-1.1 variant — same Sun/Oracle pattern.
-        assert (
-            self._joined("CDDL-1.1 AND GPL-2.0-with-classpath-exception")
-            == "CDDL-1.1 OR GPL-2.0-with-classpath-exception"
-        )
+class TestConjoinLicenses:
+    """The conjunction of the entries of a license list, each normalized."""
 
-    def test_cddl_gpl_cpe_chain_with_other_licenses_not_collapsed(self):
-        # Narrow pattern: only the exact two-operand AND gets the OR
-        # rewrite. A three-license chain might genuinely be all-apply,
-        # so we leave it. ``Apache-2.0 AND CDDL-1.0 AND
-        # GPL-2.0-with-classpath-exception`` keeps its AND.
-        result = self._joined("Apache-2.0 AND CDDL-1.0 AND GPL-2.0-with-classpath-exception")
-        assert " OR " not in result
-        assert result == "Apache-2.0 AND CDDL-1.0 AND GPL-2.0-with-classpath-exception"
+    def test_entry_that_is_an_expression_stays_one_operand(self):
+        assert conjoin_licenses(["MIT OR ISC", "Zlib"]) == "(ISC OR MIT) AND Zlib"
+        assert conjoin_licenses(["MIT AND ISC", "Zlib", "MIT"]) == "ISC AND MIT AND Zlib"
+        assert conjoin_licenses(["MIT"]) == "MIT"
 
-    def test_expression_without_a_conjunction_is_left_alone(self):
-        for expression in ("MIT", "GPL-3.0-only OR LGPL-3.0-only", "UNKNOWN"):
-            assert self._joined(expression) == expression
+    def test_list_longer_than_a_declared_string_is_read(self):
+        licenses = sorted(KNOWN_SPDX_IDS, key=str.lower)[:200]
+        conjunction = conjoin_licenses(licenses)
+        assert _MAX_LICENSE_LENGTH < len(conjunction) < _MAX_CONJUNCTION_LENGTH
+        assert len(conjunction.split(" AND ")) == len(licenses)
+
+    def test_list_of_a_hostile_length_is_not(self):
+        assert conjoin_licenses(["MIT"] * _MAX_CONJUNCTION_LENGTH) == "UNKNOWN"
 
 
 class TestLicenseLists:
