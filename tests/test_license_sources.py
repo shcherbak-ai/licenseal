@@ -1547,6 +1547,124 @@ class TestSecondSourceBesideAnUnreadableDeclaration:
         assert (dep["license"], dep["verdict"]) == ("MIT", "compatible")
 
 
+_WHEEL = "https://files.pythonhosted.org/packages/aa/bb/dep-1.0.0-py3-none-any.whl"
+
+
+def _pinned_pypi_release(tmp_path, info: dict, sidecar: str | None) -> respx.Route:
+    """A pinned release with ``info``, the metadata of its wheel (``None``: no
+    wheel), and a newer release under MIT. Returns the route of the latter."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "app"\nversion = "0.1.0"\nlicense = "MIT"\n'
+        'dependencies = ["dep==1.0.0"]\n'
+    )
+    urls = [] if sidecar is None else [{"packagetype": "bdist_wheel", "url": _WHEEL}]
+    respx.get("https://pypi.org/pypi/dep/1.0.0/json").mock(
+        return_value=httpx.Response(
+            200,
+            json={"info": {"version": "1.0.0", "requires_dist": [], **info}, "urls": urls},
+        )
+    )
+    respx.get(_WHEEL + ".metadata").mock(return_value=httpx.Response(200, text=sidecar or ""))
+    return respx.get("https://pypi.org/pypi/dep/json").mock(
+        return_value=httpx.Response(200, json={"info": {"version": "2.0.0", "license": "MIT"}})
+    )
+
+
+class TestLongLicenseExpression:
+    """A license expression is read as one at any length. The rule for a pasted
+    license text is the legacy license field's."""
+
+    # Longer than an expression that is read, with copyleft at its end.
+    _EXPRESSION = " AND ".join(["MIT", "BSD-3-Clause", "ISC"] * 50 + ["GPL-3.0-only"])
+
+    @pytest.mark.parametrize(
+        ("beside", "verdict"),
+        [
+            ({}, "unknown"),
+            ({"license": "MIT"}, "unknown"),
+            ({"classifiers": [_MIT_CLASSIFIER]}, "unknown"),
+            ({"classifiers": [_GPL3_CLASSIFIER]}, "incompatible"),
+            # Each of the two is a source of its own.
+            ({"license": "MIT", "classifiers": [_GPL3_CLASSIFIER]}, "incompatible"),
+            ({"license": "GPL-3.0-only", "classifiers": [_MIT_CLASSIFIER]}, "incompatible"),
+            ({"license": "MIT/GPL-3.0-only", "classifiers": [_MIT_CLASSIFIER]}, "unknown"),
+        ],
+    )
+    @respx.mock
+    def test_no_other_source_replaces_it(self, tmp_path, beside, verdict):
+        latest = _pinned_pypi_release(
+            tmp_path, {"license_expression": self._EXPRESSION, **beside}, None
+        )
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["license_raw"]) == ("UNKNOWN", self._EXPRESSION)
+        assert (dep["verdict"], dep["estimated"]) == (verdict, [])
+        assert not latest.called
+
+    @respx.mock
+    def test_expression_on_many_lines_is_read(self, tmp_path):
+        expression = " AND\n".join(["MIT", "BSD-3-Clause", "ISC"] * 15 + ["GPL-3.0-only"])
+        _pinned_pypi_release(tmp_path, {"license_expression": expression, "license": "MIT"}, None)
+        exit_code, dep = _check(tmp_path, "--no-strict")
+        assert exit_code == 1
+        assert dep["license"] == "BSD-3-Clause AND GPL-3.0-only AND ISC AND MIT"
+        assert dep["verdict"] == "incompatible"
+
+    @respx.mock
+    def test_wheel_metadata(self, tmp_path):
+        latest = _pinned_pypi_release(
+            tmp_path,
+            {},
+            f"Metadata-Version: 2.4\nLicense: MIT\nLicense-Expression: {self._EXPRESSION}\n\n",
+        )
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["license_raw"]) == ("UNKNOWN", self._EXPRESSION)
+        assert not latest.called
+
+
+class TestWheelMetadataBesideADeclaration:
+    """The metadata of a release's wheel is one more second source beside a
+    license its JSON declares in words nobody can read."""
+
+    @pytest.mark.parametrize(
+        ("info", "sidecar", "license_id", "verdict"),
+        [
+            ({"license": "MIT (non-commercial use only)"}, "License: MIT", "UNKNOWN", "unknown"),
+            ({"license": "Acme terms"}, "License-Expression: MIT", "UNKNOWN", "unknown"),
+            ({"license": "Acme terms"}, "License: GPL-3.0-only", "UNKNOWN", "incompatible"),
+            # What it permits takes nothing from the classifier.
+            (
+                {"license": "MIT (non-commercial use only)", "classifiers": [_GPL3_CLASSIFIER]},
+                "License: MIT",
+                "UNKNOWN",
+                "incompatible",
+            ),
+            # A family takes its version, and no other license.
+            ({"license": "LGPL"}, "License-Expression: LGPL-2.1-only", "LGPL-2.1-only", "warning"),
+            ({"license": "LGPL"}, "License-Expression: MIT", "LGPL", "warning"),
+            ({"license": "LGPL"}, "License: GPL-3.0-only", "LGPL", "incompatible"),
+            # A field that declares nothing leaves the answer to it.
+            ({"license": "Dual License"}, "License: MIT", "MIT", "compatible"),
+        ],
+    )
+    @respx.mock
+    def test_it_never_replaces_the_declaration(self, tmp_path, info, sidecar, license_id, verdict):
+        latest = _pinned_pypi_release(tmp_path, info, f"Metadata-Version: 2.4\n{sidecar}\n\n")
+        _, dep = _check(tmp_path)
+        assert (dep["license"], dep["verdict"], dep["estimated"]) == (license_id, verdict, [])
+        assert not latest.called
+
+    @respx.mock
+    def test_the_same_words_in_both_are_one_source(self, tmp_path):
+        _pinned_pypi_release(
+            tmp_path, {"license": "LGPL"}, "Metadata-Version: 2.1\nLicense: LGPL\n"
+        )
+        _, dep = _check(tmp_path)
+        assert (dep["license"], dep["verdict"]) == ("LGPL", "warning")
+        assert "second source" not in dep["reason"]
+
+
 class TestFsfListInAGplProject:
     """A copyleft license the FSF's list names as GPL-incompatible is a
     violation in a GPL project, not the warning for two copyleft families."""

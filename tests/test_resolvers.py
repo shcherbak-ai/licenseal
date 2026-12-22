@@ -76,7 +76,6 @@ from licenseal.resolvers.npm_registry import (
 from licenseal.resolvers.pypi import (
     _compare_strings,
     _eval_markers,
-    _extract_raw_license,
     _extract_wheel_url,
     fetch_python_dependencies,
     resolve_python_license,
@@ -3590,17 +3589,13 @@ class TestPep658MetadataFallback:
         assert info.from_registry is True
 
     @respx.mock
-    def test_sidecar_used_when_json_license_is_unparseable_unknown(self):
-        # JSON-side license is present but doesn't normalize (publisher set
-        # `license: "see file"` style). Fall back to the sidecar's
-        # ``License-Expression``.
+    def test_sidecar_does_not_replace_a_json_license_nobody_knows(self):
+        # The publisher named a license in words licenseal cannot place. The
+        # sidecar is a second source beside it: judged as well, never read in
+        # its place.
         respx.get("https://pypi.org/pypi/pkg/1.0.0/json").mock(
             return_value=httpx.Response(
                 200,
-                # `"mystery"` is non-empty but doesn't normalize to any SPDX
-                # ID (and isn't matched by the file-pointer / proprietary-signal
-                # rules). The resolver's raw extraction surfaces it, then the
-                # PEP 658 fallback kicks in because normalize_license == UNKNOWN.
                 json={
                     "info": {"version": "1.0.0", "license": "mystery"},
                     "urls": [
@@ -3624,7 +3619,8 @@ class TestPep658MetadataFallback:
         dep = _python_dep("pkg", version="==1.0.0")
         with httpx.Client() as client:
             info = resolve_python_license(dep, client)
-        assert info.license_id == "Apache-2.0"
+        assert (info.license_id, info.license_raw) == ("UNKNOWN", "mystery")
+        assert info.second_readings == ("Apache-2.0", "")
 
     @respx.mock
     def test_sidecar_skipped_when_json_license_is_clean(self):
@@ -4035,25 +4031,6 @@ class TestExtractWheelUrl:
     def test_no_bdist_wheel_returns_empty(self):
         # Only sdists in ``urls``: no PEP 658 fetch target.
         assert _extract_wheel_url({"urls": [{"packagetype": "sdist", "url": "x.tar.gz"}]}) == ""
-
-    def test_legacy_license_field_non_string_value_skipped(self):
-        # The legacy ``License:`` field value isn't a string (corrupt input).
-        # ``_license_from_pep658`` must skip it rather than crash. Exercised
-        # via the resolver path with a malformed sidecar; we test the
-        # extractor directly by inspecting the function under the hood.
-        from licenseal.resolvers.pypi import _license_from_pep658
-
-        def stub_fetcher(url, client):
-            return {"License-Expression": "", "License": 12345}  # int, not str
-
-        with httpx.Client() as client:
-            result = _license_from_pep658(
-                {"wheel_url": "https://example.com/x.whl"},
-                client,
-                stub_fetcher,
-                lambda url: False,
-            )
-        assert result == ""
 
 
 class TestPep658CacheIntegration:
@@ -6566,15 +6543,6 @@ class TestPyPIMalformedJson:
         assert li.from_registry is False
 
 
-class TestPyPIExtractRawLicenseGuard:
-    def test_non_dict_input_returns_empty(self):
-        # Defensive guard for malformed PyPI responses where `info` is missing
-        # or arrives as a non-object JSON value.
-        assert _extract_raw_license(None) == ("", [], [])  # type: ignore[arg-type]
-        assert _extract_raw_license("not a dict") == ("", [], [])  # type: ignore[arg-type]
-        assert _extract_raw_license([]) == ("", [], [])  # type: ignore[arg-type]
-
-
 class TestPyPILicenseClassifiers:
     """The classifier fallback reads every license classifier of a release.
     Several distinct ones are a list PyPI does not define, kept under both
@@ -6733,7 +6701,7 @@ class TestPyPILicenseClassifiers:
         assert info.all_apply_license_id == ""
 
     @respx.mock
-    def test_unmapped_classifier_alone_reads_the_wheel_metadata(self):
+    def test_wheel_metadata_does_not_replace_an_unmapped_classifier(self):
         respx.get("https://pypi.org/pypi/pkg/1.0.0/json").mock(
             return_value=httpx.Response(
                 200,
@@ -6760,9 +6728,9 @@ class TestPyPILicenseClassifiers:
         dep = Dependency(name="pkg", version_constraint="==1.0.0", ecosystem=Ecosystem.PYTHON)
         with httpx.Client() as client:
             info = resolve_python_license(dep, client, fetcher=cache.fetch)
-        assert info.license_id == "MIT"
-        assert info.license_raw == "MIT"
-        assert info.all_apply_license_id == ""
+        assert info.license_id == "UNKNOWN"
+        assert info.license_raw == "License :: Free for non-commercial use"
+        assert info.second_readings == ("MIT", "")
 
 
 class TestBulkResolveCombinedSystems:

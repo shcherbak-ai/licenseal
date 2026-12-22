@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -12,6 +13,7 @@ from packaging.version import Version
 
 from licenseal.analysis.spdx import (
     all_apply_reading,
+    conjoin_licenses,
     declares_unlisted_license,
     is_family_without_version,
     is_license_file_pointer,
@@ -184,49 +186,35 @@ def _extract_homepage_url(info: dict) -> str:
 class _Declared(NamedTuple):
     """The license a release's metadata declares, as published.
 
-    ``classifiers`` is empty unless the license comes from the trove
-    classifiers. It then holds the ones it comes from, and ``raw`` lists them
-    comma-separated. ``beside`` holds the license classifiers next to a
-    declared value that names no license licenseal knows: a second source,
-    which is never read in place of that value.
+    ``entries`` is what the source that declares it holds: the value of a
+    license field, or the trove classifiers. ``beside`` holds the entries of
+    each source after it when the license is none licenseal knows. Those are
+    never read in its place: they are handed on as second readings.
     """
 
-    raw: str
-    classifiers: list[str]
-    beside: list[str]
+    entries: list[str]
+    beside: list[list[str]]
 
 
 def _states_license(value: str) -> bool:
     """Whether a license field says something about the license of its release."""
-    return not _is_license_text(value) and (
-        declares_unlisted_license(value)
-        or (normalize_license(value) != "UNKNOWN" and not is_license_file_pointer(value))
+    return declares_unlisted_license(value) or (
+        normalize_license(value) != "UNKNOWN" and not is_license_file_pointer(value)
     )
 
 
-def _read_beside_classifiers(value: str, classifiers: list[str]) -> _Declared:
-    """What ``value`` declares, with the classifiers beside it.
+def _license_sources(info: dict) -> tuple[list[list[str]], str]:
+    """The sources of a PyPI info dict that declare a license, the first to answer first.
 
-    A value that is only the name of a license family (``GPL``) takes its
-    version from the classifiers that state one.
-    """
-    versions = versions_stated_beside(value, classifiers)
-    if versions:
-        return _Declared(", ".join(versions), versions, [])
-    read = names_only_listed_licenses(normalize_license(value))
-    return _Declared(value, [], [] if read else classifiers)
+    PEP 639's ``license_expression``, the legacy ``license`` field and the
+    license classifiers, each as the list of its entries. A field that
+    declares nothing is left out: a vague marker like ``Dual License``, for
+    which only the classifiers say something, and a pasted license text in the
+    legacy field. An expression is never such a text, however long it is.
+    A pointer to a bundled file (``LICENSE``) is left out as well unless it is
+    all there is: it reads as Proprietary, which routes to manual review.
 
-
-def _extract_raw_license(info: dict) -> _Declared:
-    """Pull a license string out of a PyPI info dict, preferring PEP 639.
-
-    Falls back to classifiers when neither license field declares anything:
-    covers vague markers like ``Dual License`` that publish meaningful info
-    only in the trove classifiers, a pointer to a bundled file (``LICENSE``)
-    and a pasted license text. A value that does declare a license, in
-    words no license is known by (``MIT (non-commercial use only)``), is
-    returned as it is and stays UNKNOWN: a classifier names the license
-    without the condition.
+    The second value is what a field says that declares nothing, for the report.
 
     Does *not* attempt to extract a license name from free-form license-text
     bodies: that's a soft signal that can be spoofed ("Apache 2.0 license
@@ -235,46 +223,45 @@ def _extract_raw_license(info: dict) -> _Declared:
     never less. Bodies that don't surface a structured license identifier
     fall through to UNKNOWN and route to manual review.
     """
-    if not isinstance(info, dict):
-        return _Declared("", [], [])
-
+    legacy = info.get("license")
+    if isinstance(legacy, str) and _is_license_text(legacy):
+        legacy = ""
     # A field of another type (an object, a number, a list) carries no license
     # string: it reads as absent.
-    fields = [info.get("license_expression"), info.get("license")]
-    values = [value for value in fields if isinstance(value, str)]
+    values = [value for value in (info.get("license_expression"), legacy) if isinstance(value, str)]
     listed = info.get("classifiers")
     classifiers = license_classifiers(
         entry for entry in (listed if isinstance(listed, list) else ()) if isinstance(entry, str)
     )
-    for value in values:
-        if _states_license(value):
-            return _read_beside_classifiers(value, classifiers)
+    sources = [[value] for value in values if _states_license(value)]
     if classifiers:
-        return _Declared(", ".join(classifiers), classifiers, [])
-
-    # No classifier rescued us. A file pointer is returned all the same: it
-    # surfaces as Proprietary on the next normalize_license call, routing to
-    # manual review.
-    return _Declared(
-        next((value for value in values if value and not _is_license_text(value)), ""), [], []
-    )
+        sources.append(classifiers)
+    if not sources:
+        sources = [[value] for value in values if is_license_file_pointer(value)]
+    return sources, next((value for value in values if value), "")
 
 
-def _declares_license(raw_license: str, classifiers: list[str]) -> bool:
-    """Whether an extracted license is a declaration, one licenseal does not know included.
+def _read_declared(sources: list[list[str]]) -> _Declared:
+    """The license the first of ``sources`` declares, with what the others hold.
 
-    Nothing at all, a placeholder (``UNKNOWN``, ``N/A``) and license text are
-    none: the next source answers in their place.
+    A value that is only the name of a license family (``GPL``) takes its
+    version from the entries of the others that state one. A value that does
+    declare a license, in words no license is known by (``MIT (non-commercial
+    use only)``), stays as it is: another source names the license without
+    the condition.
     """
-    return (
-        bool(classifiers)
-        or normalize_license(raw_license) != "UNKNOWN"
-        or declares_unlisted_license(raw_license)
-    )
+    if not sources:
+        return _Declared([], [])
+    declared, *beside = sources
+    versions = versions_stated_beside(", ".join(declared), itertools.chain.from_iterable(beside))
+    if versions:
+        return _Declared(versions, [])
+    read = names_only_listed_licenses(_license_readings(declared)[0])
+    return _Declared(declared, [] if read else beside)
 
 
-def _license_readings(raw_license: str, classifiers: list[str]) -> tuple[str, str]:
-    """``(license_id, all_apply_license_id)`` for an extracted license.
+def _license_readings(entries: list[str]) -> tuple[str, str]:
+    """``(license_id, all_apply_license_id)`` for the entries of one source.
 
     PyPI does not define what several license classifiers on one release
     mean — publishers list them for a choice, for bundled components and
@@ -282,9 +269,26 @@ def _license_readings(raw_license: str, classifiers: list[str]) -> tuple[str, st
     between licenses in a license string either. Both are lists that keep
     two readings.
     """
-    if classifiers:
-        return read_license_array(classifiers)
-    return normalize_license(raw_license), all_apply_reading(raw_license)
+    if len(entries) == 1:
+        return normalize_license(entries[0]), all_apply_reading(entries[0])
+    return read_license_array(entries)
+
+
+def _second_readings(beside: list[list[str]]) -> tuple[str, str]:
+    """``LicenseInfo.second_readings`` for the sources beside a declared license.
+
+    Each source speaks for itself, so what they name binds together: one that
+    names a permissive license takes nothing from the next one's copyleft.
+    """
+    readings = [reading for reading in map(_license_readings, beside) if reading[0] != "UNKNOWN"]
+    if not readings:
+        return "", ""
+    return (
+        conjoin_licenses(license_id for license_id, _ in readings),
+        conjoin_licenses(all_apply or license_id for license_id, all_apply in readings)
+        if any(all_apply for _, all_apply in readings)
+        else "",
+    )
 
 
 def _extract_wheel_url(data: dict) -> str:
@@ -333,8 +337,8 @@ def _license_from_pep658(
     client: httpx.Client,
     fetcher_text: Callable[[str, httpx.Client], dict[str, str] | None],
     not_found: Callable[[str], bool],
-) -> str | None:
-    """Best-effort license read from a wheel's PEP 658 ``.metadata`` sidecar.
+) -> tuple[list[list[str]], str] | None:
+    """The license sources of a wheel's PEP 658 ``.metadata`` sidecar.
 
     Used when the PyPI JSON API leaves ``license`` / ``license_expression``
     / classifiers all empty. The JSON does generally surface these fields,
@@ -344,33 +348,31 @@ def _license_from_pep658(
     PyPA design choice. PEP 658 is the officially-standardized HTTPS
     mechanism for reading the canonical ``METADATA`` directly.
 
-    Prefers ``License-Expression`` (PEP 639, structured SPDX) over the legacy
-    ``License:`` field. A folded ``License-Expression`` is unfolded so the
-    complete expression is what gets validated. The legacy field is read as
-    the JSON one is: whole, with every continuation line, so the first line
-    of a license text never becomes the identifier, and not at all when it
-    is such a text.
+    The headers are read as the JSON fields of the same names are, and
+    returned the same way (:func:`_license_sources`). A folded
+    ``License-Expression`` is unfolded so the complete expression is what gets
+    validated. The legacy value is judged whole, with every continuation
+    line, so the first line of a license text never becomes the identifier.
 
-    Returns ``""`` when the release declares no usable identifier there: it
-    has no wheel, the wheel has no sidecar (``not_found`` says the lookup
-    ended on a 404), or the sidecar holds none. Returns ``None`` when the
-    sidecar lookup failed, so what the release declares is not known.
+    There are none when the release declares nothing there: it has no wheel,
+    the wheel has no sidecar (``not_found`` says the lookup ended on a 404),
+    or the sidecar holds none. Returns ``None`` when the sidecar lookup
+    failed, so what the release declares is not known.
     """
     wheel_url = _extract_wheel_url(data)
     if not wheel_url:
-        return ""
+        return [], ""
     sidecar_url = wheel_url + ".metadata"
     headers = fetcher_text(sidecar_url, client)
-    if not isinstance(headers, dict):
-        return "" if not_found(sidecar_url) else None
-    expression = headers.get("License-Expression", "")
-    if isinstance(expression, str) and expression.strip():
-        # RFC 5322 unfolding: the continuation lines are part of one value.
-        return expression.replace("\n", " ").strip()
-    legacy = headers.get("License", "")
-    if isinstance(legacy, str) and not _is_license_text(legacy):
-        return legacy.strip()
-    return ""
+    if headers is None:
+        return ([], "") if not_found(sidecar_url) else None
+    return _license_sources(
+        {
+            # RFC 5322 unfolding: the continuation lines are part of one value.
+            "license_expression": headers.get("License-Expression", "").replace("\n", " "),
+            "license": headers.get("License", "").strip(),
+        }
+    )
 
 
 def _resolve_version(
@@ -502,7 +504,8 @@ def resolve_python_license(
     repository_url = _extract_repository_url(info)
     homepage_url = _extract_homepage_url(info)
 
-    raw_license, classifiers, beside = _extract_raw_license(info)
+    sources, undeclared = _license_sources(info)
+    declared = _read_declared(sources)
 
     # PEP 658 fallback. The PyPI JSON API does generally surface PEP 639's
     # ``License-Expression``, the legacy ``license`` field, and classifiers
@@ -515,17 +518,17 @@ def resolve_python_license(
     # choice. PEP 658's ``.metadata`` sidecar is the officially standardized
     # HTTPS mechanism for reading the wheel's canonical ``METADATA`` directly
     # — fetch and parse it only when the JSON-side fields yielded nothing
-    # usable. An ``UNKNOWN`` reading covers the "no field at all" case and
-    # the "field present but unparseable" one: the sidecar is the same
-    # metadata document, and may hold the expression the JSON left out. It may
-    # also state the version of a license family the JSON names without one.
+    # usable. It answers in the place of fields that declare nothing. Beside a
+    # declaration licenseal cannot read it is one more second source, as the
+    # classifiers are: it may state the version of a license family the JSON
+    # names without one, and it never replaces the declaration.
     #
     # The sidecar is this release's own metadata, so it is read before the
     # project-level endpoint below, which describes the latest release.
-    reading = _license_readings(raw_license, classifiers)[0]
+    reading = _license_readings(declared.entries)[0]
     if reading == "UNKNOWN" or is_family_without_version(reading):
-        pep658_license = _license_from_pep658(data, client, pep658_fetcher, not_found)
-        if pep658_license is None and not _declares_license(raw_license, classifiers):
+        sidecar = _license_from_pep658(data, client, pep658_fetcher, not_found)
+        if sidecar is None and not sources:
             # The sidecar could not be read, so what this release declares is
             # not known. That is a failed lookup of the release: deps.dev
             # answers for the exact version or nothing does, and no other
@@ -537,42 +540,43 @@ def resolve_python_license(
                 client=client,
                 fetcher=fetcher,
             )
-        if pep658_license and (not raw_license or _declares_license(pep658_license, [])):
-            raw_license, classifiers, beside = _read_beside_classifiers(
-                pep658_license, classifiers or beside
-            )
+        if sidecar is not None:
+            # A field that says in both what it says is one source.
+            sources += [source for source in sidecar[0] if source not in sources]
+            undeclared = undeclared or sidecar[1]
 
     # Older releases publish sparse per-version metadata (no license_expression,
     # no classifiers); the project-level endpoint reflects current metadata for
     # the same package, so consult it as a last resort — only when neither the
     # release's JSON nor its sidecar declared anything. That endpoint describes
     # the latest release.
-    if not _declares_license(raw_license, classifiers):
+    if not sources:
         if project_data is None:
             project_data = fetcher(_project_url(name), client)
         if project_data is not None and project_data is not data:
             project_info = object_field(project_data, "info")
-            borrowed = _extract_raw_license(project_info)
-            if not raw_license or _declares_license(borrowed.raw, borrowed.classifiers):
-                raw_license, classifiers, beside = borrowed
+            sources, borrowed = _license_sources(project_info)
+            if sources or not undeclared:
+                undeclared = borrowed
                 license_version = project_info.get("version")
             if not repository_url:
                 repository_url = _extract_repository_url(project_info)
             if not homepage_url:
                 homepage_url = _extract_homepage_url(project_info)
 
-    normalized, all_apply_license_id = _license_readings(raw_license, classifiers)
+    declared = _read_declared(sources)
+    license_id, all_apply_license_id = _license_readings(declared.entries)
 
     return LicenseInfo(
         dependency=dep,
-        license_id=normalized,
-        license_raw=raw_license,
+        license_id=license_id,
+        license_raw=", ".join(declared.entries) or undeclared,
         repository_url=repository_url,
         homepage_url=homepage_url,
         resolved_version=resolved_version,
         from_registry=True,
         all_apply_license_id=all_apply_license_id,
-        second_readings=read_license_array(beside) if beside else ("", ""),
+        second_readings=_second_readings(declared.beside),
         # An estimate unless the release the license was read for is the one
         # reported: a stand-in release, or the latest release answering for a
         # release that declares nothing.
