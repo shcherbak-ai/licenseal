@@ -467,9 +467,8 @@ def parse_package_lock_json(
 
     An entry whose ``resolved`` is a git URL, a tarball URL outside any
     registry, or a path outside ``scan_root`` is a row with an origin, with
-    or without a ``version``; so is a version 1 entry whose ``version`` is
-    such a spec. A link has the version and the edges of the directory it
-    leads to.
+    or without a ``version``; so is an entry whose ``version`` is such a spec.
+    A link has the version and the edges of the directory it leads to.
     """
     scan_root = scan_root or path.parent
     data = root_table(path, load_json(path))
@@ -534,6 +533,10 @@ def parse_package_lock_json(
             integrity = typed_field(path, meta, "integrity", str, _PACKAGES_ENTRY) or ""
             origin = npm_resolved_origin(resolved, integrity, path.parent, scan_root)
         version = typed_field(path, described, "version", str, _PACKAGES_ENTRY) or ""
+        # An entry taken over from a version 1 lockfile can hold the spec there.
+        spec_origin = npm_spec_origin(version)
+        if spec_origin:
+            origin, version = spec_origin if origin == "" else origin, ""
         if version or origin != "":
             read += 1
         elif isinstance(described.get("version") or "", str):

@@ -148,6 +148,36 @@ class TestParsePackageLockJson:
         assert names["scheduler"].depth >= 1
         assert names["scheduler"].is_transitive
 
+    @pytest.mark.parametrize(
+        ("entry", "origin"),
+        [
+            (
+                {"version": "git+ssh://git@git.example.org/team/edge.git#0123abcd"},
+                "git+ssh://git.example.org/team/edge.git@0123abcd",
+            ),
+            ({"version": "github:team/edge#v1"}, "git+https://github.com/team/edge@v1"),
+            (
+                {"version": "https://dl.example.org/edge.tgz"},
+                "https://dl.example.org/edge.tgz",
+            ),
+            # Where the package was fetched from says more than the spec.
+            (
+                {
+                    "version": "github:team/edge",
+                    "resolved": "git+https://github.com/team/edge.git#0123abcd",
+                },
+                "git+https://github.com/team/edge.git@0123abcd",
+            ),
+        ],
+    )
+    def test_a_version_that_is_a_spec_is_the_source_and_no_version(self, tmp_path, entry, origin):
+        # An entry taken over from a version 1 lockfile can hold the spec there.
+        path = self._write(
+            tmp_path, {"lockfileVersion": 3, "packages": {"node_modules/edge": entry}}
+        )
+        (dep,) = parse_package_lock_json(path, {"edge"}, set(), include_dev=False)
+        assert (dep.name, dep.version_constraint, dep.origin) == ("edge", "", origin)
+
     def test_skips_dev_when_no_include_dev(self, tmp_path):
         path = self._write(
             tmp_path,
