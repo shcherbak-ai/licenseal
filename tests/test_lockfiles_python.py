@@ -924,7 +924,7 @@ class TestOwnPackageRequirements:
             "pytest": ("dev", 0, ()),
             "mypy": ("prod", 0, ()),
             "gpu-runtime": ("prod", 0, ()),
-            "leaf": ("prod", 1, ("core-lib",)),
+            "leaf": ("prod", 1, ("core-lib", "pytest")),
             "iniconfig": ("dev", 1, ("pytest",)),
         }
 
