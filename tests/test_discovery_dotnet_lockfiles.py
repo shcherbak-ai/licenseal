@@ -9,7 +9,6 @@ import pytest
 
 from licenseal.discovery.dotnet.lockfiles import (
     _collect_assets_direct_names,
-    _extract_edges,
     find_nuget_lockfiles,
     parse_nuget_lockfile,
     parse_packages_lock_json,
@@ -49,8 +48,7 @@ class TestParsePackagesLockJson:
                 },
             }
         )
-        entries = parse_packages_lock_json(text)
-        assert entries is not None
+        entries = parse_packages_lock_json(Path("packages.lock.json"), json.loads(text))
         names = {(e.name, e.version): e for e in entries}
         assert names[("Newtonsoft.Json", "13.0.1")].is_direct
         assert not names[("System.Text.Json", "8.0.0")].is_direct
@@ -73,8 +71,7 @@ class TestParsePackagesLockJson:
                 },
             }
         )
-        entries = parse_packages_lock_json(text)
-        assert entries is not None
+        entries = parse_packages_lock_json(Path("packages.lock.json"), json.loads(text))
         assert len(entries) == 1
         assert entries[0].name == "Shared"
 
@@ -103,8 +100,7 @@ class TestParsePackagesLockJson:
                 },
             }
         )
-        entries = parse_packages_lock_json(text)
-        assert entries is not None
+        entries = parse_packages_lock_json(Path("packages.lock.json"), json.loads(text))
         (shared,) = entries
         assert shared.edges == ("common", "polyfill")
         assert shared.is_direct
@@ -121,8 +117,7 @@ class TestParsePackagesLockJson:
                 },
             }
         )
-        entries = parse_packages_lock_json(text)
-        assert entries is not None
+        entries = parse_packages_lock_json(Path("packages.lock.json"), json.loads(text))
         versions = {e.version for e in entries}
         assert versions == {"1.0", "0.9"}
 
@@ -143,8 +138,7 @@ class TestParsePackagesLockJson:
                 },
             }
         )
-        entries = parse_packages_lock_json(text)
-        assert entries is not None
+        entries = parse_packages_lock_json(Path("packages.lock.json"), json.loads(text))
         assert entries[0].is_direct
 
     def test_missing_resolved_skipped(self):
@@ -159,8 +153,7 @@ class TestParsePackagesLockJson:
                 },
             }
         )
-        entries = parse_packages_lock_json(text)
-        assert entries is not None
+        entries = parse_packages_lock_json(Path("packages.lock.json"), json.loads(text))
         assert {e.name for e in entries} == {"Valid"}
 
     def test_non_string_package_name_skipped(self):
@@ -180,8 +173,7 @@ class TestParsePackagesLockJson:
                 },
             }
         )
-        entries = parse_packages_lock_json(text)
-        assert entries is not None
+        entries = parse_packages_lock_json(Path("packages.lock.json"), json.loads(text))
         assert {e.name for e in entries} == {"Valid"}
 
     def test_non_dict_tfm_value_skipped(self):
@@ -196,24 +188,12 @@ class TestParsePackagesLockJson:
                 },
             }
         )
-        entries = parse_packages_lock_json(text)
-        assert entries is not None
+        entries = parse_packages_lock_json(Path("packages.lock.json"), json.loads(text))
         assert {e.name for e in entries} == {"Valid"}
-
-    def test_malformed_json_returns_none(self):
-        assert parse_packages_lock_json("not json {") is None
-
-    def test_non_object_top_level_returns_empty(self):
-        # JSON array at the top level is valid JSON but not a lockfile.
-        assert parse_packages_lock_json("[]") == []
 
     def test_missing_dependencies_key_returns_empty(self):
         text = json.dumps({"version": 1})
-        assert parse_packages_lock_json(text) == []
-
-    def test_non_dict_dependencies_returns_empty(self):
-        text = json.dumps({"version": 1, "dependencies": "garbage"})
-        assert parse_packages_lock_json(text) == []
+        assert parse_packages_lock_json(Path("packages.lock.json"), json.loads(text)) == []
 
 
 # ---------------------------------------------------------------------------
@@ -245,8 +225,7 @@ class TestParseProjectAssetsJson:
                 },
             }
         )
-        entries = parse_project_assets_json(text)
-        assert entries is not None
+        entries = parse_project_assets_json(Path("project.assets.json"), json.loads(text))
         by_name = {e.name: e for e in entries}
         assert by_name["Newtonsoft.Json"].is_direct
         assert not by_name["System.Text.Json"].is_direct
@@ -268,8 +247,7 @@ class TestParseProjectAssetsJson:
                 "project": {"frameworks": {}},
             }
         )
-        entries = parse_project_assets_json(text)
-        assert entries is not None
+        entries = parse_project_assets_json(Path("project.assets.json"), json.loads(text))
         assert {e.name: e.is_project for e in entries} == {"MyProject": True, "RealPackage": False}
 
     def test_tfm_union_dedups(self):
@@ -283,8 +261,7 @@ class TestParseProjectAssetsJson:
                 "project": {"frameworks": {}},
             }
         )
-        entries = parse_project_assets_json(text)
-        assert entries is not None
+        entries = parse_project_assets_json(Path("project.assets.json"), json.loads(text))
         assert len(entries) == 1
 
     def test_tfm_union_keeps_every_frameworks_edges(self):
@@ -302,8 +279,7 @@ class TestParseProjectAssetsJson:
                 "project": {"frameworks": {}},
             }
         )
-        entries = parse_project_assets_json(text)
-        assert entries is not None
+        entries = parse_project_assets_json(Path("project.assets.json"), json.loads(text))
         (shared,) = entries
         assert shared.edges == ("common", "polyfill")
         assert not shared.is_direct
@@ -322,8 +298,7 @@ class TestParseProjectAssetsJson:
                 "project": {"frameworks": {}},
             }
         )
-        entries = parse_project_assets_json(text)
-        assert entries is not None
+        entries = parse_project_assets_json(Path("project.assets.json"), json.loads(text))
         assert {e.name for e in entries} == {"Valid"}
 
     def test_empty_name_or_version_skipped(self):
@@ -342,16 +317,12 @@ class TestParseProjectAssetsJson:
                 "project": {"frameworks": {}},
             }
         )
-        entries = parse_project_assets_json(text)
-        assert entries is not None
+        entries = parse_project_assets_json(Path("project.assets.json"), json.loads(text))
         assert {e.name for e in entries} == {"Real"}
 
     def test_missing_targets_returns_empty(self):
         text = json.dumps({"version": 3})
-        assert parse_project_assets_json(text) == []
-
-    def test_non_dict_targets_returns_empty(self):
-        assert parse_project_assets_json(json.dumps({"targets": "x"})) == []
+        assert parse_project_assets_json(Path("project.assets.json"), json.loads(text)) == []
 
     def test_non_dict_tfm_value_skipped(self):
         text = json.dumps(
@@ -364,8 +335,7 @@ class TestParseProjectAssetsJson:
                 "project": {"frameworks": {}},
             }
         )
-        entries = parse_project_assets_json(text)
-        assert entries is not None
+        entries = parse_project_assets_json(Path("project.assets.json"), json.loads(text))
         assert {e.name for e in entries} == {"Valid"}
 
     def test_non_dict_entry_skipped(self):
@@ -381,15 +351,8 @@ class TestParseProjectAssetsJson:
                 "project": {"frameworks": {}},
             }
         )
-        entries = parse_project_assets_json(text)
-        assert entries is not None
+        entries = parse_project_assets_json(Path("project.assets.json"), json.loads(text))
         assert {e.name for e in entries} == {"Y"}
-
-    def test_malformed_json_returns_none(self):
-        assert parse_project_assets_json("not json {") is None
-
-    def test_non_object_top_level_returns_empty(self):
-        assert parse_project_assets_json("[]") == []
 
 
 # ---------------------------------------------------------------------------
@@ -443,24 +406,6 @@ class TestCollectAssetsDirectNames:
             }
         }
         assert _collect_assets_direct_names(data) == {"valid"}
-
-
-# ---------------------------------------------------------------------------
-# _extract_edges
-# ---------------------------------------------------------------------------
-
-
-class TestExtractEdges:
-    def test_dict_keys_lowercased(self):
-        assert _extract_edges({"FooDep": "1.0", "BarDep": "2.0"}) == ("foodep", "bardep")
-
-    def test_non_dict_returns_empty(self):
-        assert _extract_edges(None) == ()
-        assert _extract_edges("garbage") == ()
-        assert _extract_edges([]) == ()
-
-    def test_empty_dict(self):
-        assert _extract_edges({}) == ()
 
 
 # ---------------------------------------------------------------------------

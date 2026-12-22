@@ -1044,6 +1044,64 @@ class TestComposerLock:
         assert diags == []
 
 
+class TestNugetLockfiles:
+    """The gaps of the lockfile: the project's own says that no registry answers here."""
+
+    @staticmethod
+    def _project(tmp_path: Path, lockfile: str, document: object) -> Path:
+        _write(
+            tmp_path / "App.csproj",
+            """\
+            <Project Sdk="Microsoft.NET.Sdk">
+              <ItemGroup><PackageReference Include="A" Version="1.0.0" /></ItemGroup>
+            </Project>
+            """,
+        )
+        return _write(tmp_path / lockfile, json.dumps(document))
+
+    _DECLARED = {("A", "==1.0.0", PROD)}
+
+    @pytest.mark.parametrize(
+        ("lockfile", "document"),
+        [
+            ("packages.lock.json", {"dependencies": {"net8.0": {"A": {"type": "Direct"}}}}),
+            ("obj/project.assets.json", {"targets": {"net8.0": {"A": {"type": "package"}}}}),
+        ],
+    )
+    def test_no_entry_with_a_version_is_a_gap(self, tmp_path: Path, lockfile: str, document):
+        lock = self._project(tmp_path, lockfile, document)
+        rows, diags = _resolve(tmp_path)
+        assert rows == self._DECLARED
+        assert {gap for gap in _gaps(diags) if gap[0] == lock} == {(lock, _UNREAD)}
+
+    @pytest.mark.parametrize(
+        ("lockfile", "document"),
+        [
+            ("packages.lock.json", {"version": 1}),
+            ("packages.lock.json", {"version": 1, "dependencies": {}}),
+            ("packages.lock.json", {"version": 1, "dependencies": {"net8.0": {}}}),
+            (
+                "packages.lock.json",
+                {"version": 1, "dependencies": {"net8.0": {"lib": {"type": "Project"}}}},
+            ),
+            ("obj/project.assets.json", {"version": 3, "targets": {"net8.0": {}}}),
+            (
+                "obj/project.assets.json",
+                {"version": 3, "targets": {"net8.0": {"lib/1.0.0": {"type": "project"}}}},
+            ),
+            (
+                "obj/project.assets.json",
+                {"version": 3, "targets": {"net8.0": {"lib": {"type": "reference"}}}},
+            ),
+        ],
+    )
+    def test_lockfile_with_no_package_is_clean(self, tmp_path: Path, lockfile: str, document):
+        lock = self._project(tmp_path, lockfile, document)
+        rows, diags = _resolve(tmp_path)
+        assert rows == self._DECLARED
+        assert [diag for diag in diags if diag.path == lock] == []
+
+
 _GEMFILE_LOCK = """\
 GEM
   remote: https://rubygems.org/

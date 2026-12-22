@@ -1442,6 +1442,123 @@ class TestComposerLock:
         assert diags == []
 
 
+_CSPROJ = """\
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="A" Version="1.0.0" />
+    <PackageReference Include="D" Version="1.0.0" PrivateAssets="all" />
+  </ItemGroup>
+</Project>
+"""
+
+
+class TestNugetLockfiles:
+    """``packages.lock.json`` and ``project.assets.json``, whose entries differ in one point.
+
+    The first has the version of a package in its entry, the second in the
+    entry's key.
+    """
+
+    _A = {"type": "Direct", "resolved": "1.0.0", "dependencies": {"B": "2.0.0"}}
+    _B = {"type": "Transitive", "resolved": "2.0.0"}
+    _D = {"type": "Direct", "resolved": "1.0.0"}
+    _ROWS = {("A", "==1.0.0", PROD), ("B", "==2.0.0", PROD), ("D", "==1.0.0", DEV)}
+    _UNPINNED = {("A", "==1.0.0", PROD), ("D", "==1.0.0", DEV)}
+
+    _BOTH = pytest.mark.parametrize("section", ["dependencies", "targets"])
+
+    def _project(self, tmp_path: Path, section: str, document: object) -> Path:
+        """Write the lockfile that has ``section``, from a document of the first format."""
+        (tmp_path / "App.csproj").write_text(_CSPROJ)
+        if section == "dependencies":
+            return _write(tmp_path / "packages.lock.json", json.dumps(document))
+        if isinstance(document, dict) and "dependencies" in document:
+            document = {"targets": self._targets(document["dependencies"])}
+        return _write(tmp_path / "obj" / "project.assets.json", json.dumps(document))
+
+    @staticmethod
+    def _targets(frameworks: object) -> object:
+        if not isinstance(frameworks, dict):
+            return frameworks
+        versions = {"A": "1.0.0", "B": "2.0.0", "D": "1.0.0"}
+        return {
+            framework: {
+                f"{name}/{versions.get(name, '3.0.0')}": (
+                    entry
+                    if not isinstance(entry, dict)
+                    else {
+                        **{key: value for key, value in entry.items() if key != "resolved"},
+                        **({"type": "package"} if isinstance(entry.get("type"), str) else {}),
+                    }
+                )
+                for name, entry in table.items()
+            }
+            if isinstance(table, dict)
+            else table
+            for framework, table in frameworks.items()
+        }
+
+    @_BOTH
+    @pytest.mark.parametrize("value", [[], ["A"], "A", 1, True])
+    def test_section_of_the_wrong_type_is_a_gap(self, tmp_path: Path, section: str, value):
+        lock = self._project(tmp_path, section, {"dependencies": value})
+        rows, diags = _resolve(tmp_path)
+        assert rows == self._UNPINNED
+        # The project has a gap as well: no registry answers here.
+        assert {gap for gap in _gaps(diags) if gap[0] == lock} == {(lock, _reason(f'"{section}"'))}
+
+    @_BOTH
+    @pytest.mark.parametrize("value", [[], "A", 1])
+    def test_top_level_of_the_wrong_type_is_a_gap(self, tmp_path: Path, section: str, value):
+        lock = self._project(tmp_path, section, value)
+        rows, diags = _resolve(tmp_path)
+        assert rows == self._UNPINNED
+        # The project has a gap as well: no registry answers here.
+        assert {gap for gap in _gaps(diags) if gap[0] == lock} == {(lock, _reason("the top level"))}
+
+    @_BOTH
+    @pytest.mark.parametrize(
+        "frameworks",
+        [
+            pytest.param({"net8.0": {"A": _A, "B": _B, "D": _D}, "net6.0": ["A"]}, id="framework"),
+            pytest.param({"net8.0": {"A": _A, "B": _B, "D": _D, "X": "3.0.0"}}, id="entry"),
+            pytest.param({"net8.0": {"A": _A, "B": _B, "D": _D, "X": None}}, id="entry-null"),
+            pytest.param({"net8.0": {"A": {**_A, "type": 1}, "B": _B, "D": _D}}, id="type"),
+            pytest.param(
+                {
+                    "net8.0": {"A": _A, "B": _B, "D": _D},
+                    "net6.0": {"A": {**_A, "dependencies": ["B"]}},
+                },
+                id="dependencies",
+            ),
+        ],
+    )
+    def test_value_of_the_wrong_type_is_a_gap_and_the_rest_is_read(
+        self, tmp_path: Path, section: str, frameworks: dict
+    ):
+        lock = self._project(tmp_path, section, {"dependencies": frameworks})
+        rows, diags = _resolve(tmp_path)
+        assert rows == self._ROWS
+        assert _gaps(diags) == {(lock, _reason(f'an entry of "{section}"'))}
+
+    @pytest.mark.parametrize("version", [2, 2.0, ["2.0.0"], {"version": "2.0.0"}])
+    def test_version_of_the_wrong_type_is_a_gap_and_the_rest_is_read(self, tmp_path: Path, version):
+        table = {"A": self._A, "B": {**self._B, "resolved": version}, "D": self._D}
+        lock = self._project(tmp_path, "dependencies", {"dependencies": {"net8.0": table}})
+        rows, diags = _resolve(tmp_path)
+        assert rows == self._ROWS - {("B", "==2.0.0", PROD)}
+        assert _gaps(diags) == {(lock, _reason('an entry of "dependencies"'))}
+
+    @_BOTH
+    def test_null_and_missing_values_are_clean(self, tmp_path: Path, section: str):
+        table = {"A": {**self._A}, "B": {**self._B, "dependencies": None}, "D": self._D}
+        frameworks = {"net8.0": table, "net6.0": None, "net9.0": {}}
+        self._project(tmp_path, section, {"dependencies": frameworks})
+        rows, diags = _resolve(tmp_path)
+        assert rows == self._ROWS
+        assert diags == []
+
+
 class TestRenvLock:
     @staticmethod
     def _project(tmp_path: Path, packages: object) -> Path:

@@ -47,13 +47,19 @@ Group attribution:
 
 from __future__ import annotations
 
-import json
-from collections.abc import Iterable
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from licenseal._graph import compute_direct_ancestors, production_nodes, reachable
-from licenseal.discovery._read import decode_text, record_parse_failure
+from licenseal.discovery._read import (
+    load_json,
+    record_unexpected_type,
+    record_unread_entries,
+    root_table,
+    typed_field,
+)
 from licenseal.discovery._walk import walk_project_files
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
@@ -63,6 +69,8 @@ _key = Ecosystem.DOTNET.identity
 
 _PACKAGES_LOCK = "packages.lock.json"
 _PROJECT_ASSETS = "project.assets.json"
+_DEPENDENCIES_ENTRY = 'an entry of "dependencies"'
+_TARGETS_ENTRY = 'an entry of "targets"'
 
 
 @dataclass
@@ -99,11 +107,30 @@ def find_nuget_lockfiles(
     return out
 
 
-def parse_packages_lock_json(text: str) -> list[_LockEntry] | None:
-    """Parse one ``packages.lock.json`` content into a list of :class:`_LockEntry`.
+def _framework_entries(
+    path: Path, data: dict[str, Any], section: str, entry_of: str
+) -> Iterator[tuple[str, dict[str, Any], str, tuple[str, ...]]]:
+    """Each entry of ``section``, which holds a table of them per target framework.
 
-    Returns ``None`` on malformed JSON, or JSON nested too deeply to parse.
-    Returns an empty list on a valid but empty file. Format:
+    With its key come its ``type`` in lower case and the keys of the packages
+    it depends on. A value of the wrong type is recorded and read as absent.
+    """
+    frameworks = typed_field(path, data, section, dict, f'"{section}"') or {}
+    for framework in frameworks:
+        for key, entry in (typed_field(path, frameworks, framework, dict, entry_of) or {}).items():
+            if not isinstance(entry, dict):
+                record_unexpected_type(path, entry_of)
+                continue
+            kind = (typed_field(path, entry, "type", str, entry_of) or "").strip().lower()
+            # Only the names: the version of each is in its own entry.
+            required = typed_field(path, entry, "dependencies", dict, entry_of) or {}
+            yield key, entry, kind, tuple(map(_key, required))
+
+
+def parse_packages_lock_json(path: Path, data: dict[str, Any]) -> list[_LockEntry]:
+    """Read the content of one ``packages.lock.json`` into a list of :class:`_LockEntry`.
+
+    Format:
 
     .. code-block:: json
 
@@ -136,13 +163,19 @@ def parse_packages_lock_json(text: str) -> list[_LockEntry] | None:
     appears in multiple TFMs (the common case for cross-platform deps),
     one entry covers them all, carrying the edges of every TFM.
     """
-    try:
-        data = json.loads(text)
-    except (ValueError, RecursionError):  # JSONDecodeError is a ValueError subclass
-        return None
-    if not isinstance(data, dict):
-        return []
-    return list(_iter_packages_lock_entries(data))
+    entries: dict[tuple[str, str], _LockEntry] = {}
+    listed = 0
+    for name, entry, kind, edges in _framework_entries(
+        path, data, "dependencies", _DEPENDENCIES_ENTRY
+    ):
+        listed += 1
+        version = (typed_field(path, entry, "resolved", str, _DEPENDENCIES_ENTRY) or "").strip()
+        is_project = kind == "project"
+        if version or is_project:
+            is_direct = kind in ("direct", "directreference")
+            _add_entry(entries, _LockEntry(name, version, is_direct, edges, is_project))
+    record_unread_entries(path, listed, len(entries))
+    return list(entries.values())
 
 
 def _add_entry(entries: dict[tuple[str, str], _LockEntry], entry: _LockEntry) -> None:
@@ -162,55 +195,9 @@ def _add_entry(entries: dict[tuple[str, str], _LockEntry], entry: _LockEntry) ->
     seen.edges = tuple(dict.fromkeys((*seen.edges, *entry.edges)))
 
 
-def _iter_packages_lock_entries(data: dict) -> Iterable[_LockEntry]:
-    """Return deduped ``_LockEntry`` from a parsed ``packages.lock.json``."""
-    entries: dict[tuple[str, str], _LockEntry] = {}
-    deps_by_tfm = data.get("dependencies")
-    if not isinstance(deps_by_tfm, dict):
-        return ()
-    for tfm_value in deps_by_tfm.values():
-        if not isinstance(tfm_value, dict):
-            continue
-        for package_name, entry in tfm_value.items():
-            if not isinstance(package_name, str) or not isinstance(entry, dict):
-                continue
-            version = str(entry.get("resolved") or "").strip()
-            entry_type = str(entry.get("type") or "").strip().lower()
-            is_project = entry_type == "project"
-            if not (version or is_project):
-                continue
-            is_direct = entry_type in ("direct", "directreference")
-            edges = _extract_edges(entry.get("dependencies"))
-            _add_entry(
-                entries,
-                _LockEntry(
-                    name=package_name,
-                    version=version,
-                    is_direct=is_direct,
-                    edges=edges,
-                    is_project=is_project,
-                ),
-            )
-    return entries.values()
+def parse_project_assets_json(path: Path, data: dict[str, Any]) -> list[_LockEntry]:
+    """Read the content of one ``project.assets.json`` into a list of :class:`_LockEntry`.
 
-
-def _extract_edges(raw: object) -> tuple[str, ...]:
-    """Return outbound-edge names (lowercased) from an entry's ``dependencies`` map.
-
-    ``packages.lock.json`` shape: ``{"Sub.Dep": "1.0.0", ...}`` — keys are
-    package names, values are version constraints. We only need the names
-    for graph attribution; the version of the inbound transitive comes
-    from its own entry in the TFM map.
-    """
-    if not isinstance(raw, dict):
-        return ()
-    return tuple(_key(name) for name in raw if isinstance(name, str))
-
-
-def parse_project_assets_json(text: str) -> list[_LockEntry] | None:
-    """Parse one ``project.assets.json`` content into a list of :class:`_LockEntry`.
-
-    Returns ``None`` on malformed JSON, or JSON nested too deeply to parse.
     Format (simplified):
 
     .. code-block:: json
@@ -248,14 +235,19 @@ def parse_project_assets_json(text: str) -> list[_LockEntry] | None:
     Same TFM-union + ``(name_lower, version)`` dedup as
     ``packages.lock.json``.
     """
-    try:
-        data = json.loads(text)
-    except (ValueError, RecursionError):  # JSONDecodeError is a ValueError subclass
-        return None
-    if not isinstance(data, dict):
-        return []
     direct_names = _collect_assets_direct_names(data)
-    return list(_iter_assets_entries(data, direct_names=direct_names))
+    entries: dict[tuple[str, str], _LockEntry] = {}
+    listed = 0
+    for coord, _, kind, edges in _framework_entries(path, data, "targets", _TARGETS_ENTRY):
+        if kind not in ("", "package", "project"):
+            continue
+        listed += 1
+        name, _, version = coord.partition("/")
+        if name and version:
+            is_direct = _key(name) in direct_names
+            _add_entry(entries, _LockEntry(name, version, is_direct, edges, kind == "project"))
+    record_unread_entries(path, listed, len(entries))
+    return list(entries.values())
 
 
 def _collect_assets_direct_names(data: dict) -> set[str]:
@@ -275,40 +267,6 @@ def _collect_assets_direct_names(data: dict) -> set[str]:
             continue
         names.update(_key(name) for name in deps)
     return names
-
-
-def _iter_assets_entries(data: dict, *, direct_names: set[str]) -> Iterable[_LockEntry]:
-    """Return deduped ``_LockEntry`` from a parsed ``project.assets.json``."""
-    entries: dict[tuple[str, str], _LockEntry] = {}
-    targets = data.get("targets")
-    if not isinstance(targets, dict):
-        return ()
-    for tfm_value in targets.values():
-        if not isinstance(tfm_value, dict):
-            continue
-        for coord, entry in tfm_value.items():
-            if not isinstance(coord, str) or "/" not in coord:
-                continue
-            if not isinstance(entry, dict):
-                continue
-            entry_type = str(entry.get("type") or "").strip().lower()
-            if entry_type not in ("", "package", "project"):
-                continue
-            name, _, version = coord.partition("/")
-            if not name or not version:
-                continue
-            edges = _extract_edges(entry.get("dependencies"))
-            _add_entry(
-                entries,
-                _LockEntry(
-                    name=name,
-                    version=version,
-                    is_direct=_key(name) in direct_names,
-                    edges=edges,
-                    is_project=entry_type == "project",
-                ),
-            )
-    return entries.values()
 
 
 def parse_nuget_lockfile(
@@ -335,19 +293,14 @@ def parse_nuget_lockfile(
     root in the report that reaches it. Edges are keyed by name, so they are
     unioned across the versions of a package the lockfile holds.
 
-    An unreadable file yields nothing; an unparseable one is also recorded
-    as an analysis gap.
+    A file that cannot be read yields nothing. That is an analysis gap, and so
+    are a value of the wrong type and a file without one readable entry.
     """
-    text = decode_text(path)
-    if text is None:
+    data = root_table(path, load_json(path))
+    if data is None:
         return []
-    if path.name == _PACKAGES_LOCK:
-        entries = parse_packages_lock_json(text)
-    else:
-        entries = parse_project_assets_json(text)
-    if entries is None:
-        record_parse_failure(path, "JSON")
-        return []
+    is_lock = path.name == _PACKAGES_LOCK
+    entries = (parse_packages_lock_json if is_lock else parse_project_assets_json)(path, data)
 
     name_case: dict[str, str] = {}
     edges: dict[str, set[str]] = {}
