@@ -73,16 +73,14 @@ from licenseal.resolvers.npm_registry import (
     fetch_npm_dependencies,
     resolve_npm_license,
 )
+from licenseal.resolvers.pypi import _extract_homepage_url as extract_python_homepage_url
+from licenseal.resolvers.pypi import _extract_pinned_version as extract_python_pinned_version
+from licenseal.resolvers.pypi import _extract_repository_url as extract_python_repository_url
 from licenseal.resolvers.pypi import (
-    _compare_strings,
-    _eval_markers,
     _extract_wheel_url,
     fetch_python_dependencies,
     resolve_python_license,
 )
-from licenseal.resolvers.pypi import _extract_homepage_url as extract_python_homepage_url
-from licenseal.resolvers.pypi import _extract_pinned_version as extract_python_pinned_version
-from licenseal.resolvers.pypi import _extract_repository_url as extract_python_repository_url
 from licenseal.resolvers.pypi import _normalize_repository_url as normalize_python_repository_url
 from licenseal.resolvers.version_selection import select_npm_version, select_python_version
 from licenseal.transitive import declares_exact_version
@@ -2998,58 +2996,6 @@ class TestPyPIVersionFallbackToProjectMetadata:
         assert info.homepage_url == "https://github.com/example/proj"
 
 
-class TestPyPIMarkerComparisonOps:
-    def test_not_equal(self):
-        assert _compare_strings("dev", "!=", "test") is True
-        assert _compare_strings("dev", "!=", "dev") is False
-
-    def test_in_and_not_in(self):
-        assert _compare_strings("ab", "in", "abc") is True
-        assert _compare_strings("xy", "in", "abc") is False
-        assert _compare_strings("xy", "not in", "abc") is True
-        assert _compare_strings("ab", "not in", "abc") is False
-
-    def test_unmodeled_op_returns_true(self):
-        # PEP 440 ordering ops aren't meaningful for extras strings; the
-        # helper conservatively returns True so the dep isn't silently
-        # dropped on a marker shape the model doesn't cover.
-        assert _compare_strings("a", ">", "b") is True
-
-
-class TestPyPIEvalMarkers:
-    def test_or_splits_into_groups(self):
-        # `extra == 'a' or extra == 'b'` produces a flat list with an
-        # "or" splitter — exercises the groups.append([]) branch.
-        from packaging.markers import Marker
-
-        marker = Marker("extra == 'a' or extra == 'b'")
-        nodes = marker._markers  # noqa: SLF001
-        assert _eval_markers(nodes, extra_value="a") is True
-        assert _eval_markers(nodes, extra_value="b") is True
-        assert _eval_markers(nodes, extra_value="c") is False
-
-    def test_nested_group_via_parens(self):
-        # Parens yield a nested list inside _markers — only the
-        # `isinstance(item, list)` recursive branch fires here.
-        from packaging.markers import Marker
-
-        marker = Marker("(extra == 'a' or extra == 'b') and python_version > '3.0'")
-        nodes = marker._markers  # noqa: SLF001
-        assert _eval_markers(nodes, extra_value="a") is True
-        assert _eval_markers(nodes, extra_value="c") is False
-
-    def test_extras_variable_on_rhs(self):
-        # PEP 508 allows `'name' == variable` (value-first form). The
-        # _eval_leaf branch where the extras variable is on the RHS only
-        # fires when the marker is parsed in that order.
-        from packaging.markers import Marker
-
-        marker = Marker("'dev' == extra")
-        nodes = marker._markers  # noqa: SLF001
-        assert _eval_markers(nodes, extra_value="dev") is True
-        assert _eval_markers(nodes, extra_value="test") is False
-
-
 class TestPythonPublishedRequirements:
     """The requirements a release publishes, read through ``RegistryCache.fetch``."""
 
@@ -3094,6 +3040,47 @@ class TestPythonPublishedRequirements:
         assert self._children(requires, requested) == ({"plain": "", "gated": ""}, True)
         assert self._children(requires, "other") == ({"plain": ""}, True)
         assert self._children(requires) == ({"plain": ""}, True)
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("marker", "requested", "met"),
+        [
+            ('extra == "a" or extra == "b"', ["b"], True),
+            ('extra == "a" or extra == "b"', ["c"], False),
+            ('(extra == "a" or extra == "b") and python_version > "3.0"', ["a"], True),
+            ('(extra == "a" or extra == "b") and python_version > "3.0"', ["c"], False),
+            # ``and`` binds tighter than ``or``.
+            ('extra == "a" or extra == "b" and extra == "c"', ["a"], True),
+            ('extra == "a" or extra == "b" and extra == "c"', ["b", "c"], False),
+            # Each extra asked for is one evaluation of the marker, and so is
+            # the install without any.
+            ('extra == "a" and extra == "b"', ["a", "b"], False),
+            ('extra != "a"', ["a"], True),
+            ('extra != "a" and extra != ""', ["a"], False),
+            ('extra != "a" and extra != ""', ["a", "b"], True),
+            ('extra != "a" and extra != "b" and extra == "a"', ["a", "b"], False),
+            ('(extra != "a" or extra == "a") and extra == "b"', ["b"], True),
+            ('(extra != "a" and extra != "") or extra == "a"', ["a"], True),
+            ('(extra != "a" or extra != "b") and extra != ""', ["a"], True),
+            # String comparisons: the empty string is in every string.
+            ('extra in "abc"', [], True),
+            ('extra not in "abc"', ["ab"], False),
+            ('extra not in "abc"', ["xy"], True),
+            ('"dev" in extra', [], False),
+            ('"dev" in extra', ["dev-tools"], True),
+            ('"dev" not in extra', [], True),
+            # An order of extras means nothing, so it leaves nothing out.
+            ('extra > "b"', [], True),
+        ],
+    )
+    def test_extras_a_marker_is_met_by(self, marker, requested, met):
+        children, _ = self._children([f"child; {marker}"], *requested)
+        assert ("child" in children) is met
+        # A requirement of the package on itself is read by the same rule.
+        children, _ = self._children(
+            [f"pkg-a[more]; {marker}", 'child; extra == "more"'], *requested
+        )
+        assert ("child" in children) is met
 
     @respx.mock
     @pytest.mark.parametrize(
@@ -3145,11 +3132,20 @@ class TestPythonPublishedRequirements:
         assert (children, complete) == ({"pkg-a": ""}, True)
 
     @respx.mock
-    def test_many_extras_that_name_each_other(self):
-        own = [f'pkg-a[e{n + 1}]; extra == "e{n}"' for n in range(300)]
-        gated = [f'child-{n}; extra == "e{n}"' for n in range(300)]
-        children, complete = self._children([*reversed(own), *gated], "e0")
-        assert (len(children), complete) == (300, True)
+    @pytest.mark.parametrize(
+        "own",
+        [
+            pytest.param('pkg-a[e{next}]; extra == "e{this}"', id="each-names-the-next"),
+            pytest.param('pkg-a[e{next}]; extra != ""', id="each-applies-to-any-extra"),
+        ],
+    )
+    def test_cost_does_not_grow_with_the_square_of_the_extras(self, own):
+        # Quadratic, each of these takes minutes.
+        count = 10_000
+        requires = [own.format(this=n, next=n + 1) for n in reversed(range(count))]
+        gated = [f'child-{n}; extra == "e{n}"' for n in range(count)]
+        children, complete = self._children([*requires, *gated], "e0")
+        assert (len(children), complete) == (count, True)
 
     @respx.mock
     @pytest.mark.parametrize(

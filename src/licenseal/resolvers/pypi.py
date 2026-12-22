@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 import reprlib
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import NamedTuple
 
 import httpx
@@ -619,27 +619,104 @@ def resolve_python_license(
     )
 
 
-def _marker_passes_with_extras(
-    marker: Marker | None,
-    requested_extras: frozenset[str],
-) -> bool:
-    """Decide whether to follow a ``requires_dist`` entry given requested extras.
+class _Extras(NamedTuple):
+    """A set of values of ``extra``: the names held, or every value but those.
 
-    ``requested_extras`` are names in normalized form.
+    ``""`` is the value of an install that asks for no extra.
+    """
+
+    names: set[str]
+    all_but: bool = False
+
+
+def _both(left: _Extras, right: _Extras) -> _Extras:
+    """The values in both sets. Uses up its arguments: neither is copied whole."""
+    if left.all_but and right.all_but:
+        fewer, more = sorted((left.names, right.names), key=len)
+        more |= fewer
+        return _Extras(more, all_but=True)
+    if left.all_but:
+        left, right = right, left
+    if right.all_but:
+        left.names.difference_update(right.names)
+        return left
+    return _Extras(left.names & right.names)
+
+
+def _either(left: _Extras, right: _Extras) -> _Extras:
+    """The values in one of the two sets or in both. Uses up its arguments."""
+    names, any_but = _both(
+        _Extras(left.names, not left.all_but), _Extras(right.names, not right.all_but)
+    )
+    return _Extras(names, not any_but)
+
+
+def _met_by(nodes: list, known: Collection[str]) -> _Extras:
+    """The values of ``extra`` that meet a marker, one value at a time.
 
     Policy:
 
-    * No marker → include.
-    * Marker references no ``extra`` (pure env: ``python_version``,
-      ``sys_platform`` …) → include, as every term of it counts as ``True``.
-      License obligations don't depend on where the package runs, so a
-      copyleft dep behind a platform gate still needs reporting on every
-      platform.
-    * Marker references ``extra`` → walk the marker tree treating any env
-      term as ``True`` (preserves the rule above) and evaluating ``extra``
-      against each value in ``requested_extras | {""}``. The ``""`` case
-      models a default install with no extras requested. Include iff at
-      least one extra value (real or empty) makes the marker evaluate True.
+    * A term on anything but ``extra`` (``python_version``, ``sys_platform``)
+      counts as met. License obligations don't depend on where the package
+      runs, so a copyleft dep behind a platform gate still needs reporting on
+      every platform.
+    * A term on ``extra`` is met by the values it says.
+
+    ``nodes`` are the marker's terms as ``packaging`` parses them, a list
+    where the marker has parentheses. As in ``packaging``, ``and`` binds
+    tighter than ``or``. ``known`` are the values there are to tell for a
+    comparison no set of names stands for (:func:`_term_met_by`).
+
+    Computed as a set and not by evaluating the marker for each extra: a
+    package can publish thousands of extras, and as many requirements.
+    """
+    met = _Extras(set())
+    group = _Extras(set(), all_but=True)
+    for node in nodes:
+        if node == "or":
+            met = _either(met, group)
+            group = _Extras(set(), all_but=True)
+        elif node != "and":
+            term = _met_by(node, known) if isinstance(node, list) else _term_met_by(node, known)
+            group = _both(group, term)
+    return _either(met, group)
+
+
+def _term_met_by(term: tuple, known: Collection[str]) -> _Extras:
+    """The values of ``extra`` that meet a single ``(lhs, op, rhs)`` comparison.
+
+    The names of extras are compared in their normalized form (PEP 685):
+    metadata may spell one ``Test_Utils`` where a requirement asks for
+    ``test-utils``. ``packaging`` normalizes the first comparison of a marker
+    only.
+    """
+    lhs, op, rhs = term
+    # One side is a Variable, the other a Value. Both expose `.value`, so
+    # distinguish by the type name (Variable / Value are not in packaging's
+    # public re-exports).
+    extra_first, extra_last = (
+        type(side).__name__ == "Variable" and side.value == "extra" for side in (lhs, rhs)
+    )
+    if not (extra_first or extra_last):
+        return _Extras(set(), all_but=True)
+    name = Ecosystem.PYTHON.identity((rhs if extra_first else lhs).value)
+    if op.value in ("==", "!="):
+        return _Extras({name}, all_but=op.value == "!=")
+    if op.value in ("in", "not in"):
+        # A comparison of strings, as PEP 508 defines it.
+        within = {value for value in known if (value in name if extra_first else name in value)}
+        return _Extras(within, all_but=op.value == "not in")
+    # PEP 440 ordering ops (<, <=, >, >=) aren't meaningful for extra strings.
+    # Be conservative: met, so the dep isn't silently dropped on a marker
+    # shape we don't model.
+    return _Extras(set(), all_but=True)
+
+
+def _marker_met(marker: Marker | None, extras: frozenset[str]) -> bool:
+    """Whether to follow a ``requires_dist`` entry when ``extras`` are asked for.
+
+    ``extras`` are names in normalized form, with ``""`` among them for the
+    default install.
 
     This is what fixes the historical bug where the walker massively
     over-reported on Python projects whose dep tree included extras-heavy
@@ -648,68 +725,11 @@ def _marker_passes_with_extras(
     """
     if marker is None:
         return True
-    candidates = {""} | set(requested_extras)
-    nodes = marker._markers  # type: ignore[attr-defined]  # noqa: SLF001  (stable across packaging releases)
-    return any(_eval_markers(nodes, extra_value=e) for e in candidates)
-
-
-def _eval_markers(nodes: list, *, extra_value: str) -> bool:
-    """Replicate packaging's marker-evaluation grouping (or splits, and joins).
-
-    Mirrors ``packaging.markers._evaluate_markers``: split the flat list at
-    each ``"or"`` into AND-groups; the overall expression is True iff some
-    group has all-True leaves. Env-only leaves return True (policy);
-    extras leaves compare against ``extra_value``.
-    """
-    groups: list[list[bool]] = [[]]
-    for item in nodes:
-        if isinstance(item, list):
-            groups[-1].append(_eval_markers(item, extra_value=extra_value))
-        elif isinstance(item, tuple):
-            groups[-1].append(_eval_leaf(item, extra_value=extra_value))
-        elif item == "or":
-            groups.append([])
-        # "and" is implicit between adjacent items in a group.
-    return any(all(group) for group in groups if group)
-
-
-def _eval_leaf(leaf: tuple, *, extra_value: str) -> bool:
-    """A single ``(lhs, op, rhs)`` marker comparison.
-
-    The names of extras are compared in their normalized form (PEP 685),
-    which ``extra_value`` is in: metadata may spell one ``Test_Utils`` where
-    a requirement asks for ``test-utils``. ``packaging`` normalizes the first
-    comparison of a marker only.
-    """
-    lhs, op, rhs = leaf
-    # One side is a Variable, the other a Value. Both expose `.value`, so
-    # distinguish by the type name (Variable / Value are not in packaging's
-    # public re-exports). Anything not naming `extra` is treated as env →
-    # always True per policy.
-    lhs_is_extra = type(lhs).__name__ == "Variable" and getattr(lhs, "value", "") == "extra"
-    rhs_is_extra = type(rhs).__name__ == "Variable" and getattr(rhs, "value", "") == "extra"
-    if not (lhs_is_extra or rhs_is_extra):
-        return True
-    op_str = getattr(op, "value", "")
-    if lhs_is_extra:
-        return _compare_strings(extra_value, op_str, Ecosystem.PYTHON.identity(rhs.value))
-    return _compare_strings(Ecosystem.PYTHON.identity(lhs.value), op_str, extra_value)
-
-
-def _compare_strings(left: str, op: str, right: str) -> bool:
-    """String comparison ops as PEP 508 defines them for extras."""
-    if op == "==":
-        return left == right
-    if op == "!=":
-        return left != right
-    if op == "in":
-        return left in right
-    if op == "not in":
-        return left not in right
-    # PEP 440 ordering ops (<, <=, >, >=) aren't meaningful for extra strings.
-    # Be conservative: True so the dep isn't silently dropped on a marker
-    # shape we don't model.
-    return True
+    # Stable across packaging releases.
+    met = _met_by(marker._markers, extras)  # type: ignore[attr-defined]  # noqa: SLF001
+    if met.all_but:
+        return any(extra not in met.names for extra in extras)
+    return not met.names.isdisjoint(extras)
 
 
 def _with_required_extras(requested: frozenset[str], own: list[Requirement]) -> frozenset[str]:
@@ -718,21 +738,39 @@ def _with_required_extras(requested: frozenset[str], own: list[Requirement]) -> 
     ``own`` are its requirements on itself (``all = ["pkg[a,b]"]`` publishes
     ``pkg[a,b]; extra == "all"``). One that applies adds the extras it names
     to the release at hand, and these can add more. It is never a requirement
-    on another release.
+    on another release. ``""``, the default install, is among the result.
+
+    Each requirement is looked at once, and again only for an extra that its
+    marker names.
     """
-    extras = {Ecosystem.PYTHON.identity(extra) for extra in requested}
-    pending = ["", *extras]
+    pending = ["", *map(Ecosystem.PYTHON.identity, requested)]
+    added = [[Ecosystem.PYTHON.identity(extra) for extra in req.extras] for req in own]
+    known = {*pending, *itertools.chain.from_iterable(added)}
+    # What each requirement adds, by the extras that meet its marker, or
+    # beside those that do not when any other does.
+    met_by: dict[str, list[list[str]]] = {}
+    met_by_others: list[tuple[set[str], list[str]]] = []
+    for req, adds in zip(own, added, strict=True):
+        # Stable across packaging releases.
+        nodes = req.marker._markers if req.marker else []  # type: ignore[attr-defined]  # noqa: SLF001
+        names, all_but = _met_by(nodes, known)
+        if all_but:
+            met_by_others.append((names, adds))
+        else:
+            for name in names:
+                met_by.setdefault(name, []).append(adds)
+    extras: set[str] = set()
     while pending:
-        requesting = frozenset((pending.pop(),))
-        waiting: list[Requirement] = []
-        for req in own:
-            if not _marker_passes_with_extras(req.marker, requesting):
-                waiting.append(req)
-                continue
-            added = {Ecosystem.PYTHON.identity(extra) for extra in req.extras} - extras
-            extras |= added
-            pending += added
-        own = waiting
+        extra = pending.pop()
+        if extra in extras:
+            continue
+        extras.add(extra)
+        applying = met_by.get(extra, [])
+        applying += [adds for names, adds in met_by_others if extra not in names]
+        met_by_others = [(names, adds) for names, adds in met_by_others if extra in names]
+        for adds in applying:
+            pending += adds
+            adds.clear()
     return frozenset(extras)
 
 
@@ -750,7 +788,7 @@ def fetch_python_dependencies(
 
     Returns ``(children, complete)``. The children are the package's own
     ``requires_dist`` filtered by extras semantics (see
-    :func:`_marker_passes_with_extras`). Each returned ``Dependency`` carries
+    :func:`_met_by`). Each returned ``Dependency`` carries
     the extras the *parent's* requirement specified for it (e.g.
     ``"requests[socks]"`` → child has ``extras={"socks"}``) so the walker can
     evaluate the child's own ``extra ==`` markers correctly when it recurses.
@@ -800,6 +838,6 @@ def fetch_python_dependencies(
             origin=published_reference_origin(req.url) if req.url else "",
         )
         for req in others
-        if _marker_passes_with_extras(req.marker, extras)
+        if _marker_met(req.marker, extras)
     ]
     return children, asked_for and len(read) == len(parsed)
