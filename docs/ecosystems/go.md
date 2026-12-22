@@ -20,7 +20,7 @@ What licenseal reads in a Go module. The rules that hold for every ecosystem are
 
 ## Dev dependencies
 
-Only a module named by a `tool` directive (Go 1.24+) is a dev dependency, unless a production module also requires it; what `replace` puts in its place is one too. `// indirect` is not a dev marker, and test-only requirements cannot be told from production ones.
+Only a module named by a `tool` directive (Go 1.24+) is a dev dependency, unless a production module also requires it; what `replace` puts in its place is one too. `// indirect` is not a dev marker, and test-only requirements cannot be told from production ones. When the `go.mod` of a production module cannot be fetched (a private module), every module is reported as production, because that module may require any of them.
 
 ## Off-registry dependencies
 

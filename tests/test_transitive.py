@@ -2366,7 +2366,12 @@ class TestProductionPrecedence:
         assert {(d.name, d.group, d.depth, d.direct_ancestors) for d in prod_only} == {
             ("example.org/runtime-lib", DependencyGroup.PROD, 0, ()),
             ("example.org/gen-tool", DependencyGroup.PROD, 0, ()),
-            ("example.org/gen-dep", DependencyGroup.PROD, 1, ("example.org/runtime-lib",)),
+            (
+                "example.org/gen-dep",
+                DependencyGroup.PROD,
+                1,
+                ("example.org/gen-tool", "example.org/runtime-lib"),
+            ),
         }
 
         with_dev = self._resolve(tmp_path, include_dev=True)
@@ -9477,3 +9482,92 @@ class TestGoToolsAndUnreadModules:
         with collect_read_diagnostics() as diags:
             deps = _resolve_tree(project, include_dev=include_dev)
         return {d.name.removeprefix("example.org/"): d.group for d in deps}, diags
+
+    @respx.mock
+    @pytest.mark.parametrize("required", [True, False], ids=["required", "not-required"])
+    @pytest.mark.parametrize("target", ["../../outside/tool", "example.org/fork v1.1.0"])
+    def test_replaced_tool_that_production_requires_is_production(self, tmp_path, target, required):
+        # Without the replacement the tool is production as well: lib requires it.
+        _write(
+            tmp_path / "go.mod",
+            self._go_mod("lib", "tool", more=f"replace example.org/tool => {target}\n"),
+        )
+        locked = [("example.org/lib", "v1.0.0")]
+        if "fork" in target:
+            locked.append(("example.org/fork", "v1.1.0"))
+        _write(tmp_path / "go.sum", _go_sum(*locked))
+        lib = "require example.org/tool v1.0.0\n" if required else ""
+        _mock_go_proxy({("example.org/lib", "v1.0.0"): lib, ("example.org/fork", "v1.1.0"): ""})
+
+        name = "fork" if "fork" in target else "tool"
+        group = self.PROD if required else self.DEV
+        assert self._groups(tmp_path, include_dev=True)[0] == {"lib": self.PROD, name: group}
+        assert self._groups(tmp_path, include_dev=False)[0].keys() == {
+            "lib",
+            *([name] if required else []),
+        }
+
+    @respx.mock
+    def test_everything_is_production_while_a_production_module_is_unread(self, tmp_path):
+        modules = ("private", "tool", "shared")
+        _write(tmp_path / "go.mod", self._go_mod("private", "tool"))
+        _write(tmp_path / "go.sum", _go_sum(*((f"example.org/{m}", "v1.0.0") for m in modules)))
+        _mock_go_proxy(
+            {
+                ("example.org/tool", "v1.0.0"): "require example.org/shared v1.0.0\n",
+                ("example.org/shared", "v1.0.0"): "",
+            }
+        )
+        private = respx.get("https://proxy.golang.org/example.org/private/@v/v1.0.0.mod")
+
+        # Not served: private may require the tool, and anything the tool does.
+        private.mock(return_value=httpx.Response(404))
+        for include_dev in (False, True):
+            groups, diags = self._groups(tmp_path, include_dev=include_dev)
+            assert groups == dict.fromkeys(modules, self.PROD)
+            # go.sum lists what private requires: no row is missing.
+            assert diags == []
+
+        # Served, it requires neither.
+        private.mock(return_value=httpx.Response(200, text="module example.org/private\n"))
+        assert self._groups(tmp_path, include_dev=False)[0] == {"private": self.PROD}
+        assert self._groups(tmp_path, include_dev=True)[0] == {
+            "private": self.PROD,
+            "tool": self.DEV,
+            "shared": self.DEV,
+        }
+
+    @respx.mock
+    def test_unread_tool_leaves_production_as_it_is(self, tmp_path):
+        _write(tmp_path / "go.mod", self._go_mod("lib", "tool"))
+        _write(tmp_path / "go.sum", _go_sum(("example.org/lib", "v1.0.0")))
+        _mock_go_proxy({("example.org/lib", "v1.0.0"): ""})
+        respx.get("https://proxy.golang.org/example.org/tool/@v/v1.0.0.mod").mock(
+            return_value=httpx.Response(404)
+        )
+
+        assert self._groups(tmp_path, include_dev=False) == ({"lib": self.PROD}, [])
+        groups, diags = self._groups(tmp_path, include_dev=True)
+        assert groups == {"lib": self.PROD, "tool": self.DEV}
+        # The tool has no go.sum row, so what it requires is listed nowhere.
+        assert [(d.path.name, d.is_gap, d.reason) for d in diags] == [
+            (
+                "go.mod",
+                True,
+                "the dependencies of example.org/tool v1.0.0 could not be read from the "
+                "registry; its transitive dependencies may be missing",
+            )
+        ]
+
+    @respx.mock
+    def test_module_replaced_by_an_unread_path_can_require_the_tool(self, tmp_path):
+        _write(
+            tmp_path / "go.mod",
+            self._go_mod("lib", "tool", more="replace example.org/lib => ../lib\n"),
+        )
+        _write(tmp_path / "go.sum", _go_sum(("example.org/tool", "v1.0.0")))
+        _mock_go_proxy({("example.org/tool", "v1.0.0"): ""})
+
+        for include_dev in (False, True):
+            groups, _ = self._groups(tmp_path, include_dev=include_dev)
+            assert groups == {"lib": self.PROD, "tool": self.PROD}

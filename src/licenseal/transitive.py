@@ -60,6 +60,7 @@ from licenseal.discovery.dotnet.csproj import (
     _discover_workspace_local_project_ids,
 )
 from licenseal.discovery.go.go_mod import (
+    GoMod,
     WorkReplaces,
     _parse_go_mod,  # noqa: PLC2701
     apply_replaces,
@@ -909,16 +910,9 @@ def resolve_transitive(
         # ``GetDependencies`` endpoint isn't available for Go — only npm,
         # Cargo, Maven, PyPI per Google's docs; the Go module proxy is
         # the canonical source the ``go`` toolchain itself consults).
-        go_deps = [d for d in direct_deps if d.ecosystem == Ecosystem.GO]
-        # A module replaced by a local path the scan does not read is a row
-        # as it stands: no go.sum lists it, and the proxy is not asked for it.
-        out.extend(
-            d for d in go_deps if d.origin and (include_dev or d.group != DependencyGroup.DEV)
-        )
-        direct_go_deps = [d for d in go_deps if not d.origin]
         out.extend(
             _resolve_go_transitive(
-                direct_go_deps=direct_go_deps,
+                direct_go_deps=[d for d in direct_deps if d.ecosystem == Ecosystem.GO],
                 project_path=project_path,
                 exclude_paths=exclude_paths,
                 include_dev=include_dev,
@@ -1015,19 +1009,27 @@ def _resolve_go_transitive(
          not ``go.sum`` has a row for it. No version is selected among the
          ``go.sum`` rows of one module.
       2. Fetch each module's ``go.mod`` from ``proxy.golang.org`` to learn
-         its direct require edges. Best-effort: proxy fetches that fail
-         leave that module as a leaf in the edge graph (no outgoing edges).
-         Skipped when there is no direct dep to attribute anything to.
+         its direct require edges. A module whose ``go.mod`` the proxy does
+         not serve has no outgoing edges. With a ``go.sum`` row, what it
+         requires is in ``go.sum`` too and no row is missing; without one it
+         is a gap. Skipped when there is no direct dep to attribute anything
+         to.
       3. Build the edge dict and run
          :func:`compute_direct_ancestors` from PROD-root and DEV-root direct
          deps. Resulting attribution mirrors the npm/Rust/Python lockfile
          path: reachable from a PROD root → PROD; only from a DEV root →
-         DEV; orphaned → fall back to PROD (conservative).
+         DEV; orphaned → fall back to PROD (conservative). While the
+         requirements of some PROD module are not known, it may require any
+         other: every module is PROD, the tools included.
       4. Apply ``--no-dev`` filter using the reachability result.
 
     Direct go deps carry their group already (PROD by default; DEV when
     matched by ``tool`` directive in ``go_mod.py``). A DEV direct that a PROD
     root also reaches is PROD, like any other module a PROD root reaches.
+
+    A direct with an origin (a module replaced by a local path the scan does
+    not read) is a row as it stands: no ``go.sum`` lists it, and the proxy is
+    not asked for it. It is attributed like any other.
 
     A row is a direct dep (depth 0, with its manifest as source) only at the
     version ``go.mod`` requires. A ``go.sum`` row for another version of a
@@ -1038,7 +1040,10 @@ def _resolve_go_transitive(
     recorded as a gap (see :func:`_record_unlisted_go_requirements`).
     """
     # Manifest of each requirement, keyed as go.mod states it.
-    direct_sources = {(d.name, d.version_constraint): d.source for d in direct_go_deps}
+    replaced_by_path = [d for d in direct_go_deps if d.origin]
+    direct_sources = {
+        (d.name, d.version_constraint): d.source for d in direct_go_deps if not d.origin
+    }
     prod_root_names = {d.identity for d in direct_go_deps if d.group == DependencyGroup.PROD}
     dev_root_names = {d.identity for d in direct_go_deps if d.group == DependencyGroup.DEV}
 
@@ -1051,53 +1056,48 @@ def _resolve_go_transitive(
     # already applies the same filter at its emission point; this is the
     # symmetric apply on the lockfile-derived universe.
     workspace_local, work_replaces = read_go_workspace(project_path, exclude_paths=exclude_paths)
+    go_mods = {
+        go_mod: _parse_go_mod(decode_text(go_mod) or "")
+        for go_mod in walk_project_files(project_path, "go.mod", exclude_paths=exclude_paths)
+    }
 
     # ---- 1. enumerate the module universe ----
-    go_locks = find_go_lockfiles(project_path, exclude_paths=exclude_paths)
-    entries: list[tuple[str, str]] = []
-    seen_entries: set[tuple[str, str]] = set()
-    if go_locks:
-        for go_lock in go_locks:
-            for mod_ver in parse_go_sum_entries(go_lock):
-                if mod_ver in seen_entries:
-                    continue
-                if mod_ver[0] in workspace_local:
-                    continue
-                seen_entries.add(mod_ver)
-                entries.append(mod_ver)
-    # Checked against the go.sum rows alone, before the requirements join them.
-    _record_unlisted_go_requirements(
-        project_path, exclude_paths, workspace_local, work_replaces, frozenset(seen_entries)
-    )
+    locked = {
+        mod_ver: None
+        for go_lock in find_go_lockfiles(project_path, exclude_paths=exclude_paths)
+        for mod_ver in parse_go_sum_entries(go_lock)
+        if mod_ver[0] not in workspace_local
+    }
+    _record_unlisted_go_requirements(go_mods, workspace_local, work_replaces, locked)
     # Every direct requirement is part of the universe, whatever go.sum holds:
     # a nested module can have no go.sum of its own, a go.sum can list a
     # requirement only as a ``/go.mod`` row, or pin another version of it.
-    for d in direct_go_deps:
-        if d.name in workspace_local:
-            continue
-        key = (d.name, d.version_constraint)
-        if key in seen_entries:
-            continue
-        seen_entries.add(key)
-        entries.append(key)
-    if not entries:
-        return []
+    entries = list(locked | {key: None for key in direct_sources if key[0] not in workspace_local})
 
     # ---- 2. fetch each module's go.mod, extract edges ----
     # Edges only attribute modules to direct deps. With none (a go.sum whose
     # go.mod is missing or requires nothing), every module is an orphan
     # whatever the graph says, so nothing is fetched. A module listed at
     # several versions takes its edges from the go.mod of the required ones.
-    edges = (
+    edges, unread = (
         _fetch_go_edge_graph(entries, direct_sources, client, max_workers, go_mod_fetcher)
         if direct_go_deps
-        else {}
+        else ({}, [])
     )
+    # A module requires another under its own path. What a ``replace`` of the
+    # scanned go.mod puts there is what it gets.
+    for go_mod, parsed in go_mods.items():
+        for requirement in parsed.requires:
+            for replacement, _ in apply_replaces(
+                [requirement], parsed.replaces, work_replaces.get(go_mod, {})
+            ):
+                edges.setdefault(_go_key(requirement[0]), set()).add(_go_key(replacement))
 
     # ---- 3. attribute group + direct_ancestors ----
     # name_case preserves the original-case module path so the reverse-BFS's
     # ancestor labels match the labels in the report.
     name_case = {_go_key(mod): mod for mod, _ in entries}
+    name_case.update((d.identity, d.name) for d in replaced_by_path)
     # Every direct is in ``entries`` (step 1) unless it is workspace-local,
     # and a workspace-local module is not a root.
     prod_roots = {n: name_case[n] for n in prod_root_names if n in name_case}
@@ -1105,43 +1105,45 @@ def _resolve_go_transitive(
     prod_anc = compute_direct_ancestors(edges, prod_roots)
     dev_anc = compute_direct_ancestors(edges, dev_roots)
 
-    out: list[Dependency] = []
+    # A module no direct reaches (its parent's go.mod was not read) is PROD,
+    # like one that production reaches, so that it is not silently dropped.
+    prod = {
+        node
+        for node in name_case
+        if node in prod_roots or node in prod_anc or (node not in dev_roots and node not in dev_anc)
+    }
+    # What an unread production module requires can be any module, a tool too.
+    unknown = {_go_key(module) for module, _ in unread} | {d.identity for d in replaced_by_path}
+    if not prod.isdisjoint(unknown):
+        prod.update(name_case)
+
+    def _reported(node: str) -> bool:
+        return include_dev or node in prod
+
+    for key in unread:
+        if key not in locked and _reported(_go_key(key[0])):
+            _record_unread_dependencies(project_path, direct_sources[key], [key])
+
+    def _group(node: str) -> DependencyGroup:
+        return DependencyGroup.PROD if node in prod else DependencyGroup.DEV
+
+    ancestors = compute_direct_ancestors(
+        edges, {n: name for n, name in {**prod_roots, **dev_roots}.items() if _reported(n)}
+    )
+    out = [replace(d, group=_group(d.identity)) for d in replaced_by_path if _reported(d.identity)]
     for module_path, version in entries:
         node = _go_key(module_path)
-        is_direct = (module_path, version) in direct_sources
-        if node in prod_root_names:
-            group = DependencyGroup.PROD
-            ancestors: tuple[str, ...] = ()
-        elif node in prod_anc:
-            # Checked before DEV-root membership: a ``tool`` module that a
-            # production module also requires ships. It is still a direct
-            # dep, so it carries no ancestors.
-            group = DependencyGroup.PROD
-            ancestors = () if node in dev_root_names else prod_anc[node]
-        elif node in dev_root_names:
-            group = DependencyGroup.DEV
-            ancestors = ()
-        elif node in dev_anc:
-            group = DependencyGroup.DEV
-            ancestors = dev_anc[node]
-        else:
-            # Orphan (no incoming path from any direct root, e.g. because the
-            # proxy fetch for its parent failed). Fall back to PROD to avoid
-            # silently dropping the dep on a partial fetch.
-            group = DependencyGroup.PROD
-            ancestors = ()
-
-        if group == DependencyGroup.DEV and not include_dev:
+        if not _reported(node):
             continue
-
+        is_root = node in prod_roots or node in dev_roots
         out.append(
             Dependency(
                 name=module_path,
                 version_constraint=version,
                 ecosystem=Ecosystem.GO,
-                group=group,
-                depth=0 if is_direct else 1,
-                direct_ancestors=ancestors,
+                group=_group(node),
+                depth=0 if (module_path, version) in direct_sources else 1,
+                direct_ancestors=() if is_root else ancestors.get(node, ()),
                 source=direct_sources.get((module_path, version), ""),
             )
         )
@@ -1149,11 +1151,10 @@ def _resolve_go_transitive(
 
 
 def _record_unlisted_go_requirements(
-    project_path: Path,
-    exclude_paths: frozenset[Path],
+    go_mods: Mapping[Path, GoMod],
     workspace_local: set[str],
     work_replaces: WorkReplaces,
-    locked: frozenset[tuple[str, str]],
+    locked: Container[tuple[str, str]],
 ) -> None:
     """Record a gap on each ``go.mod`` whose requirements' own dependencies are unknown.
 
@@ -1168,8 +1169,7 @@ def _record_unlisted_go_requirements(
     holds the ``replace`` directives of ``go.work`` (see
     :func:`read_go_workspace`).
     """
-    for go_mod in walk_project_files(project_path, "go.mod", exclude_paths=exclude_paths):
-        parsed = _parse_go_mod(decode_text(go_mod) or "")
+    for go_mod, parsed in go_mods.items():
         if lists_all_requirements(parsed):
             continue
         unlocked = [
@@ -2315,14 +2315,15 @@ def _fetch_go_edge_graph(
     client: httpx.Client,
     max_workers: int,
     go_mod_fetcher: _GoModFetcher,
-) -> dict[str, set[str]]:
+) -> tuple[dict[str, set[str]], list[tuple[str, str]]]:
     """Fetch each module's go.mod from ``proxy.golang.org`` concurrently.
 
-    Returns ``{module_path: {child_module_path, ...}}``, keyed as written: each
+    Returns ``(edges, unread)``. ``edges`` is ``{module_path:
+    {child_module_path, ...}}``, keyed as written: each
     module's ``require`` entries, without that module's own ``replace``
-    directives. Modules whose proxy fetch fails get an empty edge set (treated as
-    leaves by reverse-BFS — they still appear in the output via go.sum,
-    but with no transitive contribution). ``go_mod_fetcher`` is decoupled
+    directives. ``unread`` holds the ``(module, version)`` of each ``go.mod``
+    that a path takes its edges from and that the proxy does not serve. It adds
+    no edge. ``go_mod_fetcher`` is decoupled
     from the JSON-API ``fetcher`` because proxy.golang.org serves plain
     text, not JSON — the default ``fetch_go_mod_text`` wraps the body as
     ``{"text": "..."}`` for shape uniformity with the registry-cache layer.
@@ -2340,17 +2341,15 @@ def _fetch_go_edge_graph(
     the case encoding and the ``+`` of ``+incompatible`` are sent as written.
     """
 
-    def _one(mod_ver: tuple[str, str]) -> set[str]:
+    def _one(mod_ver: tuple[str, str]) -> set[str] | None:
         module_path, version = mod_ver
         encoded_path = quote_coordinate(encode_module_proxy_path(module_path), safe="/!")
         encoded_version = quote_coordinate(encode_module_proxy_path(version), safe="+!")
         url = f"{_GO_PROXY_URL}/{encoded_path}/@v/{encoded_version}.mod"
         data = go_mod_fetcher(url, client)
-        if not isinstance(data, dict):
-            return set()
-        text = data.get("text", "")
+        text = data.get("text") if isinstance(data, dict) else None
         if not isinstance(text, str) or not text:
-            return set()
+            return None
         # The ``replace`` directives of this go.mod are not applied: Go honours
         # them only in the main module, so the module's requirements are its
         # edges as written.
@@ -2359,16 +2358,22 @@ def _fetch_go_edge_graph(
     # Carry the caller's context into the go.mod-fetch workers (see
     # licenseal._concurrency): a bare pool fetches in an empty context.
     # Results come back in ``entries`` order.
-    listed_last: dict[str, set[str]] = {}
-    of_required: dict[str, set[str]] = {}
-    fetched = map_with_context(_one, entries, max_workers)
-    for mod_ver, children in zip(entries, fetched, strict=True):
+    listed_last: dict[str, list[tuple[str, str]]] = {}
+    of_required: dict[str, list[tuple[str, str]]] = {}
+    for mod_ver in entries:
         name = _go_key(mod_ver[0])
         if mod_ver in required:
-            of_required.setdefault(name, set()).update(children)
+            of_required.setdefault(name, []).append(mod_ver)
         else:
-            listed_last[name] = children
-    return {**listed_last, **of_required}
+            listed_last[name] = [mod_ver]
+    fetched = dict(zip(entries, map_with_context(_one, entries, max_workers), strict=True))
+    edges: dict[str, set[str]] = {}
+    unread: list[tuple[str, str]] = []
+    for name, versions in {**listed_last, **of_required}.items():
+        children = [fetched[mod_ver] for mod_ver in versions]
+        edges[name] = set().union(*filter(None, children))
+        unread.extend(v for v, read in zip(versions, children, strict=True) if read is None)
+    return edges, unread
 
 
 def _walk_registry(
