@@ -104,9 +104,9 @@ _LEXEME_RE = re.compile(
     r'(?P<token>"(?:[^"\\]|\\.)*+"|`[^`]*+`|[()\[\]{},]|(?:(?!//)[^\s()\[\]{},])++))'
 )
 
-# The directives read here. The others (``exclude``, ``retract``, ``toolchain``,
-# one of a later Go version) name no dependency.
+# The directives read here, and the ones that name no dependency.
 _DIRECTIVES = frozenset({"module", "go", "require", "replace", "tool", "use"})
+_OTHER_DIRECTIVES = frozenset({"exclude", "retract", "toolchain", "godebug", "ignore"})
 
 # What the path of a directory starts with, on any system. After ``=>`` it tells
 # a directory from a module.
@@ -253,8 +253,10 @@ def _parse_go_mod(text: str) -> GoMod:
         if directive in _DIRECTIVES:
             if not parsed.take(directive, [_value(token) for token in tokens]):
                 parsed.unread.append(f"a malformed `{directive}` directive")
-        elif not directive.isalpha():
-            parsed.unread.append("a malformed line")
+        elif directive not in _OTHER_DIRECTIVES:
+            # Go refuses a keyword it does not know, so ``Require`` is none.
+            known = "an unknown directive" if directive.isalpha() else "a malformed line"
+            parsed.unread.append(known)
     return parsed
 
 
@@ -461,7 +463,8 @@ def discover_go_mod_dependencies(
     ``Dependency`` entries (one per ``require`` directive, after applying
     ``replace`` rewrites). A requirement replaced by a local path that the
     scan reads is not a dependency; replaced by any other local path it is
-    one with that path as its origin and no version. ``filtered_count`` is the number of require
+    one with that path as its origin and no version, whatever modules the
+    project holds. ``filtered_count`` is the number of the other require
     entries dropped because their name matches a workspace-local module
     path (sibling go.mod in a monorepo, or a target of a ``go.work``
     ``use`` directive — see :func:`read_go_workspace`). The ``replace``
@@ -502,7 +505,7 @@ def discover_go_mod_dependencies(
                 if local_origin is None:
                     continue
                 name, new_version, origin = path, "", local_origin
-            if name in workspace_local:
+            if not origin and name in workspace_local:
                 filtered += 1
             elif not origin and not is_module_path(name):
                 unread.append("a malformed module path")

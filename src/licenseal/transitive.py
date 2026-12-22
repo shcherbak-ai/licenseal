@@ -1418,7 +1418,7 @@ def _resolve_dotnet_transitive(
     direct_uncovered = [
         d
         for d in _uncovered_by(out, direct_dotnet_deps)
-        if d.identity not in workspace_local_lower
+        if (d.origin or d.identity not in workspace_local_lower)
         and (include_dev or d.group != DependencyGroup.DEV)
     ]
     if not direct_uncovered:

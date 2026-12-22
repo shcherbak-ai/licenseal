@@ -258,8 +258,9 @@ class TestGoModGrammar:
             "exclude (\nexample.org/bad v1.0.0\n)\nrequire example.org/lib v1.0.0",
             "retract [v1.0.0, v1.1.0] // broken\nrequire example.org/lib v1.0.0",
             "retract (\n\tv1.0.0\n\t[v1.1.0, v1.2.0]\n)\nrequire example.org/lib v1.0.0",
-            # A directive of a later Go version.
-            "ignore ./node_modules\nsomething new here\nrequire example.org/lib v1.0.0",
+            # The directives that name no dependency.
+            "toolchain go1.25.0\ngodebug default=go1.21\nignore ./node_modules\n"
+            "ignore (\n./a\n./b\n)\nrequire example.org/lib v1.0.0",
         ],
     )
     def test_requirement_is_read(self, text):
@@ -308,6 +309,9 @@ class TestGoModGrammar:
             (")\nrequire example.org/lib v1.0.0", ["a malformed line"]),
             ("module\nrequire example.org/lib v1.0.0", ["a malformed `module` directive"]),
             ("tool a b\nrequire example.org/lib v1.0.0", ["a malformed `tool` directive"]),
+            # Keywords are in lower case. Go refuses any other word there.
+            ("Require example.org/lib v1.0.0", ["an unknown directive"]),
+            ("requires (\nexample.org/lib v1.0.0\n)", ["an unknown directive"]),
         ],
     )
     def test_what_is_not_read_is_named(self, text, unread):
@@ -674,9 +678,9 @@ replace github.com/local => ./local
         deps, _filtered = discover_go_mod_dependencies(tmp_path)
         assert [(d.name, d.group) for d in deps] == [("example.com/kit", DependencyGroup.PROD)]
 
-    def test_workspace_module_replaced_by_an_unread_path_is_still_filtered(self, tmp_path):
-        # The module is declared by a go.mod of the scanned tree, so it is
-        # the project's own whatever the directive points at.
+    def test_workspace_module_replaced_by_an_unread_path_is_a_dependency(self, tmp_path):
+        # A go.mod of the scanned tree has the module's name, but the build
+        # takes the module from another place.
         (tmp_path / "lib").mkdir()
         (tmp_path / "lib" / "go.mod").write_text("module example.com/lib\n", encoding="utf-8")
         (tmp_path / "go.mod").write_text(
@@ -686,7 +690,10 @@ replace github.com/local => ./local
             encoding="utf-8",
         )
         deps, filtered = discover_go_mod_dependencies(tmp_path)
-        assert (deps, filtered) == ([], 1)
+        assert [(d.name, d.version_constraint, d.origin) for d in deps] == [
+            ("example.com/lib", "", "../elsewhere/lib")
+        ]
+        assert filtered == 0
 
     @pytest.mark.parametrize(
         "replace_directives",
@@ -1381,15 +1388,14 @@ class TestGoWorkReplace:
         (tmp_path / "go.work").write_text("replace example.org/lib => ../lib\n", encoding="utf-8")
         assert self._rows(tmp_path) == [("example.org/lib", "v1.0.0", "", "go.mod")]
 
-    def test_workspace_module_stays_filtered_whatever_replaces_it(self, tmp_path):
+    def test_workspace_module_replaced_by_an_unread_path(self, tmp_path):
         self._module(tmp_path, "svc", "require example.com/lib v0.0.0\n")
         self._module(tmp_path, "lib", "")
         (tmp_path / "go.work").write_text(
             "use (\n\t./svc\n\t./lib\n)\nreplace example.com/lib => ../elsewhere/lib\n",
             encoding="utf-8",
         )
-        deps, filtered = discover_go_mod_dependencies(tmp_path)
-        assert (deps, filtered) == ([], 1)
+        assert self._rows(tmp_path) == [("example.com/lib", "", "../elsewhere/lib", "svc/go.mod")]
 
 
 class TestIsTestFixtureGoMod:

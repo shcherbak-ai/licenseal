@@ -5545,6 +5545,27 @@ class TestDotnetProjectReferences:
         assert data["summary"]["reviewed"] == len(self._OUTSIDE)
         assert _requests_mentioning(*self._OUTSIDE, "Sibling") == []
 
+    @respx.mock
+    @pytest.mark.parametrize("flags", [(), ("--no-transitive",)], ids=["walk", "declared"])
+    def test_project_of_the_scan_with_the_same_file_name(self, tmp_path, flags):
+        # The file name of a project does not make another one the project's own.
+        project = tmp_path / "project"
+        _write(project / "src" / "Shared" / "Shared.csproj", "<Project />")
+        outside = "..\\..\\..\\Shared\\Shared.csproj"
+        _write(
+            project / "src" / "App" / "App.csproj",
+            f"""
+            <Project><ItemGroup>
+              <ProjectReference Include="..\\Shared\\Shared.csproj" />
+              <ProjectReference Include="{outside}" />
+            </ItemGroup></Project>""",
+        )
+        _refuse_everything_else()
+        result, data = _check_json(project, *flags)
+        assert result.exit_code == 1
+        assert _versions(data) == {"Shared": (outside, "")}
+        assert _rows(data)["Shared"]["license"] == "UNKNOWN"
+
 
 # -------------------------------------------------------- Maven: system scope
 
@@ -6061,6 +6082,36 @@ class TestGoLocalReplacements:
         result, data = _check_json(project)
         assert result.exit_code == 0
         assert data["summary"]["reviewed"] == len(self._UNREAD)
+
+    @respx.mock
+    @pytest.mark.parametrize("flags", [(), ("--no-transitive",)], ids=["walk", "declared"])
+    def test_module_of_the_scan_with_the_same_name(self, tmp_path, flags):
+        # The name of a module does not make another one the project's own.
+        project = tmp_path / "project"
+        _write(project / "lib" / "go.mod", "module example.org/lib\n")
+        _write(
+            project / "go.mod",
+            """\
+            module example.com/app
+
+            go 1.22
+
+            require example.org/lib v1.0.0
+
+            replace example.org/lib => ../fork/lib
+            """,
+        )
+        _write(
+            project / "tools" / "go.mod",
+            "module example.com/tools\nrequire example.org/lib v1.0.0\n",
+        )
+        _refuse_everything_else()
+        result, data = _check_json(project, *flags)
+        assert result.exit_code == 1
+        assert _versions(data) == {"example.org/lib": ("../fork/lib", "")}
+        row = _rows(data)["example.org/lib"]
+        assert (row["license"], row["source"]) == ("UNKNOWN", "go.mod")
+        assert respx.calls.call_count == 0
 
     @respx.mock
     def test_dev_tool_replaced_by_a_local_path_follows_the_dev_flag(self, tmp_path):

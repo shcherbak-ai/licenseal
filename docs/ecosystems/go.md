@@ -16,7 +16,7 @@ What licenseal reads in a Go module. The rules that hold for every ecosystem are
 - With a `go.sum`, the report holds its modules plus every `go.mod` requirement at the required version; no version is chosen among `go.sum` rows, so a row for another version of a module stays in the report.
 - `replace` directives of the scanned `go.mod` are applied: a requirement replaced by another module is scanned as that module. So are the `replace` directives of a `go.work` in the scanned directory, for the modules it lists with `use`; they override those modules' own.
 - `go.work` `use` directories are followed only when they are relative paths.
-- A line of a `go.mod`, `go.work`, or `go.sum` that breaks the format, or that names a module path Go could not download, is an [analysis gap](../concepts/check-failures.md#analysis-gaps); the rest of the file is read.
+- A line of a `go.mod`, `go.work`, or `go.sum` that breaks the format, starts with an unknown directive, or names a module path Go could not download, is an [analysis gap](../concepts/check-failures.md#analysis-gaps); the rest of the file is read.
 
 ## Dev dependencies
 
@@ -24,7 +24,7 @@ Only a module named by a `tool` directive (Go 1.24+) is a dev dependency, unless
 
 ## Off-registry dependencies
 
-A requirement replaced by a local path the scan does not read is reported as an [off-registry dependency](../concepts/off-registry.md) (one it reads is the project's own code). A path written in `go.work` is relative to `go.work`.
+A requirement replaced by a local path the scan does not read is reported as an [off-registry dependency](../concepts/off-registry.md), also when a module of the scan has its name (one it reads is the project's own code). A path written in `go.work` is relative to `go.work`.
 
 ## Not evaluated
 
