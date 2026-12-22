@@ -370,7 +370,7 @@ def _resolve_via_deps_dev(
             resolved_version=version,
             from_registry=False,
         )
-    return _license_info_from_version_object(dep, version, cast("dict", data))
+    return _license_info_from_version_object(dep, version, cast("dict", data), system="NUGET")
 
 
 def resolve_nuget_license(

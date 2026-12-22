@@ -54,9 +54,10 @@ from licenseal.resolvers.http import (
     fetch_registry_json,
     fetch_registry_json_post,
     has_utf8_encoding,
+    object_field,
     quote_coordinate,
 )
-from licenseal.resolvers.version_selection import concrete_maven_version
+from licenseal.resolvers.version_selection import concrete_maven_version, satisfies
 
 _DEPS_DEV_BATCH_URL = "https://api.deps.dev/v3alpha/versionbatch"
 _DEPS_DEV_V3_VERSION_URL = "https://api.deps.dev/v3/systems/GO/packages/{name}/versions/{version}"
@@ -263,12 +264,29 @@ def _repo_url_from_links(links_field: object) -> str:
     return ""
 
 
+def _is_about(version_object: dict[str, Any], dep: Dependency, pinned: str, *, system: str) -> bool:
+    """Whether a ``version`` object is for the version of the package asked for.
+
+    Its ``versionKey`` says so, in any spelling of the name and the version. A
+    field that is absent, or not a string, says nothing against it.
+    """
+    key = object_field(version_object, "versionKey")
+    stated = {field: value for field, value in key.items() if value and isinstance(value, str)}
+    name = stated.get("name", dep.name)
+    version = stated.get("version", pinned)
+    return (
+        stated.get("system", system) == system
+        and dep.ecosystem.identity(name) == dep.identity
+        and (version == pinned or satisfies(dep.ecosystem, version, f"=={pinned}") is True)
+    )
+
+
 def _license_info_from_version_object(
     dep: Dependency,
     pinned: str,
     version_object: dict[str, Any] | None,
     *,
-    system: str = "",
+    system: str,
 ) -> LicenseInfo:
     """Build a ``LicenseInfo`` from a deps.dev ``version`` object.
 
@@ -284,16 +302,18 @@ def _license_info_from_version_object(
     comma- or slash-separated list keeps both readings too, except ``/`` in
     a Cargo license, which Cargo documents as a choice.
 
-    When the version object is missing or has no ``licenses``, returns an
-    UNKNOWN result. ``from_registry=True`` is preserved on a real response
-    with no detectable license (distinguishes "registry confirmed empty"
-    from "network failure / not found").
+    When the version object is missing, is for another version or package
+    (:func:`_is_about`), or has no ``licenses``, returns an UNKNOWN result.
+    ``from_registry=True`` is preserved on a real response with no detectable
+    license (distinguishes "registry confirmed empty" from "network failure /
+    not found").
     """
-    if version_object is None:
+    if version_object is None or not _is_about(version_object, dep, pinned, system=system):
         return LicenseInfo(
             dependency=dep,
             license_id="UNKNOWN",
             license_raw="",
+            resolved_version=pinned,
             from_registry=False,
         )
 
@@ -462,9 +482,10 @@ def _fetch_batch_chunk(
     dep falls back to the single-version GET path; the outer merge stays a
     simple ``dict.update``). Responses are indexed by each entry's
     ``request.versionKey`` echo so any server-side reordering is tolerated.
-    If ``request`` is missing the entry is dropped; if ``version`` (the
-    response data object) is missing, the ``(name, version)`` is recorded
-    as ``None`` (confirmed-not-found).
+    If ``request`` is missing, or ``version`` (the response data object) is
+    for another version or package, the entry is dropped; if ``version`` is
+    missing, the ``(name, version)`` is recorded as ``None``
+    (confirmed-not-found).
     """
     body = {
         "requests": [
@@ -509,7 +530,8 @@ def _fetch_batch_chunk(
                 (dep for dep, pinned in chunk if dep.name == name and pinned == ver),
                 None,
             )
-            if sentinel is None:
+            # An answer for something else is none for what was asked.
+            if sentinel is None or not _is_about(version_obj, sentinel, ver, system=system):
                 continue
             out[key] = _license_info_from_version_object(sentinel, ver, version_obj, system=system)
         else:

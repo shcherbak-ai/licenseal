@@ -1791,6 +1791,50 @@ class TestDepsDevNonStandardBesideALicense:
         assert code == 0
 
 
+class TestDepsDevAnswerForSomethingElse:
+    """A deps.dev answer whose ``versionKey`` names another version or package
+    than the one asked for says nothing of the dependency."""
+
+    @staticmethod
+    def _mock_batch(asked: tuple[str, str, str], answered: dict[str, str]) -> None:
+        body = _batch_response(*asked, ["Apache-2.0"])
+        version = body["responses"][0]["version"]
+        version["versionKey"] = {**version["versionKey"], **answered}
+        respx.post("https://api.deps.dev/v3alpha/versionbatch").respond(json=body)
+
+    @pytest.mark.parametrize(
+        "answered", [{"version": "2.0.0"}, {"name": "other"}, {"system": "PYPI"}]
+    )
+    @pytest.mark.no_default_deps_dev_mock
+    @respx.mock
+    def test_batch_entry_is_ignored_and_the_registry_is_asked(self, tmp_path, answered):
+        _npm_project(tmp_path)
+        self._mock_batch(("NPM", "dep", "1.0.0"), answered)
+        _mock_npm("GPL-3.0-only")
+        exit_code, dep = _check(tmp_path, "--no-strict")
+        assert exit_code == 1
+        assert dep["license"] == "GPL-3.0-only"
+        assert dep["resolved_version"] == "1.0.0"
+
+    @pytest.mark.parametrize(
+        ("answered", "license_id"), [("v1.0.0", "MIT"), ("v2.0.0", "UNKNOWN"), (None, "MIT")]
+    )
+    @pytest.mark.no_default_deps_dev_mock
+    @respx.mock
+    def test_go_module_is_asked_for_by_itself(self, tmp_path, answered, license_id):
+        (tmp_path / "go.mod").write_text(
+            "module example.com/app\n\ngo 1.22\n\nrequire example.com/dep v1.0.0\n"
+        )
+        self._mock_batch(("GO", "example.com/dep", "v1.0.0"), {"version": "v3.0.0"})
+        key = {"versionKey": {"version": answered}} if answered else {}
+        respx.get(
+            "https://api.deps.dev/v3/systems/GO/packages/example.com%2Fdep/versions/v1.0.0"
+        ).respond(json={**key, "licenses": ["MIT"]})
+        _, dep = _check(tmp_path)
+        assert dep["license"] == license_id
+        assert dep["resolved_version"] == "v1.0.0"
+
+
 class TestCranFileLicenseTerms:
     """``<license> + file LICENSE`` in the CRAN index: the file is never
     fetched, and on a license other than MIT or BSD its terms stay in the

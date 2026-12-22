@@ -4823,7 +4823,7 @@ class TestDepsDevLicenseInfoFromVersionObject:
         # entry points filter this case before they call the helper, so this
         # is the only way to hit that branch).
 
-        info = _license_info_from_version_object(_go_dep(), "v1.0.0", None)
+        info = _license_info_from_version_object(_go_dep(), "v1.0.0", None, system="GO")
         assert info.license_id == "UNKNOWN"
         assert info.from_registry is False
 
@@ -4835,8 +4835,49 @@ class TestDepsDevLicenseInfoFromVersionObject:
             _go_dep(),
             "v1.2.3",
             {"versionKey": {"version": 123}, "licenses": ["MIT"]},
+            system="GO",
         )
+        assert info.license_id == "MIT"
         assert info.resolved_version == "v1.2.3"
+
+    @pytest.mark.parametrize(
+        ("ecosystem", "system", "name", "pinned", "stated"),
+        [
+            (Ecosystem.GO, "GO", "example.com/a", "v1.0.0", {"version": "v2.0.0"}),
+            (Ecosystem.GO, "GO", "example.com/a", "v1.0.0", {"name": "example.com/A"}),
+            (Ecosystem.GO, "GO", "example.com/a", "v1.0.0", {"system": "NPM"}),
+            (Ecosystem.NPM, "NPM", "a", "1.0.0", {"version": "latest"}),
+            (Ecosystem.PYTHON, "PYPI", "a", "1.0", {"version": "1.0.post1"}),
+            (Ecosystem.RUBY, "RUBYGEMS", "a", "1.0", {"name": "b", "version": "1.0"}),
+        ],
+    )
+    def test_answer_for_something_else_is_no_answer(self, ecosystem, system, name, pinned, stated):
+        dep = Dependency(name=name, version_constraint=f"=={pinned}", ecosystem=ecosystem)
+        info = _license_info_from_version_object(
+            dep, pinned, {"versionKey": stated, "licenses": ["MIT"]}, system=system
+        )
+        assert info.license_id == "UNKNOWN"
+        assert info.resolved_version == pinned
+        assert info.from_registry is False
+
+    @pytest.mark.parametrize(
+        ("ecosystem", "system", "name", "pinned", "stated"),
+        [
+            (Ecosystem.GO, "GO", "example.com/a", "v2.0.0", {"version": "v2.0.0+incompatible"}),
+            (Ecosystem.PYTHON, "PYPI", "Foo_Bar", "1.0", {"name": "foo-bar", "version": "1.0.0"}),
+            (Ecosystem.DOTNET, "NUGET", "Foo.Bar", "1.0", {"name": "foo.bar", "version": "1.0.0"}),
+            (Ecosystem.JAVA, "MAVEN", "g:a", "1.0-custom", {"name": "g:a", "system": "MAVEN"}),
+        ],
+    )
+    def test_another_spelling_of_what_was_asked_is_the_answer(
+        self, ecosystem, system, name, pinned, stated
+    ):
+        dep = Dependency(name=name, version_constraint=f"=={pinned}", ecosystem=ecosystem)
+        info = _license_info_from_version_object(
+            dep, pinned, {"versionKey": stated, "licenses": ["MIT"]}, system=system
+        )
+        assert info.license_id == "MIT"
+        assert info.resolved_version == stated.get("version", pinned)
 
 
 class TestResolveGoLicenseSingleFallback:
