@@ -46,7 +46,7 @@ from licenseal.discovery._origin import (
     path_origin,
 )
 from licenseal.discovery._read import decode_text, record_unread_declaration
-from licenseal.discovery._tokens import UNENDED, UNPAIRED, Kind
+from licenseal.discovery._tokens import UNENDED, UNPAIRED, Kind, Range
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.ruby._code import Call, read_call, read_ruby, read_string, read_strings
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
@@ -191,10 +191,10 @@ class _GemfileReader:
             and (code.kind(at + 1) is not Kind.OPERATOR or code.text(at + 1) in ("*", "**"))
         )
 
-    def _string(self, value: tuple[int, int] | None) -> str:
+    def _string(self, value: Range | None) -> str:
         return read_string(self.code, *value) if value else ""
 
-    def _groups(self, values: list[tuple[int, int]]) -> list[str]:
+    def _groups(self, values: list[Range]) -> list[str]:
         """The group names in ``values``, with an empty one for a name that can't be read."""
         read = [read_strings(self.code, *value) for value in values]
         return [name for names in read for name in ([""] if names is None else names)]
@@ -251,7 +251,7 @@ class _GemfileReader:
             )
         )
 
-    def _is_version(self, argument: tuple[int, int]) -> bool:
+    def _is_version(self, argument: Range) -> bool:
         """Whether an argument can only be a version, and not a hash of options.
 
         True for a string with code in it and for one that comes from the
@@ -265,7 +265,7 @@ class _GemfileReader:
             for token in tokens
         )
 
-    def _origin(self, kind: str, value: tuple[int, int] | None, call: Call) -> str | None:
+    def _origin(self, kind: str, value: Range | None, call: Call) -> str | None:
         """Origin of one declared source.
 
         ``kind`` is an option or the name of a source block, ``value`` the

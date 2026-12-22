@@ -19,6 +19,10 @@ These count as dev dependencies:
 - the dependencies of the rebar `test` and `dev` profiles;
 - erlang.mk `TEST_DEPS`, `BUILD_DEPS`, `DOC_DEPS`, and `SHELL_DEPS`.
 
+## What is not read
+
+A `mix.exs` is Elixir code, which licenseal does not run. It reads the `deps:` list of the project through the functions, module attributes, `++`, and `if` branches of the file, and reports every dependency it finds there. Any other code in the list (`Enum.filter`, a function of another module, options in a variable) is an [analysis gap](../concepts/check-failures.md#analysis-gaps), and what can be read of it is reported.
+
 ## Off-registry dependencies
 
 These are reported as [off-registry dependencies](../concepts/off-registry.md):

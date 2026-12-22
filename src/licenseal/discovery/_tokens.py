@@ -15,6 +15,7 @@ text is, and nothing recurses into it: a manifest is untrusted input.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from enum import Enum
 from typing import NamedTuple
@@ -55,6 +56,10 @@ class Token(NamedTuple):
     readable: bool = True
     spaced: bool = False
 
+
+# A part of the code: the position of its first token, and the one after its
+# last.
+Range = tuple[int, int]
 
 # What a parser records on a manifest with code that does not end where it
 # should.
@@ -124,13 +129,13 @@ class Code:
         """The kind of the token at ``at``, ``None`` for a position outside the code."""
         return self.tokens[at].kind if 0 <= at < len(self.tokens) else None
 
-    def split(self, start: int, end: int, separator: str = ",") -> list[tuple[int, int]]:
+    def split(self, start: int, end: int, separator: str = ",") -> list[Range]:
         """The parts of ``tokens[start:end]`` between the separators of its own level.
 
         Statement ends around a part are not part of it, and an empty part (a
         trailing comma) is left out.
         """
-        parts: list[tuple[int, int]] = []
+        parts: list[Range] = []
         at = first = start
         while at <= end:
             if at == end or self.text(at) == separator:
@@ -141,7 +146,7 @@ class Code:
             at = min(self.closes[at] + 1, end) if at < end else at + 1
         return parts
 
-    def trimmed(self, start: int, end: int) -> tuple[int, int]:
+    def trimmed(self, start: int, end: int) -> Range:
         """``start`` and ``end`` without the statement ends at either side."""
         while start < end and self.tokens[start].kind is Kind.BREAK:
             start += 1
@@ -152,3 +157,111 @@ class Code:
     def enclosed(self, start: int, end: int, opener: str) -> bool:
         """Whether ``tokens[start:end]`` is one ``opener`` … bracket and what it holds."""
         return end - start > 1 and self.text(start) == opener and self.closes[start] == end - 1
+
+
+# The body of a literal without code in it (Ruby and Elixir write ``#{…}``,
+# Ruby ``#@name`` as well) and without an escape that stands for another
+# character than the one after the backslash.
+_PLAIN_BODY_RE = re.compile(r"(?:[^\\#]|\\[^\w\s]|#(?![{@$]))*+")
+_CODED_ESCAPE_RE = re.compile(r"\\[\w\s]")
+_ESCAPE_RE = re.compile(r"\\(.)", re.DOTALL)
+_QUOTE_ESCAPE_RE = re.compile(r"\\(['\\])")
+
+
+class Scanner:
+    """The state of one pass over a source text, and what all scanners do alike."""
+
+    def __init__(self, text: str) -> None:
+        self.source = text
+        self.at = 0
+        self.tokens: list[Token] = []
+        # False from the first literal on that has no end. The rest of that
+        # line is skipped, and the end of a later literal is looked for on its
+        # own line only: the file must not be searched to its end twice.
+        self.ended = True
+        # The end of the line last asked for (see ``line_end``).
+        self._line_end = -1
+
+    def add(self, kind: Kind, text: str, end: int, *, readable: bool = True) -> None:
+        """Add the token between the current position and ``end``."""
+        spaced = self.at > 0 and self.source[self.at - 1].isspace()
+        self.tokens.append(Token(kind, text, readable, spaced))
+        self.at = end
+
+    def literal(
+        self,
+        kind: Kind,
+        start: int,
+        opener: str,
+        closer: str,
+        *,
+        interpolates: bool,
+        escapes: bool = False,
+    ) -> None:
+        """Add the literal whose body starts at ``start`` and ends before ``closer``.
+
+        ``opener`` is the delimiter that can stand in the body in a pair with
+        ``closer``, empty when none can. ``interpolates`` says whether the
+        body can hold code. Such a body has escapes (``\\n``) too; ``escapes``
+        is for one that has escapes alone. In any other body a backslash is a
+        character, except before a quote or another backslash.
+        """
+        limit = len(self.source) if self.ended else self.line_end()
+        end = self._body_end(start, limit, opener, closer, interpolates)
+        if end < 0:
+            self.skip_unended()
+            return
+        body = self.source[start:end]
+        readable = True
+        if interpolates:
+            readable = _PLAIN_BODY_RE.fullmatch(body) is not None
+        elif escapes:
+            readable = _CODED_ESCAPE_RE.search(body) is None
+        value = (_ESCAPE_RE if interpolates or escapes else _QUOTE_ESCAPE_RE).sub(r"\1", body)
+        if kind is Kind.WORDS:
+            readable = readable and "\\" not in body
+            value = " ".join(body.split())
+        self.add(kind, value if readable else body, end + 1, readable=readable)
+
+    def skip_unended(self) -> None:
+        """Skip the line of a literal that has no end."""
+        self.ended = False
+        self.add(Kind.OTHER, "", self.line_end())
+
+    def line_end(self) -> int:
+        """The end of the current line."""
+        if self.at > self._line_end:
+            end = self.source.find("\n", self.at)
+            self._line_end = len(self.source) if end < 0 else end
+        return self._line_end
+
+    def _body_end(
+        self, at: int, limit: int, opener: str, closer: str, interpolates: bool | None
+    ) -> int:
+        """The position of the delimiter that ends a literal, or -1.
+
+        Delimiters that come in pairs can stand in the body in pairs, and
+        interpolated code can hold literals of its own.
+        """
+        # The open levels around the current one: what nests in each, what
+        # closes it, and whether it interpolates (``None`` for code).
+        outer: list[tuple[str, str, bool | None]] = []
+        while at < limit:
+            character = self.source[at]
+            if character == "\\":
+                at += 1
+            elif character == closer:
+                if not outer:
+                    return at
+                opener, closer, interpolates = outer.pop()
+            elif character == opener:
+                outer.append((opener, closer, interpolates))
+            elif interpolates is None and character in "\"'`":
+                outer.append((opener, closer, interpolates))
+                opener, closer, interpolates = "", character, character != "'"
+            elif interpolates and self.source.startswith("#{", at):
+                outer.append((opener, closer, interpolates))
+                opener, closer, interpolates = "{", "}", None
+                at += 1
+            at += 1
+        return -1

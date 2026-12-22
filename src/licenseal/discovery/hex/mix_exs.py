@@ -1,12 +1,12 @@
 """Static ``mix.exs`` parser.
 
-An Elixir ``mix.exs`` is a ``Mix.Project`` module — Ruby-style, it is *code*,
-and licenseal never executes it. We regex over the source for the load-bearing
+An Elixir ``mix.exs`` is a ``Mix.Project`` module: it is *code*, and licenseal
+never executes it. We read its tokens (``_elixir.py``) for the load-bearing
 pieces:
 
-* the ``deps`` function's returned list of ``{:name, "constraint", opts}`` tuples
-  (direct dependencies), with ``only: :dev|:test`` marking dev/test deps and
-  ``git:`` / ``github:`` / ``path:`` marking non-hex.pm sources, which are
+* the dependencies: the ``{:name, "constraint", opts}`` tuples of the list the
+  project's ``deps:`` holds, with ``only: :dev|:test`` marking dev/test deps
+  and ``git:`` / ``github:`` / ``path:`` marking non-hex.pm sources, which are
   emitted with an ``origin`` and never looked up; ``in_umbrella: true`` and a
   ``path:`` that the scan reads are the project's own apps and are
   not dependencies. An option is read in each spelling of its key:
@@ -15,15 +15,16 @@ pieces:
 * the ``package`` config's ``licenses: ["X", "Y"]`` (the project's own license);
 * each project's ``app: :name`` atom (for the umbrella workspace-internal filter).
 
-``deps`` is a flat list literal, so — unlike the Gemfile — there is no nested
-``group do ... end`` block state to track. Non-literal forms (a version built
-from a module attribute, deps assembled by a private function) are skipped and
-backfilled from ``mix.lock`` / the registry.
+The list is followed through what a ``mix.exs`` builds it from: functions of
+the module (every clause of one), module attributes, ``++``, and both branches
+of an ``if``. Every dependency found that way is reported, since which clause
+or branch is the one that runs is not known. Anything else that takes part in
+the list (``Enum.filter``, a function of another module, a name or options that
+are not literals) is recorded as an analysis gap.
 """
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 from licenseal.discovery._origin import (
@@ -32,207 +33,182 @@ from licenseal.discovery._origin import (
     hosted_git_origin,
     path_origin,
 )
-from licenseal.discovery._read import decode_text
+from licenseal.discovery._read import decode_text, record_unread_declaration
+from licenseal.discovery._tokens import UNENDED, UNPAIRED, Kind, Range
 from licenseal.discovery._walk import walk_project_files
-from licenseal.discovery.hex.mix_lock import (  # noqa: PLC2701
-    _first_atom,
-    _split_top_level,
-    _strip_line_comments,
-)
+from licenseal.discovery.hex._elixir import Module
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Key of a package name in the name sets and graphs below (see
 # ``Ecosystem.identity``).
 _key = Ecosystem.HEX.identity
 
-# The ``deps`` function header: ``def deps do`` / ``defp deps(env) do`` /
-# ``defp deps, do: [...]``. We only need to locate it; the list body is found
-# by a bracket scan from the match onward.
-_DEPS_FN_RE = re.compile(r"defp?\s+deps\b[^\n]*\bdo\b")
 
-# ``app: :my_app`` inside ``def project``.
-_APP_RE = re.compile(r"\bapp:\s*:(?P<app>\w+)")
+class _Declaration:
+    """One entry of the dependency list: ``{:name, "constraint", opts}``."""
 
-# ``licenses: ["MIT", "Apache-2.0"]`` inside ``def package``.
-_LICENSES_RE = re.compile(r"\blicenses:\s*\[(?P<body>[^\]]*)\]")
+    def __init__(self, module: Module, start: int, end: int) -> None:
+        self.module = module
+        code = module.code
+        self.requirement = ""
+        self.options: dict[str, Range] = {}
+        # Whether an argument is not a literal, and whether such an argument
+        # can hold a source option.
+        self.computed = self.may_hold_source = False
 
-# ``only: :dev`` (single) or ``only: [:dev, :test]`` (list).
-_ONLY_RE = re.compile(r"\bonly:\s*(?::(?P<single>\w+)|\[(?P<multi>[^\]]*)\])")
+        if code.kind(start) is Kind.LABEL:
+            # ``name: "constraint"`` is the pair ``{:name, "constraint"}``.
+            token = code.tokens[start]
+            self.name = token.text if token.readable else ""
+            arguments = [(start + 1, end)]
+        else:
+            name, *arguments = code.split(start + 1, end - 1) or [(end, end)]
+            self.name = module.literal(*name)
+        arguments.reverse()
+        while arguments:
+            start, end = arguments.pop()
+            if code.enclosed(start, end, "["):
+                arguments += reversed(code.split(start + 1, end - 1))
+            elif start < end and code.kind(start) is Kind.LABEL:
+                self.options.setdefault(code.tokens[start].text, (start + 1, end))
+            elif code.enclosed(start, end, "{") and code.kind(start + 1) is Kind.SYMBOL:
+                # The option as a pair: ``{:git, "…"}``.
+                value = (min(start + 3, end - 1), end - 1)
+                self.options.setdefault(code.tokens[start + 1].text, value)
+            elif written := module.literal(start, end):
+                self.requirement = self.requirement or written
+            else:
+                self.computed = True
+                is_string = end - start == 1 and code.kind(start) in (Kind.STRING, Kind.OTHER)
+                self.may_hold_source = self.may_hold_source or not is_string
 
-# ``hex: :real_pkg`` renames a dep to a differently-named published hex.pm
-# package — the first tuple atom is the local app name, this is the package.
-_HEX_RENAME_RE = re.compile(r"\bhex:\s*:(?P<hexname>\w+)")
+    def option(self, key: str) -> str:
+        """The value of an option when it is a string or an atom, else an empty string."""
+        return self.module.literal(*self.options[key]) if key in self.options else ""
 
-_STRING_RE = re.compile(r'"([^"]*)"')
+    def is_dev_only(self) -> bool:
+        """Whether ``only:`` restricts the dependency to other environments than ``:prod``.
 
-# Source options of a dep tuple: where the dep comes from when that is not
-# hex.pm (``git:``, ``github:``, ``path:``) and which revision of a repository
-# (``ref:``, ``tag:``, ``branch:``). The value is captured when it is a string
-# literal.
-_SOURCE_OPTION_RE = re.compile(
-    r'(?<![\w:])(?P<key>git|github|path|ref|tag|branch):\s*(?:"(?P<value>[^"]*)")?'
-)
+        False without the option, which stands for every environment, and when
+        one of the environments is not a literal.
+        """
+        if "only" not in self.options:
+            return False
+        environments = self.module.literals(*self.options["only"])
+        return "" not in environments and "prod" not in environments
 
-# ``in_umbrella: true`` names a sibling app of the same umbrella project.
-_IN_UMBRELLA_RE = re.compile(r"(?<![\w:])in_umbrella:\s*true\b")
+    def origin(self, mix_dir: Path, scan_root: Path) -> str | None:
+        """Origin the options declare.
 
-# The other spellings of a keyword-list key: quoted (``"git": "…"``), and as
-# the first element of a pair, a bare atom or a quoted one (``{:git, "…"}``,
-# ``{:"git", "…"}``). Either kind of quote is read.
-_QUOTED_KEY_RE = re.compile(r"""(["'])(\w+)\1:""")
-_PAIRED_KEY_RE = re.compile(r"""\{\s*:(["']?)(\w+)\1\s*,""")
-
-
-def _strip_comments(text: str) -> str:
-    """Drop Elixir ``# ...`` line comments (see :func:`_strip_line_comments`)."""
-    return _strip_line_comments(text, "#")
-
-
-def _extract_deps_list_body(text: str) -> str | None:
-    """Return the inner text of the ``deps`` function's ``[...]`` list, or None.
-
-    Scans from the ``deps`` header to the first ``[`` and returns the body up to
-    its matching ``]`` (respecting nested brackets and strings).
-    """
-    header = _DEPS_FN_RE.search(text)
-    if header is None:
-        return None
-    start = text.find("[", header.end())
-    if start == -1:
-        return None
-    depth = 0
-    in_str = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_str:
-            if ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-        elif ch == "[":
-            depth += 1
-        elif ch == "]":
-            depth -= 1
-            if depth == 0:
-                return text[start + 1 : i]
-    return None  # pragma: no cover - unbalanced brackets don't occur in valid mix.exs
-
-
-def _is_dev_only(entry: str) -> bool:
-    """True when a dep tuple's ``only:`` restricts it to non-prod envs.
-
-    ``only: :dev`` / ``only: [:dev, :test]`` → dev; ``only: :prod`` or any
-    ``only:`` that includes ``:prod`` → prod; no ``only:`` → prod (all envs).
-    """
-    m = _ONLY_RE.search(entry)
-    if m is None:
-        return False
-    if m.group("single"):
-        envs = {m.group("single")}
-    else:
-        envs = set(re.findall(r":(\w+)", m.group("multi")))
-    return "prod" not in envs
+        Empty for a hex.pm package; ``None`` for one of the project's own apps
+        (``in_umbrella: true``, or a ``path:`` that the scan reads). A source
+        option whose value is not a string literal still takes the dep off
+        the registry; its origin then says only that the source is not
+        recorded.
+        """
+        if "in_umbrella" in self.options:
+            in_umbrella = self.module.code.text(self.options["in_umbrella"][0])
+            if in_umbrella != "false":
+                return None if in_umbrella == "true" else UNRECORDED
+        revision = self.option("ref") or self.option("tag") or self.option("branch")
+        if "git" in self.options:
+            url = self.option("git")
+            return git_origin(url, revision) if url else UNRECORDED
+        if "github" in self.options:
+            repository = self.option("github")
+            if not repository:
+                return UNRECORDED
+            return hosted_git_origin("github.com", f"{repository}.git", revision)
+        if "path" in self.options:
+            path = self.option("path")
+            return path_origin(path, mix_dir, scan_root) if path else UNRECORDED
+        return UNRECORDED if self.may_hold_source else ""
 
 
-def _keyword_form(entry: str) -> str:
-    """A dep tuple with every option key spelled ``key:``.
+class _MixExsReader:
+    """The dependencies one ``mix.exs`` declares."""
 
-    ``"git": "…"`` and the pairs ``{:git, "…"}`` and ``{:"git", "…"}`` all
-    mean ``git: "…"``. The tuple's own opening ``{:name,`` is not an option
-    and is left as it is.
-    """
-    options = _QUOTED_KEY_RE.sub(r"\2:", entry[1:])
-    return entry[:1] + _PAIRED_KEY_RE.sub(r"\2:", options)
+    def __init__(self, text: str, source: str, mix_dir: Path, scan_root: Path) -> None:
+        self.module = Module(text)
+        self.source = source
+        self.mix_dir = mix_dir
+        self.scan_root = scan_root
+        self.deps: list[Dependency] = []
+        # The names of the project's own apps among the entries.
+        self.own: list[str] = []
+        # What could not be read, in the words of a gap.
+        self.unread: list[str] = []
 
+    def read(self) -> None:
+        """Read every declaration of the file."""
+        module, code = self.module, self.module.code
+        if not code.ended:
+            self.unread.append(UNENDED)
+        if not code.paired:
+            self.unread.append(UNPAIRED)
+        project, project_complete = module.entries(module.follow("project"))
+        lists = [
+            (start + 1, end)
+            for start, end in project
+            if code.kind(start) is Kind.LABEL and code.tokens[start].text == "deps"
+        ]
+        if not project_complete and not lists and "deps" not in module.definitions:
+            self.unread.append("a project configuration that is not a literal list")
+        # A ``deps`` function is read whether or not a ``deps:`` that names it
+        # was found.
+        for expressions in (lists, module.follow("deps")):
+            entries, complete = module.entries(expressions)
+            if not complete:
+                self.unread.append("a dependency list that is not a literal")
+            for entry in entries:
+                self._dependency(_Declaration(module, *entry))
 
-def _dep_origin(entry: str, mix_dir: Path, scan_root: Path) -> str | None:
-    """Origin a dep tuple's own options declare.
-
-    ``entry`` is the tuple in its keyword form (:func:`_keyword_form`).
-    Empty for a hex.pm package; ``None`` for one of the project's own apps
-    (``in_umbrella: true``, or a ``path:`` that the scan reads). A
-    source option whose value is not a string literal still takes the dep off
-    the registry; its origin then says only that the source is not recorded.
-    """
-    if _IN_UMBRELLA_RE.search(entry):
-        return None
-    options = {m.group("key"): m.group("value") for m in _SOURCE_OPTION_RE.finditer(entry)}
-    revision = options.get("ref") or options.get("tag") or options.get("branch") or ""
-    if "git" in options:
-        url = options["git"]
-        return git_origin(url, revision) if url else UNRECORDED
-    if "github" in options:
-        repository = options["github"]
-        if not repository:
-            return UNRECORDED
-        return hosted_git_origin("github.com", f"{repository}.git", revision)
-    if "path" in options:
-        path = options["path"]
-        return path_origin(path, mix_dir, scan_root) if path else UNRECORDED
-    return ""
-
-
-def _parse_mix_exs_text(
-    text: str, source: str, mix_dir: Path, scan_root: Path
-) -> tuple[list[Dependency], list[str]]:
-    """Extract direct Dependencies from a ``mix.exs`` ``deps`` list.
-
-    Returns ``(deps, own)``: ``own`` names the entries that are the project's
-    own apps and therefore not dependencies.
-    """
-    body = _extract_deps_list_body(_strip_comments(text))
-    if body is None:
-        return [], []
-    out: list[Dependency] = []
-    own: list[str] = []
-    seen: set[tuple[str, str]] = set()
-    for entry in _split_top_level(body):
-        if not entry.startswith("{"):
-            continue
-        name = _first_atom(entry)
+    def _dependency(self, declaration: _Declaration) -> None:
+        name = declaration.name
         if not name:
-            continue
-        # Every option is read from the keyword form, so that each spelling
-        # of its key means the same thing.
-        entry = _keyword_form(entry)
-        origin = _dep_origin(entry, mix_dir, scan_root)
-        # The version constraint is the first string literal in the tuple (the
-        # element right after the name atom). Off-registry deps have no
-        # registry version — their first string is a URL / path, so skip it.
-        version = ""
-        if origin == "":
-            vm = _STRING_RE.search(entry)
-            version = vm.group(1).strip() if vm else ""
-        group = DependencyGroup.DEV if _is_dev_only(entry) else DependencyGroup.PROD
-        # ``hex: :real_pkg`` publishes under a different hex.pm package name; the
-        # first atom (``name``) is the local app name kept for the graph / dev
-        # attribution / display / workspace filter, while resolution targets the
-        # hex name via registry_name. Empty when absent or off-registry.
-        rename = _HEX_RENAME_RE.search(entry)
-        registry_name = (
-            rename.group("hexname")
-            if rename and origin == "" and _key(rename.group("hexname")) != _key(name)
-            else ""
-        )
-        key = (_key(name), group.value)
-        if key in seen:
-            continue
-        seen.add(key)
+            self.unread.append("a dependency whose name is not a literal")
+            return
+        origin = declaration.origin(self.mix_dir, self.scan_root)
+        # ``hex: :real_pkg`` publishes under a different hex.pm package name;
+        # the first atom (``name``) is the local app name kept for the graph /
+        # dev attribution / display / workspace filter, while resolution
+        # targets the hex name via registry_name. Empty when absent or
+        # off-registry.
+        registry_name = declaration.option("hex")
+        unnamed = origin == "" and "hex" in declaration.options and not registry_name
+        if unnamed:
+            origin = UNRECORDED
+        if unnamed or (declaration.computed and origin in ("", UNRECORDED)):
+            self.unread.append("a dependency with an argument that is not a literal")
         if origin is None:
-            own.append(name)
-            continue
-        out.append(
+            self.own.append(name)
+            return
+        renamed = origin == "" and _key(registry_name) != _key(name)
+        self.deps.append(
             Dependency(
                 name=name,
-                version_constraint=version,
+                # The first string of an off-registry entry is no version of
+                # a registry's.
+                version_constraint="" if origin else declaration.requirement,
                 ecosystem=Ecosystem.HEX,
-                group=group,
-                source=source,
+                group=DependencyGroup.DEV if declaration.is_dev_only() else DependencyGroup.PROD,
+                source=self.source,
                 origin=origin,
-                registry_name=registry_name,
+                registry_name=registry_name if renamed else "",
             )
         )
-    return out, own
+
+
+def _parse_mix_exs_text(text: str, source: str, mix_dir: Path, scan_root: Path) -> _MixExsReader:
+    """Read the dependencies of a ``mix.exs`` text.
+
+    ``source`` is the file's project-relative path, reported as the file that
+    declares each dep. ``mix_dir`` is the directory a ``path:`` option is
+    relative to and ``scan_root`` the scanned directory.
+    """
+    reader = _MixExsReader(text, source, mix_dir, scan_root)
+    reader.read()
+    return reader
 
 
 def discover_mix_exs_dependencies(
@@ -254,9 +230,11 @@ def discover_mix_exs_dependencies(
         if text is None:
             continue
         source = mix_exs.relative_to(project_path).as_posix()
-        deps, own = _parse_mix_exs_text(text, source, mix_exs.parent, project_path)
-        filtered += sum(_key(name) in workspace_names for name in own)
-        for dep in deps:
+        mix = _parse_mix_exs_text(text, source, mix_exs.parent, project_path)
+        filtered += sum(_key(name) in workspace_names for name in mix.own)
+        for what in mix.unread:
+            record_unread_declaration(mix_exs, what)
+        for dep in mix.deps:
             if dep.identity in workspace_names:
                 filtered += 1
                 continue
@@ -282,24 +260,19 @@ def collect_dev_direct_names(deps: list[Dependency]) -> set[str]:
     return dev_names - prod_names
 
 
-def _license_array_body_to_raw(body: str) -> str:
-    """``"MIT", "Apache-2.0"`` → ``MIT OR Apache-2.0`` (disjunctive, like RubyGems)."""
-    items = [m.group(1).strip() for m in _STRING_RE.finditer(body)]
-    items = [item for item in items if item]
-    if not items:
-        return ""
-    if len(items) == 1:
-        return items[0]
-    return " OR ".join(items)
-
-
 def detect_project_license_mix_exs(mix_exs: Path) -> str:
-    """Return the ``package`` ``licenses: [...]`` value of one mix.exs, or ``""``."""
+    """Return the ``package`` ``licenses: [...]`` value of one mix.exs, or ``""``.
+
+    Several licenses are joined with ``OR``, like those of a gemspec. A list
+    with an element that is not a string literal gives no license: the rest
+    of it is not the whole license of the project.
+    """
     text = decode_text(mix_exs)
     if text is None:
         return ""
-    m = _LICENSES_RE.search(_strip_comments(text))
-    return "" if m is None else _license_array_body_to_raw(m.group("body"))
+    module = Module(text)
+    licenses = next((module.literals(*module.value(*at)) for at in module.labelled("licenses")), [])
+    return "" if "" in licenses else " OR ".join(licenses)
 
 
 def workspace_mix_names(
@@ -317,7 +290,8 @@ def workspace_mix_names(
         text = decode_text(mix_exs)
         if text is None:
             continue
-        m = _APP_RE.search(_strip_comments(text))
-        if m is not None:
-            names.add(_key(m.group("app")))
-    return frozenset(names)
+        module = Module(text)
+        # ``app: false`` is an option of a dependency.
+        apps = (module.literal(*at) for at in module.labelled("app"))
+        names.add(_key(next(filter(None, apps), "")))
+    return frozenset(names - {""})

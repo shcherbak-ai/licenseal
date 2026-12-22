@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from licenseal.discovery._tokens import Code, Kind, Token
+from licenseal.discovery._tokens import Code, Kind, Range, Scanner, Token
 
 # White space, comments, and a line break that a backslash takes away.
 _BLANK_RE = re.compile(r"(?:[^\S\n]|\\\r?\n|#[^\n]*+)++")
@@ -31,12 +31,6 @@ _NAME_RE = re.compile(r"(?:@@?+|\$)?+[^\W\d]\w*+(?:[?!](?![=~]))?|\$(?:\d++|-\w|
 _NUMBER_RE = re.compile(r"\d\w*+(?:\.\d\w*+)*+")
 # ``def name(args) = expression``, which no ``end`` closes.
 _ENDLESS_DEF_RE = re.compile(r"def[ \t]++[\w.]++[?!]?[ \t]*+(?:\([^()\n]*+\))?[ \t]*+=[ \t]")
-
-# The body of a string that interpolates nothing and has no escape that
-# stands for another character than the one after the backslash.
-_PLAIN_BODY_RE = re.compile(r"(?:[^\\#]|\\[^\w\s]|#(?![{@$]))*+")
-_ESCAPE_RE = re.compile(r"\\(.)", re.DOTALL)
-_QUOTE_ESCAPE_RE = re.compile(r"\\(['\\])")
 
 # The operators of more than one character that must not be read as several.
 _LONG_OPERATORS = ("=>", "**", "&.", "::", "..", "==", "=~", "!=", "&&", "||", "<<", "->", "+=")
@@ -81,19 +75,11 @@ def _ends_value(token: Token | None) -> bool:
     return token.kind not in (Kind.LABEL, Kind.OPERATOR, Kind.OPEN, Kind.BREAK)
 
 
-class _Scanner:
+class _Scanner(Scanner):
     """One pass over a Ruby source text."""
 
     def __init__(self, text: str) -> None:
-        self.source = text
-        self.at = 0
-        self.tokens: list[Token] = []
-        # False from the first literal on that has no end. The rest of that
-        # line is skipped, and the end of a later literal is looked for on its
-        # own line only: the file must not be searched to its end twice.
-        self.ended = True
-        # The end of the line last asked for (see ``_line_end``).
-        self.line_end = -1
+        super().__init__(text)
         # The terminators of the heredocs opened on the current line.
         self.heredocs: list[str] = []
         # Set between ``while`` / ``until`` / ``for`` and the ``do`` that
@@ -144,11 +130,6 @@ class _Scanner:
             self.ended = end is not None
             self.at = end.end() if end else self.at
 
-    def _add(self, kind: Kind, text: str, end: int, *, readable: bool = True) -> None:
-        spaced = self.at > 0 and self.source[self.at - 1].isspace()
-        self.tokens.append(Token(kind, text, readable, spaced))
-        self.at = end
-
     def _token(self) -> None:
         source, at = self.source, self.at
         previous = self.tokens[-1] if self.tokens else None
@@ -166,31 +147,31 @@ class _Scanner:
         if character in "\"'":
             self._quoted(character)
         elif character == "`":
-            self._literal(Kind.OTHER, at + 1, "", "`", interpolates=True)
+            self.literal(Kind.OTHER, at + 1, "", "`", interpolates=True)
         elif opens_literal and character == "/":
-            self._literal(Kind.OTHER, at + 1, "", "/", interpolates=True)
+            self.literal(Kind.OTHER, at + 1, "", "/", interpolates=True)
             self._skip_flags()
         elif opens_literal and (percent := _PERCENT_RE.match(source, at)):
             self._percent(percent)
         elif opens_literal and (heredoc := _HEREDOC_RE.match(source, at)):
             self.heredocs.append(heredoc.group(2))
-            self._add(Kind.STRING, "", heredoc.end(), readable=False)
+            self.add(Kind.STRING, "", heredoc.end(), readable=False)
         elif not after_value and (literal := _CHARACTER_RE.match(source, at)):
-            self._add(Kind.OTHER, literal.group(), literal.end())
+            self.add(Kind.OTHER, literal.group(), literal.end())
         elif character == ":" and following in ('"', "'"):
-            self._literal(Kind.SYMBOL, at + 2, "", following, interpolates=following == '"')
+            self.literal(Kind.SYMBOL, at + 2, "", following, interpolates=following == '"')
         elif symbol := _SYMBOL_RE.match(source, at):
-            self._add(Kind.SYMBOL, symbol.group(1), symbol.end())
+            self.add(Kind.SYMBOL, symbol.group(1), symbol.end())
         elif label := _LABEL_RE.match(source, at):
-            self._add(Kind.LABEL, label.group(1), label.end())
+            self.add(Kind.LABEL, label.group(1), label.end())
         elif name := _NAME_RE.match(source, at):
             self._name(name.group(), name.end(), previous)
         elif number := _NUMBER_RE.match(source, at):
-            self._add(Kind.OTHER, number.group(), number.end())
+            self.add(Kind.OTHER, number.group(), number.end())
         elif character in "([{":
-            self._add(Kind.OPEN, character, at + 1)
+            self.add(Kind.OPEN, character, at + 1)
         elif character in ")]}":
-            self._add(Kind.CLOSE, character, at + 1)
+            self.add(Kind.CLOSE, character, at + 1)
         else:
             text = next(
                 (text for text in _LONG_OPERATORS if source.startswith(text, at)), character
@@ -198,7 +179,7 @@ class _Scanner:
             # ``.name`` on a line of its own goes on with the statement above.
             if text in (".", "&.") and previous is not None and previous.kind is Kind.BREAK:
                 self.tokens.pop()
-            self._add(Kind.OPERATOR, text, at + len(text))
+            self.add(Kind.OPERATOR, text, at + len(text))
 
     def _name(self, text: str, end: int, previous: Token | None) -> None:
         kind = Kind.NAME
@@ -220,11 +201,11 @@ class _Scanner:
             kind = Kind.NAME if endless else Kind.OPEN
         if kind is Kind.OPEN and text in _LOOP_KEYWORDS:
             self.loop_header = True
-        self._add(kind, text, end)
+        self.add(kind, text, end)
 
     def _percent(self, percent: re.Match[str]) -> None:
         letter, opener = percent.groups()
-        self._literal(
+        self.literal(
             _PERCENT_KINDS.get(letter, Kind.OTHER),
             percent.end(),
             opener,
@@ -239,73 +220,13 @@ class _Scanner:
             self.at += 1
 
     def _quoted(self, quote: str) -> None:
-        self._literal(Kind.STRING, self.at + 1, "", quote, interpolates=quote == '"')
+        self.literal(Kind.STRING, self.at + 1, "", quote, interpolates=quote == '"')
         # ``"git": value`` is a keyword argument too.
         string = self.tokens[-1]
         after = self.source[self.at : self.at + 2]
         if string.kind is Kind.STRING and after.startswith(":") and after != "::":
             self.tokens[-1] = string._replace(kind=Kind.LABEL)
             self.at += 1
-
-    def _literal(
-        self, kind: Kind, start: int, opener: str, closer: str, *, interpolates: bool
-    ) -> None:
-        """Add the literal whose body starts at ``start``."""
-        limit = len(self.source) if self.ended else self._line_end()
-        end = self._body_end(start, limit, opener, closer, interpolates)
-        if end < 0:
-            self.ended = False
-            self._add(Kind.OTHER, "", self._line_end())
-            return
-        body = self.source[start:end]
-        if interpolates:
-            readable = _PLAIN_BODY_RE.fullmatch(body) is not None
-            value = _ESCAPE_RE.sub(r"\1", body)
-        else:
-            readable = True
-            value = _QUOTE_ESCAPE_RE.sub(r"\1", body)
-        if kind is Kind.WORDS:
-            readable = readable and "\\" not in body
-            value = " ".join(body.split())
-        self._add(kind, value if readable else body, end + 1, readable=readable)
-
-    def _line_end(self) -> int:
-        """The end of the current line."""
-        if self.at > self.line_end:
-            end = self.source.find("\n", self.at)
-            self.line_end = len(self.source) if end < 0 else end
-        return self.line_end
-
-    def _body_end(
-        self, at: int, limit: int, opener: str, closer: str, interpolates: bool | None
-    ) -> int:
-        """The position of the delimiter that ends a literal, or -1.
-
-        Delimiters that come in pairs can stand in the body in pairs, and
-        interpolated code can hold literals of its own.
-        """
-        # The open levels around the current one: what nests in each, what
-        # closes it, and whether it interpolates (``None`` for code).
-        outer: list[tuple[str, str, bool | None]] = []
-        while at < limit:
-            character = self.source[at]
-            if character == "\\":
-                at += 1
-            elif character == closer:
-                if not outer:
-                    return at
-                opener, closer, interpolates = outer.pop()
-            elif character == opener:
-                outer.append((opener, closer, interpolates))
-            elif interpolates is None and character in "\"'`":
-                outer.append((opener, closer, interpolates))
-                opener, closer, interpolates = "", character, character != "'"
-            elif interpolates and self.source.startswith("#{", at):
-                outer.append((opener, closer, interpolates))
-                opener, closer, interpolates = "{", "}", None
-                at += 1
-            at += 1
-        return -1
 
 
 def read_ruby(text: str) -> Code:
@@ -319,15 +240,15 @@ class Call:
 
     # The position after the call.
     end: int
-    positional: list[tuple[int, int]] = field(default_factory=list)
+    positional: list[Range] = field(default_factory=list)
     # ``git: "…"`` and ``:git => "…"`` alike.
-    options: dict[str, tuple[int, int]] = field(default_factory=dict)
+    options: dict[str, Range] = field(default_factory=dict)
     # Whether it has options that are known only when the code runs
     # (``**options``).
     unread_options: bool = False
 
 
-def _argument_ranges(code: Code, name: int) -> tuple[list[tuple[int, int]], int]:
+def _argument_ranges(code: Code, name: int) -> tuple[list[Range], int]:
     """The arguments of the call whose name is at ``name``, and the position after them."""
     start = name + 1
     if code.text(start) == "(":
@@ -406,7 +327,7 @@ def read_strings(code: Code, start: int, end: int) -> list[str] | None:
     return None if None in literals else [literal.text.strip() for literal in literals if literal]
 
 
-def assigned_value(code: Code, attributes: tuple[str, ...]) -> tuple[int, int] | None:
+def assigned_value(code: Code, attributes: tuple[str, ...]) -> Range | None:
     """What the last ``receiver.attribute = value`` for one of ``attributes`` assigns."""
     found = None
     for at in range(1, len(code.tokens) - 1):

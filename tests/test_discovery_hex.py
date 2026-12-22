@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from pathlib import Path  # noqa: F401 - used by monkeypatch in tests
+import textwrap
+from pathlib import Path
 
-from licenseal.discovery import discover_all_dependencies
+import pytest
+
+from licenseal.discovery import detect_project_license, discover_all_dependencies
+from licenseal.discovery._origin import UNRECORDED
+from licenseal.discovery._read import collect_read_diagnostics
+from licenseal.discovery._tokens import UNENDED, UNPAIRED
 from licenseal.discovery.hex.erlang_mk import (
     _logical_lines,
     _parse_dep_def,
@@ -13,8 +19,6 @@ from licenseal.discovery.hex.erlang_mk import (
     workspace_hex_names,
 )
 from licenseal.discovery.hex.mix_exs import (
-    _is_dev_only,
-    _license_array_body_to_raw,
     collect_dev_direct_names,
     detect_project_license_mix_exs,
     discover_mix_exs_dependencies,
@@ -29,6 +33,42 @@ from licenseal.models import DependencyGroup, Ecosystem
 _FIXTURES = Path(__file__).parent / "fixtures" / "mix"
 _REBAR_FIXTURES = Path(__file__).parent / "fixtures" / "rebar"
 _ERLANG_MK_FIXTURES = Path(__file__).parent / "fixtures" / "erlang_mk"
+
+_NOT_A_LIST = "a dependency list that is not a literal"
+_NOT_A_NAME = "a dependency whose name is not a literal"
+_NOT_AN_ARGUMENT = "a dependency with an argument that is not a literal"
+_NOT_A_PROJECT = "a project configuration that is not a literal list"
+
+
+def _gap(what: str) -> str:
+    return f"holds {what}, which is not read; dependencies may be missing or incomplete"
+
+
+def _mix(deps: str, functions: str = "") -> str:
+    """A ``mix.exs`` with ``deps`` as the value of the project's ``deps:``."""
+    return (
+        "defmodule App.MixProject do\n"
+        "  use Mix.Project\n"
+        "  def project do\n"
+        f'    [app: :app, version: "0.1.0", deps: {deps}, package: package()]\n'
+        "  end\n"
+        f"{textwrap.indent(textwrap.dedent(functions), '  ')}\n"
+        "end\n"
+    )
+
+
+def _read_mix(root: Path, text: str) -> tuple[list[tuple[str, str, str, str]], set[str]]:
+    """The dependencies of a ``mix.exs`` (name, constraint, group, origin) and its gaps."""
+    (root / "mix.exs").write_text(text, encoding="utf-8")
+    with collect_read_diagnostics() as diagnostics:
+        deps, _ = discover_mix_exs_dependencies(root)
+    assert all(d.is_gap and d.path == root / "mix.exs" for d in diagnostics)
+    rows = [(d.name, d.version_constraint, d.group.value, d.origin) for d in deps]
+    return rows, {d.reason for d in diagnostics}
+
+
+def _names(rows: list[tuple[str, str, str, str]]) -> list[str]:
+    return [name for name, *_ in rows]
 
 
 class TestDiscoverMixExsDependencies:
@@ -209,35 +249,12 @@ class TestDiscoverMixExsDependencies:
         deps, _ = discover_mix_exs_dependencies(tmp_path)
         assert deps == []
 
-    def test_deps_without_literal_list_returns_empty(self, tmp_path):
-        # deps delegates to a helper — no literal [...] after the header.
-        (tmp_path / "mix.exs").write_text(
-            "defmodule X.MixProject do\n"
-            "  def project do\n"
-            "    [app: :x]\n"
-            "  end\n"
-            "  defp deps, do: external_deps()\n"
-            "end\n"
-        )
-        deps, _ = discover_mix_exs_dependencies(tmp_path)
-        assert deps == []
+    def test_non_tuple_and_atomless_entries_are_gaps(self, tmp_path):
+        rows, gaps = _read_mix(tmp_path, _mix('[:not_a_tuple, {}, {:real, "~> 1.0"}]'))
+        assert _names(rows) == ["real"]
+        assert gaps == {_gap(_NOT_A_LIST), _gap(_NOT_A_NAME)}
 
-    def test_non_tuple_and_atomless_entries_skipped(self, tmp_path):
-        (tmp_path / "mix.exs").write_text(
-            "defmodule X.MixProject do\n"
-            "  defp deps do\n"
-            "    [\n"
-            "      :not_a_tuple,\n"
-            "      {},\n"
-            '      {:real, "~> 1.0"}\n'
-            "    ]\n"
-            "  end\n"
-            "end\n"
-        )
-        deps, _ = discover_mix_exs_dependencies(tmp_path)
-        assert {d.name for d in deps} == {"real"}
-
-    def test_duplicate_deps_deduped(self, tmp_path):
+    def test_dep_declared_at_two_constraints_has_both(self, tmp_path):
         (tmp_path / "mix.exs").write_text(
             "defmodule X.MixProject do\n"
             "  defp deps do\n"
@@ -246,7 +263,10 @@ class TestDiscoverMixExsDependencies:
             "end\n"
         )
         deps, _ = discover_mix_exs_dependencies(tmp_path)
-        assert sum(1 for d in deps if d.name == "dep") == 1
+        assert [(d.name, d.version_constraint) for d in deps] == [
+            ("dep", "~> 1.0"),
+            ("dep", "~> 2.0"),
+        ]
 
     def test_hex_rename_sets_registry_name(self, tmp_path):
         # `hex: :real_pkg` publishes under a different hex.pm package: the dep
@@ -282,24 +302,342 @@ class TestDiscoverMixExsDependencies:
         assert filtered == 0
 
 
-class TestIsDevOnly:
-    def test_no_only_is_prod(self):
-        assert _is_dev_only('{:dep, "~> 1.0"}') is False
+class TestMixDependencyList:
+    """What the project's ``deps:`` is built from."""
 
-    def test_single_dev_atom(self):
-        assert _is_dev_only('{:dep, "~> 1.0", only: :dev}') is True
+    @pytest.mark.parametrize(
+        ("deps", "functions"),
+        [
+            pytest.param('[{:a, "~> 1.0"}, {:b, "~> 2.0"}]', "", id="inline"),
+            pytest.param('[a: "~> 1.0", b: "~> 2.0"]', "", id="keyword"),
+            pytest.param(
+                "dependencies()",
+                """
+                defp dependencies do
+                  [{:a, "~> 1.0"}, {:b, "~> 2.0"}]
+                end
+                """,
+                id="another-name",
+            ),
+            pytest.param(
+                "deps()",
+                """
+                defp deps do
+                  [
+                    {:a, "~> 1.0"}
+                  ] ++ more()
+                end
+                defp more, do: [{:b, "~> 2.0"}]
+                """,
+                id="concatenated",
+            ),
+            pytest.param(
+                "deps(Mix.env())",
+                """
+                defp deps(:test), do: [{:a, "~> 1.0"}]
+                defp deps(env) when env != :test, do: [{:b, "~> 2.0"}]
+                """,
+                id="clauses",
+            ),
+            pytest.param(
+                "deps(Mix.env())",
+                r"""
+                def deps(env \\ :prod)
 
-    def test_list_dev_test(self):
-        assert _is_dev_only('{:dep, "~> 1.0", only: [:dev, :test]}') is True
+                def deps(env)
+                    when env in [:dev, :test] do
+                  [{:a, "~> 1.0"}]
+                end
 
-    def test_only_prod_is_prod(self):
-        assert _is_dev_only('{:dep, "~> 1.0", only: :prod}') is False
+                def deps(_), do: [{:b, "~> 2.0"}]
+                """,
+                id="clauses-and-a-head",
+            ),
+            pytest.param(
+                "@deps ++ @more",
+                """
+                @deps [{:a, "~> 1.0"}]
+                @more [
+                  {:b, "~> 2.0"}
+                ]
+                """,
+                id="attributes",
+            ),
+            pytest.param(
+                "deps()",
+                """
+                defp deps do
+                  deps = [{:a, "~> 1.0"}]
+                  if ci?(), do: deps ++ [{:b, "~> 2.0"}], else: deps
+                end
+                """,
+                id="variable",
+            ),
+            pytest.param(
+                "deps()",
+                """
+                defp deps do
+                  if System.get_env("ALL") do
+                    [{:a, "~> 1.0"}]
+                  else
+                    [{:b, "~> 2.0"}]
+                  end
+                end
+                """,
+                id="if",
+            ),
+            pytest.param(
+                """if(ci?(), do: [{:a, "~> 1.0"}], else: []) ++
+                   unless(ci?(), do: ([{:b, "~> 2.0"}]))""",
+                "",
+                id="if-in-parentheses",
+            ),
+            pytest.param('[{:a, "~> 1.0"} | more()]', 'def more, do: [b: "~> 2.0"]', id="cons"),
+            pytest.param(
+                "[a_dep(), b_dep()]",
+                """
+                defp a_dep, do: {:a, "~> 1.0"}
+                defp b_dep do
+                  {:b, "~> 2.0"}
+                end
+                """,
+                id="entry-function",
+            ),
+            pytest.param(
+                "[]\n    ++ deps()",
+                """
+                defp deps do
+                  [{:a, "~> 1.0"}]
+                  ++ [{:b, "~> 2.0"}]
+                end
+                """,
+                id="operator-on-the-next-line",
+            ),
+        ],
+    )
+    def test_written_out_in_the_file(self, tmp_path, deps, functions):
+        rows, gaps = _read_mix(tmp_path, _mix(deps, functions))
+        assert sorted(rows) == [("a", "~> 1.0", "prod", ""), ("b", "~> 2.0", "prod", "")]
+        assert gaps == set()
 
-    def test_list_including_prod_is_prod(self):
-        assert _is_dev_only('{:dep, "~> 1.0", only: [:dev, :prod]}') is False
+    @pytest.mark.parametrize(
+        ("deps", "functions"),
+        [
+            pytest.param('[{:a, "1"}] |> Enum.filter(&ok?/1)', "", id="pipe"),
+            pytest.param("Enum.concat([base()])", 'def base, do: [{:a, "1"}]', id="call"),
+            pytest.param('case ci?() do\n  true -> [{:a, "1"} | more()]\nend', "", id="case"),
+            pytest.param('if ci?() do\n  [{:a, "1"}]\nend || []', "", id="more-than-an-if"),
+            pytest.param('[{:a, "1"}, if(ci?(), then: 1)]', "", id="if-without-a-branch"),
+            pytest.param('[{:a, "1"}] ++ external', "", id="unknown-name"),
+            pytest.param(
+                'with_options([{:a, "1"}])',
+                "defp with_options(list), do: for({name, version} <- list, do: {name, version})",
+                id="given-to-a-function",
+            ),
+            pytest.param(
+                "deps(others())",
+                'defp deps(more), do: [{:a, "1"}] ++ more',
+                id="parameter",
+            ),
+        ],
+    )
+    def test_computed_list_is_a_gap_and_its_literals_are_read(self, tmp_path, deps, functions):
+        rows, gaps = _read_mix(tmp_path, _mix(deps, functions))
+        assert (rows, gaps) == ([("a", "1", "prod", "")], {_gap(_NOT_A_LIST)})
 
-    def test_only_test(self):
-        assert _is_dev_only('{:dep, "~> 1.0", only: :test}') is True
+    def test_list_of_another_module_is_a_gap(self, tmp_path):
+        assert _read_mix(tmp_path, _mix("Shared.deps()")) == ([], {_gap(_NOT_A_LIST)})
+
+    def test_project_that_is_computed(self, tmp_path):
+        text = "defmodule A do\n  def project, do: Keyword.merge(base(), app: :a)\n{}end\n"
+        assert _read_mix(tmp_path, text.format("")) == ([], {_gap(_NOT_A_PROJECT)})
+        # The ``deps`` function is where the dependencies are.
+        rows, gaps = _read_mix(tmp_path, text.format('  defp deps, do: [{:a, "1"}]\n'))
+        assert (_names(rows), gaps) == (["a"], set())
+
+    def test_project_given_in_parts(self, tmp_path):
+        text = _mix("[]").replace("deps: [], package: package()]", '] ++ [deps: [{:a, "1"}]]')
+        rows, gaps = _read_mix(tmp_path, text)
+        assert (_names(rows), gaps) == (["a"], set())
+
+    def test_other_lists_with_that_key_are_not_dependencies(self, tmp_path):
+        docs = 'docs: [deps: [a_lib: "https://example.org/docs"]]'
+        text = _mix('[{:a, "1"}]').replace("package: package()", docs)
+        assert _names(_read_mix(tmp_path, text)[0]) == ["a"]
+
+    def test_production_package_of_a_second_list_stays_production(self, tmp_path):
+        # Read as a transitive of the test tool only, the package was dropped
+        # from a scan without dev dependencies.
+        functions = """
+            defp deps do
+              [{:test_tool, "~> 1.0", only: :test}] ++ storage()
+            end
+            defp storage, do: [{:stored, "~> 1.0"}]
+            """
+        rows, _ = _read_mix(tmp_path, _mix("deps()", functions))
+        assert rows == [
+            ("test_tool", "~> 1.0", "dev", ""),
+            ("stored", "~> 1.0", "prod", ""),
+        ]
+
+
+class TestMixDependencyArguments:
+    @pytest.mark.parametrize(
+        ("only", "group"),
+        [
+            (":dev", "dev"),
+            ("[:dev, :test]", "dev"),
+            ("~w(dev test)a", "dev"),
+            ("~w[test prod]a", "prod"),
+            (":prod", "prod"),
+            ("[:dev, :prod]", "prod"),
+            # Not known: production is the reading that hides nothing.
+            ("environments()", "prod"),
+            ("[:dev, environment]", "prod"),
+        ],
+    )
+    def test_only(self, tmp_path, only, group):
+        rows, gaps = _read_mix(tmp_path, _mix(f'[{{:a, "~> 1.0", only: {only}}}]'))
+        assert (rows, gaps) == ([("a", "~> 1.0", group, "")], set())
+
+    def test_values_given_by_name(self, tmp_path):
+        functions = """
+            @version "~> 1.2"
+            @url "https://example.org/b.git"
+            defp tag, do: "v2"
+            """
+        deps = "[{:a, @version}, {:b, git: @url, tag: tag()}]"
+        assert _read_mix(tmp_path, _mix(deps, functions)) == (
+            [
+                ("a", "~> 1.2", "prod", ""),
+                ("b", "", "prod", "git+https://example.org/b.git@v2"),
+            ],
+            set(),
+        )
+
+    @pytest.mark.parametrize(
+        ("entry", "origin"),
+        [
+            ('{:a, "~> #{@version}"}', ""),
+            ("{:a, ~r/^1/}", ""),
+            # A name with two values.
+            ("{:a, @twice}", UNRECORDED),
+            # Options, or a function that returns them.
+            ('{:a, "~> 1.0", options}', UNRECORDED),
+            ("{:a, options()}", UNRECORDED),
+            # Published under a name that is not known.
+            ('{:a, "~> 1.0", hex: other}', UNRECORDED),
+        ],
+    )
+    def test_argument_that_is_not_a_literal(self, tmp_path, entry, origin):
+        functions = '@twice "1.0"\n@twice "2.0"\n@version "1.0"'
+        rows, gaps = _read_mix(tmp_path, _mix(f"[{entry}]", functions))
+        assert (rows, gaps) == ([("a", "", "prod", origin)], {_gap(_NOT_AN_ARGUMENT)})
+
+    def test_computed_argument_beside_a_source_is_no_gap(self, tmp_path):
+        entry = '{:a, options, git: "https://example.org/a.git"}'
+        rows, gaps = _read_mix(tmp_path, _mix(f"[{entry}]"))
+        assert (rows, gaps) == ([("a", "", "prod", "git+https://example.org/a.git")], set())
+
+    @pytest.mark.parametrize("entry", ['{name, "~> 1.0"}', '{:"a_#{x}", "~> 1.0"}', '"#{x}": "1"'])
+    def test_name_that_is_not_a_literal(self, tmp_path, entry):
+        assert _read_mix(tmp_path, _mix(f"[{entry}]")) == ([], {_gap(_NOT_A_NAME)})
+
+    def test_source_options_without_a_value(self, tmp_path):
+        deps = "[{:a, git: }, {:b, [{:path}]}, {:c, in_umbrella: umbrella?()}]"
+        rows, gaps = _read_mix(tmp_path, _mix(deps))
+        assert rows == [(name, "", "prod", UNRECORDED) for name in "abc"]
+        assert gaps == set()
+
+    def test_hex_name_as_a_string(self, tmp_path):
+        (tmp_path / "mix.exs").write_text(_mix('[{:lib, "~> 1.0", hex: "lib_fork"}]'))
+        deps, _ = discover_mix_exs_dependencies(tmp_path)
+        assert [(d.name, d.registry_name) for d in deps] == [("lib", "lib_fork")]
+
+
+class TestElixirCommentsAndLiterals:
+    @pytest.mark.parametrize(
+        "code",
+        [
+            pytest.param('# deps: [{:no, "1"}] do', id="comment"),
+            pytest.param(r'@name "for 19\" racks"', id="escaped-quote"),
+            pytest.param('@doc "#{if x do "]" end} [ do"', id="interpolation"),
+            pytest.param("@doc '\"'", id="charlist"),
+            pytest.param('@doc """\ndeps: [{:no, "1"}] do "\n"""', id="heredoc"),
+            pytest.param('@doc ~S"""\n"[ do\n"""', id="sigil-heredoc"),
+            pytest.param("@doc '''\n\"[ do\n'''", id="charlist-heredoc"),
+            pytest.param(r'@doc ~s(["{) <> ~S(\d)', id="sigils"),
+            pytest.param('@doc ~r/["{]/iu', id="regex"),
+            pytest.param(r'@doc [?", ?[, ?\s]', id="characters"),
+            pytest.param("@doc [do: 1, end: 2, x: :do, y: :end]", id="keywords-as-names"),
+            pytest.param("@doc <<1::8>> <> %{a: fn x -> x end}", id="brackets"),
+            pytest.param("@doc 1 <<< 2 >>> 3", id="operators-like-brackets"),
+            pytest.param("def a?, do: 1.5; def b!, do: a? != 2", id="one-line"),
+            pytest.param("@doc x and\n  y\n  or z", id="operator-names"),
+            pytest.param("@doc \\\n  1", id="line-continuation"),
+        ],
+    )
+    def test_code_around_the_dependencies(self, tmp_path, code):
+        text = _mix("deps()", f'{code}\ndefp deps, do: [{{:a, "1"}}, {{:b, "2"}}]\n')
+        rows, gaps = _read_mix(tmp_path, text)
+        assert (_names(rows), gaps) == (["a", "b"], set())
+
+    def test_comment_in_the_list(self, tmp_path):
+        deps = """[
+          {:a, "1"},   # see the "notes"
+          # {:no, "1"},
+          {:b, "2", # only: :prod,
+           only: :dev}
+        ]"""
+        rows, gaps = _read_mix(tmp_path, _mix(deps))
+        assert (rows, gaps) == ([("a", "1", "prod", ""), ("b", "2", "dev", "")], set())
+
+    @pytest.mark.parametrize("literal", ['"never closed', '"""\nnever closed', "~s(never closed"])
+    def test_literal_that_does_not_end_is_a_gap(self, tmp_path, literal):
+        rows, gaps = _read_mix(tmp_path, _mix("deps()", f"@doc {literal}\ndefp deps, do: [a: '1']"))
+        assert (_names(rows), gaps) == (["a"], {_gap(UNENDED)})
+
+    def test_block_that_does_not_end_is_a_gap(self, tmp_path):
+        functions = 'defp other do\n  if x do\nend\ndefp deps, do: [{:a, "1"}]'
+        rows, gaps = _read_mix(tmp_path, _mix("deps()", functions))
+        assert (_names(rows), gaps) == (["a"], {_gap(UNPAIRED)})
+
+
+class TestMixInputThatTookForever:
+    """Text that was gone over again for each place where a ``deps`` could start.
+
+    Each input is long enough that code that starts over for every character
+    of it, or for every token, does not come to an end.
+    """
+
+    _LONG = 300_000
+    _MANY = 20_000
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "defp deps" * _LONG,
+            "defp deps" + " " * _LONG + "x",
+            "def d(" * _MANY,
+            "def d do\n" * _MANY,
+            '"' * (_LONG + 1),
+            '"""\n' * _LONG,
+            '"#{' * _LONG,
+            "~s(" * _LONG,
+            "def deps, do: " + "[" * _MANY + "]" * _MANY,
+            "def deps, do: " + "[{:a, " * _MANY,
+            "def deps, do: " + "[] ++ " * _MANY,
+            "def deps, do: " + "if x do " * _MANY + "end " * _MANY,
+            "def deps, do: " + "f([" * _MANY + "])" * _MANY,
+            "def a, do: []\ndef deps, do: " + "a([" * _MANY + "])" * _MANY,
+            "app: licenses: " * _MANY,
+        ],
+        ids=lambda text: text[:24].replace(" ", "_"),
+    )
+    def test_reading_ends(self, tmp_path, text):
+        (tmp_path / "mix.exs").write_text(text, encoding="utf-8")
+        discover_all_dependencies(tmp_path)
+        detect_project_license(tmp_path)
 
 
 class TestCollectDevDirectNames:
@@ -336,18 +674,6 @@ class TestCollectDevDirectNames:
         assert collect_dev_direct_names(deps) == set()
 
 
-class TestLicenseArrayBodyToRaw:
-    def test_single(self):
-        assert _license_array_body_to_raw('"MIT"') == "MIT"
-
-    def test_multi_or_joined(self):
-        assert _license_array_body_to_raw('"MIT", "Apache-2.0"') == "MIT OR Apache-2.0"
-
-    def test_empty(self):
-        assert _license_array_body_to_raw("") == ""
-        assert _license_array_body_to_raw("   ") == ""
-
-
 class TestDetectProjectLicenseMixExs:
     def test_simple_array_or_joined(self):
         assert (
@@ -363,6 +689,25 @@ class TestDetectProjectLicenseMixExs:
     def test_no_license_returns_empty(self, tmp_path):
         (tmp_path / "mix.exs").write_text("defmodule X do\n  def project, do: []\nend\n")
         assert detect_project_license_mix_exs(tmp_path / "mix.exs") == ""
+
+    @pytest.mark.parametrize(
+        ("code", "license_id"),
+        [
+            ('# licenses: ["GPL-3.0-only"]\npackage: [licenses: ["MIT"]]', "MIT"),
+            ('description: "licenses: [\\"no\\"]", licenses: ["MIT"]', "MIT"),
+            ('licenses: ["MIT", # ["\n "Apache-2.0"]', "MIT OR Apache-2.0"),
+            ("licenses: ~w(MIT Apache-2.0)", "MIT OR Apache-2.0"),
+            ('@licenses ["MIT"]\ndef package, do: [licenses: @licenses, x: 1]', "MIT"),
+            # A license that is not in the file is not left out in silence.
+            ('licenses: ["MIT", other()]', ""),
+            ('licenses: ["MIT"] ++ others', ""),
+            ("licenses: licenses()", ""),
+            ("licenses:", ""),
+        ],
+    )
+    def test_spellings(self, tmp_path, code, license_id):
+        (tmp_path / "mix.exs").write_text(code, encoding="utf-8")
+        assert detect_project_license_mix_exs(tmp_path / "mix.exs") == license_id
 
     def test_empty_license_array_skipped(self, tmp_path):
         (tmp_path / "mix.exs").write_text(
@@ -390,6 +735,19 @@ class TestWorkspaceMixNames:
 
     def test_single_project_collects_own_app(self):
         assert "simple" in workspace_mix_names(_FIXTURES / "simple")
+
+    @pytest.mark.parametrize(
+        ("code", "names"),
+        [
+            ("app: @app\n@app :lib", {"lib"}),
+            ('deps: [{:a, "1", app: false}], app: :lib', {"lib"}),
+            ("# app: :no\napp: :lib", {"lib"}),
+            ("app: name", set()),
+        ],
+    )
+    def test_spellings(self, tmp_path, code, names):
+        (tmp_path / "mix.exs").write_text(code, encoding="utf-8")
+        assert workspace_mix_names(tmp_path) == names
 
     def test_no_mix_exs_returns_empty(self, tmp_path):
         assert workspace_mix_names(tmp_path) == frozenset()

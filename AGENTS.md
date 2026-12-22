@@ -33,7 +33,7 @@ src/licenseal/
     __init__.py               `discover_all_dependencies`; `detect_project_license` for the manifests of the scanned directory
     _origin.py                Origin strings for git, URL, and path dependencies (`git_origin`, `url_origin`, `path_origin`)
     _read.py                  Every manifest and lockfile read and parse; records analysis gaps; `rejected_path_reference`
-    _tokens.py                Tokens and paired brackets of the manifests that are program code (`Code`)
+    _tokens.py                Tokens and paired brackets of the manifests that are program code (`Code`), and what their scanners share (`Scanner`)
     _walk.py                  `walk_project_files`, the shared directory walk and its skip rules; `is_walked_directory`
     python/
       pyproject.py            pyproject.toml (PEP 621, Poetry, PEP 735, `[tool.uv.sources]`)
@@ -73,8 +73,9 @@ src/licenseal/
       gemspec.py              *.gemspec
       lockfiles.py            Gemfile.lock
     hex/
-      mix_exs.py              mix.exs, a static parser; the file is never executed
-      mix_lock.py             mix.lock (edge-aware); its term helpers are shared with mix_exs.py and the rebar parsers
+      _elixir.py              Elixir text → tokens, and the lists a module builds (`Module`); no Elixir is ever executed
+      mix_exs.py              mix.exs
+      mix_lock.py             mix.lock (edge-aware); its term helpers are shared with the rebar parsers
       rebar_config.py         rebar.config (Erlang terms)
       rebar_lock.py           rebar.lock (depth levels, no edges, like Pipfile.lock); `source_origin`
       erlang_mk.py            erlang.mk Makefile, gated on `include erlang.mk`; erlang.mk itself is never parsed
@@ -214,7 +215,7 @@ A direct dependency must resolve to one version in both modes: the registry walk
 **Analysis gaps.** An analysis gap is something the scan could not read: a manifest or lockfile that could not be read, decoded, or parsed, a directory that could not be traversed, a reference to another file that was not followed, a value of a type its format does not allow, or a lockfile that cannot be used.
 
 - Every read and parse goes through `discovery/_read.py`, which records the gap on a context-scoped sink that the CLI drains to stderr after the scan.
-- A manifest that is program code (a `Gemfile`, a gemspec) must be read through the scanner of its language, never with a pattern over its text or lines: a comment, a string, and a line break are told apart nowhere else. A declaration, or code that produces some, that the parser recognises and cannot read in full is recorded with `record_unread_declaration`, and what can be read of it is still reported.
+- A manifest that is program code (a `Gemfile`, a gemspec, a `mix.exs`) must be read through the scanner of its language, never with a pattern over its text or lines: a comment, a string, and a line break are told apart nowhere else. A declaration, or code that produces some, that the parser recognises and cannot read in full is recorded with `record_unread_declaration`, and what can be read of it is still reported.
 - Not gaps: a non-UTF-8 text, JSON, or YAML file recovered through the latin-1 fallback, which warns (a TOML file gets no such fallback), and a lockfile in a version its parser was not written for that is read on a best-effort basis.
 - A manifest whose direct deps were resolved through a registry walk because no lockfile covers them is a gap (`record_missing_lockfile`). So is one that declares an off-registry dependency no lockfile holds a row for: nothing is fetched for it, so only a lockfile lists what it requires. This is the one gap a flag accepts: `check --no-require-lockfile` reports it with severity `"estimate"`, outside `summary.gaps` and the strict failure.
 - A package whose dependency list a registry walk could not read is a gap whatever `--require-lockfile` says (`record_unread_dependencies`). Every edge fetcher returns completeness beside the children it found, and an empty list must never stand for "could not be determined".
