@@ -5,7 +5,10 @@ from __future__ import annotations
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from licenseal.discovery import ProjectLicense, detect_project_license, discover_all_dependencies
+from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery.r._dcf import parse_dcf, parse_package_list
 from licenseal.discovery.r.description import (
     collect_dev_direct_names,
@@ -145,6 +148,51 @@ class TestDiscoverDescription:
         )
         assert {d.name for d in deps} == {"cli"}
         assert filtered == 1
+
+    @pytest.mark.parametrize(
+        ("remotes", "rows", "gap"),
+        [
+            # The repository says nothing about which dependency it holds.
+            pytest.param(
+                "team/analysis@v1",
+                {
+                    "cli": ("", DependencyGroup.PROD),
+                    "graphs": ("", DependencyGroup.DEV),
+                    "analysis": ("git+https://github.com/team/analysis@v1", DependencyGroup.PROD),
+                },
+                "cannot be matched to a dependency",
+                id="no-dependency-of-that-name",
+            ),
+            pytest.param(
+                "team/graphs team/cli",
+                {
+                    "cli": ("git+https://github.com/team/cli", DependencyGroup.PROD),
+                    "graphs": ("git+https://github.com/team/graphs", DependencyGroup.DEV),
+                },
+                "is not a package reference",
+                id="no-comma",
+            ),
+            pytest.param(
+                "graphs=team/analysis@v1",
+                {
+                    "cli": ("", DependencyGroup.PROD),
+                    "graphs": ("git+https://github.com/team/analysis@v1", DependencyGroup.DEV),
+                },
+                None,
+                id="named",
+            ),
+        ],
+    )
+    def test_remote_that_is_not_understood_is_a_gap(self, tmp_path, remotes, rows, gap):
+        _write(
+            tmp_path / "DESCRIPTION",
+            f"Package: mypkg\nImports: cli\nSuggests: graphs\nRemotes: {remotes}\n",
+        )
+        with collect_read_diagnostics() as diags:
+            deps, _ = discover_description_dependencies(tmp_path)
+        assert {d.name: (d.origin, d.group) for d in deps} == rows
+        assert [d.is_gap for d in diags] == [True] * bool(gap)
+        assert all(gap in d.reason for d in diags)
 
     def test_duplicate_in_same_field_deduped(self, tmp_path):
         _write(tmp_path / "DESCRIPTION", "Package: x\nImports: cli, cli\n")

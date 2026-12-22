@@ -419,8 +419,8 @@ def record_unmapped_repositories(
 def record_unread_declaration(manifest: Path, what: str) -> None:
     """Record that ``manifest`` declares dependencies in a form that is not read (a gap).
 
-    For the manifests that are program code (a Gemfile, a ``mix.exs``, a
-    Makefile): the parser recognised a declaration, or code that produces
+    Mostly for the manifests that are program code (a Gemfile, a ``mix.exs``,
+    a Makefile): the parser recognised a declaration, or code that produces
     some, whose value is known only when the code runs. What could be read of
     it is in the report. ``what`` names the construct in the parser's own
     words, never with text of the manifest.

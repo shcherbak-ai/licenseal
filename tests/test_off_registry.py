@@ -20,6 +20,7 @@ from click.testing import CliRunner
 from licenseal.cli import main
 from licenseal.discovery import discover_all_dependencies
 from licenseal.discovery._origin import (
+    UNRECORDED,
     git_origin,
     hosted_git_origin,
     path_origin,
@@ -29,7 +30,7 @@ from licenseal.discovery._origin import (
 from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery._walk import scan_scope
 from licenseal.discovery.npm._specs import npm_spec_origin
-from licenseal.discovery.r.description import _remote_origins
+from licenseal.discovery.r._remotes import read_remotes
 from licenseal.models import Dependency, Ecosystem, LicenseInfo
 from licenseal.review import (
     REVIEW_FILE_NAME,
@@ -277,54 +278,220 @@ class TestNpmSpecOrigin:
 
 
 class TestRemotesField:
-    def test_every_remote_type(self, tmp_path):
+    def _read(self, tmp_path, value: str, *declared: str):
         project = tmp_path / "project"
         _dirs(project, "pkgs/inside")
-        origins = _remote_origins(
-            """
-            me/plain,
-            github::me/tagged@v1.0,
-            me/pulled#12,
-            me/mono/subdir@abc,
-            gitlab::team/glpkg@main,
-            bitbucket::team/bbpkg,
-            git::https://tok@example.org/repos/gitpkg.git@v2,
-            git::https://example.org/repos/bare.git,
-            svn::https://example.org/svn/svnpkg,
-            url::https://example.org/src/urlpkg_1.0.tar.gz?token=s3cret,
-            local::../outside,
-            local::pkgs/inside,
-            bioc::release/BiocPkg,
-            bioc::user:pw@3.18/Private#abc,
-            renamed=me/other-repo,
-            cran::fromcran,
-            odd::thing,
-            justaname,
-            not a remote
-            """,
-            project,
-            project,
-        )
-        assert origins == {
-            "plain": "git+https://github.com/me/plain",
-            "tagged": "git+https://github.com/me/tagged@v1.0",
-            "pulled": "git+https://github.com/me/pulled",
-            "mono": "git+https://github.com/me/mono@abc",
-            "glpkg": "git+https://gitlab.com/team/glpkg@main",
-            "bbpkg": "git+https://bitbucket.org/team/bbpkg",
-            "gitpkg": "git+https://example.org/repos/gitpkg.git@v2",
-            "bare": "git+https://example.org/repos/bare.git",
-            "svnpkg": "svn+https://example.org/svn/svnpkg",
-            "urlpkg": "https://example.org/src/urlpkg_1.0.tar.gz",
-            "outside": "../outside",
-            "inside": None,
-            "biocpkg": "Bioconductor",
-            "private": "Bioconductor",
-            "renamed": "git+https://github.com/me/other-repo",
-        }
+        return read_remotes(value, set(declared), project, project)
 
-    def test_no_remotes_field(self, tmp_path):
-        assert _remote_origins("", tmp_path, tmp_path) == {}
+    @pytest.mark.parametrize(
+        ("entry", "name", "origin"),
+        [
+            ("me/plain", "plain", "git+https://github.com/me/plain"),
+            ("github::me/tagged@v1.0", "tagged", "git+https://github.com/me/tagged@v1.0"),
+            ("GitHub::me/tagged@v1.0", "tagged", "git+https://github.com/me/tagged@v1.0"),
+            ("me/pulled#12", "pulled", "git+https://github.com/me/pulled"),
+            # The package is in a directory of the repository.
+            ("me/mono/subdir@abc", "mono", "git+https://github.com/me/mono@abc"),
+            ("me/mono/pkgs/subdir@abc", "subdir", "git+https://github.com/me/mono@abc"),
+            ("me/mono/R-package", "mono", "git+https://github.com/me/mono"),
+            # The address of a repository, or of one of its pages.
+            ("https://github.com/me/page", "page", "git+https://github.com/me/page"),
+            ("https://github.com/me/page/", "page", "git+https://github.com/me/page"),
+            ("https://github.com/me/page.git", "page", "git+https://github.com/me/page"),
+            ("https://github.com/me/page@v1", "page", "git+https://github.com/me/page@v1"),
+            (
+                "https://github.com/me/page/tree/feature/x",
+                "page",
+                "git+https://github.com/me/page@feature/x",
+            ),
+            (
+                "https://github.com/me/page/releases/tag/v1",
+                "page",
+                "git+https://github.com/me/page@v1",
+            ),
+            ("github::https://github.com/me/page", "page", "git+https://github.com/me/page"),
+            ("git@github.com:me/scp.git", "scp", "git+https://github.com/me/scp"),
+            ("git@github.com:me/scp.git@v2", "scp", "git+https://github.com/me/scp@v2"),
+            ("git@git.example.org:me/scp.git", "scp", "git+git.example.org:me/scp.git"),
+            ("https://git.example.org/me/web", "web", "git+https://git.example.org/me/web"),
+            # A type with the host of the site or of its API.
+            (
+                "github@github.example.org::me/own",
+                "own",
+                "git+https://github.example.org/me/own",
+            ),
+            (
+                "github@https://api.github.example.org/api/v3::me/own@v1",
+                "own",
+                "git+https://github.example.org/me/own@v1",
+            ),
+            (
+                "gitlab@git.example.org::team/own",
+                "own",
+                "git+https://git.example.org/team/own",
+            ),
+            ("gitlab::team/glpkg@main", "glpkg", "git+https://gitlab.com/team/glpkg@main"),
+            # A project in nested groups, and a directory of one.
+            ("gitlab::team/r/glpkg", "glpkg", "git+https://gitlab.com/team/r/glpkg"),
+            ("gitlab::team/r/mono/-/sub", "sub", "git+https://gitlab.com/team/r/mono"),
+            (
+                "https://gitlab.com/team/r/glpkg/-/tree/main",
+                "glpkg",
+                "git+https://gitlab.com/team/r/glpkg@main",
+            ),
+            ("bitbucket::team/bbpkg", "bbpkg", "git+https://bitbucket.org/team/bbpkg"),
+            (
+                "git::https://tok@example.org/repos/gitpkg.git@v2",
+                "gitpkg",
+                "git+https://example.org/repos/gitpkg.git@v2",
+            ),
+            (
+                "git::https://example.org/repos/gitpkg.git@feature/x",
+                "gitpkg",
+                "git+https://example.org/repos/gitpkg.git@feature/x",
+            ),
+            (
+                "git::git@example.org:repos/gitpkg.git@v2",
+                "gitpkg",
+                "git+example.org:repos/gitpkg.git@v2",
+            ),
+            (
+                "git::https://example.org/repos/bare.git",
+                "bare",
+                "git+https://example.org/repos/bare.git",
+            ),
+            ("git::../beside/gitpkg@v2", "gitpkg", "git+../beside/gitpkg@v2"),
+            (
+                "svn::https://example.org/svn/svnpkg",
+                "svnpkg",
+                "svn+https://example.org/svn/svnpkg",
+            ),
+            (
+                "url::https://example.org/src/urlpkg_1.0.tar.gz?token=s3cret",
+                "urlpkg",
+                "https://example.org/src/urlpkg_1.0.tar.gz",
+            ),
+            (
+                "https://example.org/src/urlpkg_1.0.tar.gz",
+                "urlpkg",
+                "https://example.org/src/urlpkg_1.0.tar.gz",
+            ),
+            (
+                "url::https://github.com/me/urlpkg/archive/HEAD.zip",
+                "urlpkg",
+                "https://github.com/me/urlpkg/archive/HEAD.zip",
+            ),
+            ("local::../outside", "outside", "../outside"),
+            ("../outside", "outside", "../outside"),
+            (r"local::..\outside", "outside", r"..\outside"),
+            ("local::pkgs/inside", "inside", None),
+            ("bioc::release/BiocPkg", "biocpkg", "Bioconductor"),
+            ("bioc::user:pw@3.18/Private#abc", "private", "Bioconductor"),
+            ("renamed=me/other-repo", "renamed", "git+https://github.com/me/other-repo"),
+            # Neither the user nor the query of a URL is part of an origin.
+            (
+                "https://me:s3@cret@github.com/me/page@v1",
+                "page",
+                "git+https://github.com/me/page@v1",
+            ),
+            (
+                "git::https://me:s3@cret@example.org/repos/gitpkg@v1",
+                "gitpkg",
+                "git+https://example.org/repos/gitpkg@v1",
+            ),
+            ("git::https://s3cret@/gitpkg", "gitpkg", "git+https:///gitpkg"),
+            (
+                "git::https://example.org/repos/gitpkg.git@v1?token=s3cret",
+                "gitpkg",
+                "git+https://example.org/repos/gitpkg.git@v1",
+            ),
+            (
+                "https://github.com/me/page/tree/main?token=s3cret",
+                "page",
+                "git+https://github.com/me/page@main",
+            ),
+            ("git::git@example.org:gitpkg.git", "gitpkg", "git+example.org:gitpkg.git"),
+            ("github::https://s3cret@/me/page", "page", UNRECORDED),
+            # Types that are not a known source, and a repository without its owner.
+            ("odd::thing", "thing", UNRECORDED),
+            ("github::thing", "thing", UNRECORDED),
+        ],
+    )
+    def test_entry(self, tmp_path, entry, name, origin):
+        remotes = self._read(tmp_path, entry, name, "other")
+        assert remotes == ({name: origin}, [], True)
+
+    @pytest.mark.parametrize(
+        ("repository", "package"),
+        [
+            ("r-pkgname", "pkgname"),
+            ("pkgname-r", "pkgname"),
+            ("PkgName.R", "pkgname"),
+            ("r-package-pkgname", "pkgname"),
+            ("graph-tool", "graph.tool"),
+            ("graph_tool", "graphtool"),
+        ],
+    )
+    def test_repository_that_is_not_named_exactly_as_the_package(
+        self, tmp_path, repository, package
+    ):
+        remotes = self._read(tmp_path, f"me/{repository}", package, "other")
+        assert remotes.origins == {package: f"git+https://github.com/me/{repository}"}
+        assert remotes.unmatched == []
+
+    @pytest.mark.parametrize(
+        "entry", ["cran::fromcran", "standard::fromcran", "any::fromcran", "fromcran", "a=fromcran"]
+    )
+    def test_entry_for_a_cran_package(self, tmp_path, entry):
+        assert self._read(tmp_path, entry, "fromcran", "a") == ({}, [], True)
+
+    @pytest.mark.parametrize(
+        ("entry", "unmatched"),
+        [
+            ("me/analysis", ("analysis", "git+https://github.com/me/analysis")),
+            ("me/pkgname-tools", ("pkgname-tools", "git+https://github.com/me/pkgname-tools")),
+            ("me/mono/r", ("mono", "git+https://github.com/me/mono")),
+            ("pkgname/analysis", ("analysis", "git+https://github.com/pkgname/analysis")),
+            ("local::../elsewhere", ("elsewhere", "../elsewhere")),
+            ("odd::thing", ("thing", UNRECORDED)),
+            ("odd::s3cret@example.org:thing", ("thing", UNRECORDED)),
+        ],
+    )
+    def test_entry_that_matches_no_dependency(self, tmp_path, entry, unmatched):
+        assert self._read(tmp_path, entry, "pkgname") == ({}, [unmatched], True)
+
+    def test_name_two_dependencies_share_is_not_guessed(self, tmp_path):
+        remotes = self._read(tmp_path, "me/graph-tool", "graph.tool", "graphtool")
+        assert remotes == ({}, [("graph-tool", "git+https://github.com/me/graph-tool")], True)
+
+    def test_entry_for_no_dependency_when_each_one_has_its_own(self, tmp_path):
+        value = "me/analysis, me/pkgname"
+        origins = {"pkgname": "git+https://github.com/me/pkgname"}
+        assert self._read(tmp_path, value, "pkgname") == (origins, [], True)
+
+    @pytest.mark.parametrize(
+        "entry", ["pkgother=me/analysis", "bioc::pkgother", "local::pkgs/inside", "local::."]
+    )
+    def test_entry_known_not_to_be_for_a_dependency(self, tmp_path, entry):
+        assert self._read(tmp_path, entry, "pkgname") == ({}, [], True)
+
+    def test_entries_without_a_comma_between_them(self, tmp_path):
+        remotes = self._read(tmp_path, "me/one me/two@v1 # note", "one", "two")
+        assert remotes == (
+            {"one": "git+https://github.com/me/one", "two": "git+https://github.com/me/two@v1"},
+            [],
+            False,
+        )
+
+    @pytest.mark.parametrize(
+        "entry", ["url::", "github::", "bioc::", "local::..", "git::https://s3cret@example.org"]
+    )
+    def test_entry_that_names_nothing(self, tmp_path, entry):
+        assert self._read(tmp_path, entry, "pkgname") == ({}, [], False)
+
+    @pytest.mark.parametrize("value", ["", " , ,", "\n"])
+    def test_no_entries(self, tmp_path, value):
+        assert self._read(tmp_path, value, "pkgname") == ({}, [], True)
 
 
 class TestOffRegistryReason:

@@ -29,7 +29,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from licenseal.discovery._origin import git_origin, path_origin, url_origin
+from licenseal.discovery._origin import BIOCONDUCTOR, git_origin, path_origin, url_origin
 from licenseal.discovery._read import (
     load_json,
     record_unexpected_type,
@@ -107,7 +107,7 @@ def _entry_origin(entry: dict[str, str], lock_dir: Path, scan_root: Path) -> str
     # Bioconductor lives in its own registry, not the CRAN PACKAGES index. CRAN,
     # RSPM, and other CRAN mirrors all list the same packages the index does.
     if repo == "Bioconductor" or repo.startswith("BioC") or source == "Bioconductor":
-        return "Bioconductor"
+        return BIOCONDUCTOR
     if source == "Repository":
         return ""
     revision = entry["RemoteSha"] or entry["RemoteRef"]

@@ -35,6 +35,8 @@ from licenseal.discovery._walk import is_walked_directory
 # What an origin reads when a lockfile marks a package as not coming from the
 # registry and records nothing that locates it.
 UNRECORDED = "unrecorded source"
+# The origin of an R package from the Bioconductor repository.
+BIOCONDUCTOR = "Bioconductor"
 
 # ``scheme://user:secret@host`` — everything up to the last ``@`` of the
 # authority is user-info.

@@ -83,6 +83,7 @@ src/licenseal/
     r/
       _dcf.py                 Debian-control-file (DCF) parser shared by DESCRIPTION and packrat.lock
       description.py          DESCRIPTION
+      _remotes.py             The `Remotes` field of a DESCRIPTION, matched to its dependencies
       renv_lock.py            renv.lock (edge-aware)
       packrat.py              packrat/packrat.lock (edge-aware)
       _lock.py                Edge attribution and hosted-repository origins shared by the two R lockfiles
