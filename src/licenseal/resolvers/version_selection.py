@@ -75,10 +75,24 @@ def _has_oversized_number(text: str) -> bool:
     return _OVERSIZED_NUMBER_RE.search(text) is not None
 
 
+# To pick a version, each comparator of a constraint is held against each
+# published version. A constraint of more words than this is not read: a
+# package writes a few dozen at most, and both lists are as long as whoever
+# published them likes.
+_MOST_WORDS = 200
+_WORD_RE = re.compile(r"[^\s,|]+")
+
+
+def _has_too_many_words(constraint: str) -> bool:
+    """Whether a constraint is too long to pick a version by."""
+    beyond = itertools.islice(_WORD_RE.finditer(constraint), _MOST_WORDS, None)
+    return next(beyond, None) is not None
+
+
 def select_python_version(version_constraint: str, published_versions: list[str]) -> str | None:
     """Select the highest published Python version that matches the constraint."""
     specifiers = _python_specifiers(version_constraint)
-    if specifiers is None:
+    if specifiers is None or _has_too_many_words(version_constraint):
         return None
     candidates: dict[PackagingVersion, str] = {}
     for raw_version in published_versions:
@@ -201,7 +215,7 @@ def select_npm_version(version_constraint: str, published_versions: list[str]) -
         return None
 
     in_range = _npm_range(spec)
-    if in_range is None:
+    if in_range is None or _has_too_many_words(spec):
         return None
 
     candidates: list[tuple[SemVer, str]] = []
@@ -1299,13 +1313,14 @@ def select_version(
     when no release satisfies the constraint and the constraint admits it.
     An empty constraint picks the latest release.
 
-    Returns None when the constraint is not understood or nothing published
-    satisfies it. It never falls back to another version. Entries of
-    ``published`` that are not versions are passed over.
+    Returns None when the constraint is not understood or is too long to be
+    held against every version, or when nothing published satisfies it. It
+    never falls back to another version. Entries of ``published`` that are
+    not versions are passed over.
     """
     grammar = _GRAMMARS[ecosystem]
     matcher = grammar.matcher(constraint) if constraint.strip() else (lambda _version: True)
-    if matcher is None:
+    if matcher is None or _has_too_many_words(constraint):
         return None
     candidates: list[tuple[bool, Any, str]] = []
     for raw in published:

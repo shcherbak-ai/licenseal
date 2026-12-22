@@ -1063,6 +1063,44 @@ class TestTimeGrowsWithTheLength:
         assert is_prerelease(ecosystem, text) is False
 
 
+class TestConstraintOfManyWords:
+    """Whoever publishes a package writes its constraints, and another its version
+    list: to hold every comparator against every version is the product of both."""
+
+    _FORMS = [
+        (Ecosystem.PYTHON, ">0.{}", ","),
+        (Ecosystem.NPM, "^{}.0", "||"),
+        (Ecosystem.RUST, ">0.{}", ","),
+        (Ecosystem.RUBY, ">0.{}", ", "),
+        (Ecosystem.HEX, "~>{}.0", " or "),
+        (Ecosystem.PHP, "^{}.0", "|"),
+    ]
+
+    @staticmethod
+    def _select(ecosystem: Ecosystem, constraint: str, published: list[str]) -> str | None:
+        """Through the reader the registry's resolver uses, which the general one agrees with."""
+        picked = select_version(ecosystem, constraint, published)
+        if ecosystem == Ecosystem.PYTHON:
+            assert select_python_version(constraint, published) == picked
+        if ecosystem == Ecosystem.NPM:
+            assert select_npm_version(constraint, published) == picked
+        return picked
+
+    @pytest.mark.parametrize(("ecosystem", "one", "separator"), _FORMS)
+    def test_constraint_too_long_to_select_by_selects_nothing(self, ecosystem, one, separator):
+        # Read in full, each of these takes minutes.
+        constraint = separator.join(one.format(number) for number in range(20_000))
+        published = [f"1.{number}.0" for number in range(20_000)]
+        assert self._select(ecosystem, constraint, published) is None
+        # Held against one version it is read, however long it is.
+        assert satisfies(ecosystem, "20000.0.0", constraint) is not None
+
+    @pytest.mark.parametrize(("ecosystem", "one", "separator"), _FORMS)
+    def test_longer_than_packages_write_is_still_read(self, ecosystem, one, separator):
+        constraint = separator.join(one.format(number) for number in range(90))
+        assert self._select(ecosystem, constraint, ["0.1.0", "89.7.0"]) == "89.7.0"
+
+
 class TestHaveCommonVersion:
     @pytest.mark.parametrize(
         ("one", "other", "expected"),
