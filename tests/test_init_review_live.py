@@ -22,7 +22,7 @@ from click.testing import CliRunner, Result
 from licenseal.cli import main
 from licenseal.models import Ecosystem
 from licenseal.review import load_review_file, review_key, source_review_key
-from tests._helpers import _check_json, _write
+from tests._helpers import _check_json, _mock_hex, _write
 
 _PYPI = "https://pypi.org/pypi"
 _FORK = "git+https://git.example.org/team/fork.git"
@@ -64,14 +64,13 @@ def _flagged_keys(data: dict) -> list[str]:
     for dep in data["dependencies"]:
         if dep["verdict"] == "compatible":
             continue
+        name = dep.get("registry_name") or dep["name"]
         if dep["origin"]:
             keys.append(
-                source_review_key(
-                    dep["ecosystem"], dep["name"], dep["origin"], dep["resolved_version"]
-                )
+                source_review_key(dep["ecosystem"], name, dep["origin"], dep["resolved_version"])
             )
         else:
-            keys.append(review_key(dep["ecosystem"], dep["name"], dep["resolved_version"]))
+            keys.append(review_key(dep["ecosystem"], name, dep["resolved_version"]))
     return sorted(keys)
 
 
@@ -369,6 +368,58 @@ class TestSameScanAsCheck:
     def test_says_what_it_scans_the_way_check_does(self, tmp_path):
         result = _init(self._project(tmp_path))
         assert "Found 3 direct dependencies. Resolving transitive graph..." in result.output
+
+
+class TestSavedReport:
+    """``--from-report`` writes the file that a live scan of the project writes."""
+
+    @staticmethod
+    def _mix(app: str, dependency: str) -> str:
+        return (
+            f"defmodule {app.title()}.MixProject do\n  use Mix.Project\n\n"
+            f"  def project do\n    [app: :{app}, deps: deps()]\n  end\n\n"
+            f"  defp deps do\n    [{dependency}]\n  end\nend\n"
+        )
+
+    @pytest.mark.parametrize(
+        ("requirement", "keys"),
+        [
+            ("== 1.0.0", ["hex:real_pkg@1.0.0", "hex:shared@1.0.0"]),
+            # Neither package has the version: there is nothing to key a stanza on.
+            ("~> 9.0", []),
+        ],
+        ids=["pinned", "no-version"],
+    )
+    @respx.mock
+    def test_renamed_package_beside_the_package_of_that_name(self, tmp_path, requirement, keys):
+        # ``shared`` is one name in the report and two packages on hex.pm.
+        _write(
+            tmp_path / "one" / "mix.exs",
+            self._mix("one", f'{{:shared, "{requirement}", hex: :real_pkg}}'),
+        )
+        _write(tmp_path / "two" / "mix.exs", self._mix("two", f'{{:shared, "{requirement}"}}'))
+        _mock_hex("real_pkg", "1.0.0", "GPL-3.0-only")
+        _mock_hex("shared", "1.0.0", "GPL-3.0-only")
+        result, data = _check_json(tmp_path)
+        assert [dep["name"] for dep in data["dependencies"]] == ["shared", "shared"]
+        assert _flagged_keys(data) == (keys or ["hex:real_pkg@", "hex:shared@"])
+        report = tmp_path / "report.json"
+        report.write_text(json.dumps(data), encoding="utf-8")
+
+        outcomes = []
+        for flags in ((), ("--from-report", str(report))):
+            result = _init(tmp_path, *flags)
+            review = tmp_path / "licenseal.review.toml"
+            text = review.read_text(encoding="utf-8") if review.exists() else ""
+            notes = [line for line in result.stderr.splitlines() if line.startswith("Note:")]
+            outcomes.append((result.exit_code, result.stdout, notes, text))
+            assert _scaffolded(tmp_path) == keys
+            review.unlink(missing_ok=True)
+
+        assert outcomes[0] == outcomes[1]
+        if not keys:
+            (note,) = outcomes[0][2]
+            assert note.endswith(": hex:real_pkg, hex:shared.")
 
 
 class TestWithoutALockfile:

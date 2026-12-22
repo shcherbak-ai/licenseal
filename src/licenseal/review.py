@@ -433,7 +433,7 @@ def flagged_entries_from_results(
     An off-registry dependency is keyed on its origin, so it is always an
     entry, with or without a version.
 
-    An entry is named the way its review key is: by the name the registry
+    Both are named the way a review key is: by the name the registry
     publishes the package under.
     """
     entries: list[FlaggedEntry] = []
@@ -442,13 +442,14 @@ def flagged_entries_from_results(
         if result.verdict == CompatibilityVerdict.COMPATIBLE:
             continue
         info = result.license_info
+        name = info.dependency.effective_registry_name
         if not info.resolved_version and not info.dependency.origin:
-            unscaffoldable.append(f"{info.dependency.ecosystem.value}:{info.dependency.name}")
+            unscaffoldable.append(f"{info.dependency.ecosystem.value}:{name}")
             continue
         entries.append(
             FlaggedEntry(
                 ecosystem=info.dependency.ecosystem.value,
-                name=info.dependency.effective_registry_name,
+                name=name,
                 version=info.resolved_version,
                 detected_license=info.detected_license_id or "UNKNOWN",
                 license_raw=info.license_raw or "",
@@ -528,6 +529,10 @@ def flagged_entries_from_json_report(
         name = raw.get("name")
         if not isinstance(name, str):
             continue
+        # A package published under another name than the one the report
+        # shows it by is another package than that name's own, and is keyed
+        # on the published name.
+        name = _report_text(raw, "registry_name") or name
         version_text = _report_text(raw, "resolved_version")
         origin = _report_text(raw, "origin")
         # A report holds one row per package, resolved version, and origin.
@@ -537,9 +542,6 @@ def flagged_entries_from_json_report(
         if row in seen_rows:
             continue
         seen_rows.add(row)
-        # A package published under another name than the one the report
-        # shows it by is keyed on the published name.
-        name = _report_text(raw, "registry_name") or name
         if not version_text and not origin:
             unscaffoldable.append(f"{ecosystem}:{name}")
             continue
