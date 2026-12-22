@@ -20,6 +20,7 @@ import httpx
 import pytest
 import respx
 
+from licenseal import transitive
 from licenseal.discovery import discover_all_dependencies
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 from licenseal.transitive import resolve_declared_versions
@@ -405,3 +406,97 @@ class TestResolveDeclaredVersions:
         with httpx.Client() as client:
             resolved = resolve_declared_versions(with_parent, tmp_path, client=client)
         assert [(d.name, d.version_constraint) for d in resolved] == [("com.example:lib", "5.0.0")]
+
+
+def _bom(artifact: str, version: str = "1.0.0", group: str = "com.example") -> str:
+    return (
+        f"<dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId>"
+        f"<version>{version}</version><type>pom</type><scope>import</scope></dependency>"
+    )
+
+
+class TestImportedBoms:
+    """BOMs that import one another are each read once, and those in reach are all read."""
+
+    def _versions(self, tmp_path: Path) -> list[str]:
+        direct, _ = discover_all_dependencies(tmp_path)
+        with httpx.Client() as client:
+            resolved = resolve_declared_versions(direct, tmp_path, client=client)
+        return [dep.version_constraint for dep in resolved]
+
+    @respx.mock
+    def test_bom_that_imports_itself_is_fetched_once(self, tmp_path: Path):
+        _write(
+            tmp_path / "pom.xml",
+            _pom(
+                _coordinates("app"),
+                _managed(*[_bom("bom")] * 50)
+                + f"<dependencies>{_dependency('lib')}</dependencies>",
+            ),
+        )
+        route = _serve_pom(
+            "com/example", "bom", "1.0.0", _pom(_coordinates("bom"), _managed(*[_bom("bom")] * 50))
+        )
+        assert self._versions(tmp_path) == [""]
+        assert route.call_count <= 5
+
+    @respx.mock
+    def test_local_bom_that_imports_itself(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        read: list[Path] = []
+        read_local_pom = transitive._read_local_pom
+        monkeypatch.setattr(
+            transitive, "_read_local_pom", lambda path: read.append(path) or read_local_pom(path)
+        )
+        _write(
+            tmp_path / "pom.xml",
+            _pom(
+                _coordinates("bom"),
+                _managed(*[_bom("bom")] * 50)
+                + f"<dependencies>{_dependency('lib')}</dependencies>",
+            ),
+        )
+        assert self._versions(tmp_path) == [""]
+        assert len(read) == 2
+
+    @respx.mock
+    def test_bom_reached_again_with_more_levels_left(self, tmp_path: Path):
+        # bom0 → bom1 → … → bom4 ends at the depth limit, one level above the
+        # BOM that manages the version. The second import leads there.
+        for level in range(6):
+            _serve_pom(
+                "com/example",
+                f"bom{level}",
+                "1.0.0",
+                _pom(_coordinates(f"bom{level}"), _managed(_bom(f"bom{level + 1}"))),
+            )
+        _serve_pom(
+            "com/example",
+            "bom6",
+            "1.0.0",
+            _pom(_coordinates("bom6"), _managed(_dependency("lib", "2.5.0"))),
+        )
+        _write(
+            tmp_path / "pom.xml",
+            _pom(
+                _coordinates("app"),
+                _managed(_bom("bom0"), _bom("bom4"))
+                + f"<dependencies>{_dependency('lib')}</dependencies>",
+            ),
+        )
+        assert self._versions(tmp_path) == ["2.5.0"]
+
+    @respx.mock
+    @pytest.mark.parametrize("version", ["", "${lib.version}"])
+    def test_no_request_for_a_coordinate_with_an_unknown_property(
+        self, tmp_path: Path, version: str
+    ):
+        _write(
+            tmp_path / "pom.xml",
+            _pom(
+                _parent_block(group="${unknown}") + "<artifactId>app</artifactId>",
+                _managed(_bom("bom", group="${unknown}"), _bom("${unknown}"))
+                + f"<dependencies>{_dependency('lib', version)}</dependencies>",
+            ),
+        )
+        assert self._versions(tmp_path) == [version]
+        assert respx.calls.call_count == 0

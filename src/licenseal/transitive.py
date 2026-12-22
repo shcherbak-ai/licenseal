@@ -1667,6 +1667,8 @@ def _accumulate_parent_properties(
         if not (current.parent_group_id and current.parent_artifact_id):
             break
         parent_coord = f"{current.parent_group_id}:{current.parent_artifact_id}"
+        if "${" in parent_coord:
+            break
         parent_pom: _PomData | None
         if parent_coord in workspace_local_poms:
             parent_pom = _read_local_pom(workspace_local_poms[parent_coord])
@@ -1743,7 +1745,7 @@ def _iter_bom_imports(
     """Yield each ``(group, artifact, version)`` BOM-import in ``pom``.
 
     Filters out import entries whose coordinates won't resolve (empty
-    fields or unresolved ``${…}`` versions). The caller is expected to
+    fields or an unresolved ``${…}``). The caller is expected to
     fetch each BOM POM and search ITS ``<dependencyManagement>`` for
     managed versions. BOMs-of-BOMs are followed recursively up to
     :data:`_MAX_BOM_DEPTH` to bound network traffic; most ecosystem
@@ -1760,7 +1762,7 @@ def _iter_bom_imports(
         bg = _expand_properties(managed.group_id, props)
         ba = _expand_properties(managed.artifact_id, props)
         bv = _expand_properties(managed.version, props)
-        if bg and ba and bv and "${" not in bv:
+        if bg and ba and bv and "${" not in bg + ba + bv:
             yield (bg, ba, bv)
 
 
@@ -1789,6 +1791,7 @@ def _search_bom_chain(
     client: httpx.Client,
     fetcher: Fetcher,
     depth_remaining: int,
+    searched: dict[str, int],
     inherited_props: dict[str, str] | None = None,
 ) -> str:
     """Search ``pom``'s DM (and its full BOM-import chain) for ``coord``.
@@ -1807,6 +1810,11 @@ def _search_bom_chain(
     the BOM gets its OWN inherited_props computed via
     :func:`_accumulate_parent_properties` — BOMs do not inherit from
     their importer's context (per Maven's import-scope semantics).
+
+    ``searched`` holds the BOMs that this lookup has been through without a
+    result, each with the depth that was left below it. One is searched
+    again only when more is left this time: BOMs that import one another
+    several times would otherwise be read once per path between them.
     """
     version, has_bom = _search_dm_for_coord(pom, coord, inherited_props=inherited_props)
     if version:
@@ -1815,6 +1823,10 @@ def _search_bom_chain(
         return ""
     for bg, ba, bv in _iter_bom_imports(pom, inherited_props=inherited_props):
         bom_coord = f"{bg}:{ba}"
+        bom_key = bom_coord if bom_coord in workspace_local_poms else f"{bom_coord}:{bv}"
+        if searched.get(bom_key, 0) >= depth_remaining:
+            continue
+        searched[bom_key] = depth_remaining
         if bom_coord in workspace_local_poms:
             bom_pom = _read_local_pom(workspace_local_poms[bom_coord])
         else:
@@ -1838,6 +1850,7 @@ def _search_bom_chain(
             client,
             fetcher,
             depth_remaining - 1,
+            searched,
             inherited_props=bom_inherited,
         )
         if nested:
@@ -1935,6 +1948,7 @@ def _resolve_managed_version(
     # own properties first, then L's parent's, etc.). The per-level walk
     # is cheap because the registry cache dedupes POM fetches across
     # iterations and the workspace-local read is just a file open.
+    searched: dict[str, int] = {}
     for _ in range(_MAX_PARENT_DEPTH + 1):
         inherited = _accumulate_parent_properties(
             current,
@@ -1949,6 +1963,7 @@ def _resolve_managed_version(
             client,
             fetcher,
             _MAX_BOM_DEPTH,
+            searched,
             inherited_props=inherited,
         )
         if version:
@@ -1977,7 +1992,7 @@ def _resolve_managed_version(
         # expression can resolve when ``${revision}`` is defined in a
         # higher ancestor (the CI-friendly versioning pattern).
         parent_version = _expand_properties(current.parent_version, inherited)
-        if "${" in parent_version:
+        if "${" in parent_coord + parent_version:
             return ""
         parent_pom = _fetch_pom(
             current.parent_group_id,
