@@ -1482,6 +1482,25 @@ class TestDetectProjectLicensePomXml:
         )
         assert detect_project_license_pom_xml(tmp_path / "pom.xml") == "Apache-2.0 AND MIT"
 
+    @pytest.mark.parametrize(
+        ("url", "declared"),
+        [
+            (
+                "https://www.gnu.org/licenses/gpl-3.0.txt",
+                "https://www.gnu.org/licenses/gpl-3.0.txt",
+            ),
+            ("https://www.gnu.org/licenses/lgpl-3.0.txt", "GNU General Public License"),
+            ("https://www.gnu.org/licenses/gpl.html", "GNU General Public License"),
+        ],
+    )
+    def test_name_of_a_family_takes_the_version_of_its_url(self, tmp_path, url, declared):
+        _write_pom(
+            tmp_path / "pom.xml",
+            "<project><licenses><license><name>GNU General Public License</name>"
+            f"<url>{url}</url></license></licenses></project>",
+        )
+        assert detect_project_license_pom_xml(tmp_path / "pom.xml") == declared
+
     def test_pom_without_licenses_returns_empty(self, tmp_path):
         _write_pom(
             tmp_path / "pom.xml",

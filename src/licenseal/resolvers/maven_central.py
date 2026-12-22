@@ -48,9 +48,9 @@ from licenseal.analysis.spdx import (
     and_join_licenses,
     conjoin_licenses,
     declares_unlisted_license,
-    names_family_of,
     normalize_license,
     spdx_from_license_url,
+    versions_stated_beside,
 )
 from licenseal.discovery.java.build_gradle import _BUILD_GRADLE_NAMES
 from licenseal.discovery.java.pom_xml import (
@@ -516,14 +516,14 @@ def resolve_maven_central_license(
         #
         # A name that declares a license licenseal does not know
         # (``Commercial License``, ``Apache 2.0 with Commons Clause``) is the
-        # declaration. Neither the URL nor deps.dev replaces it: the page or
-        # file they read may be that of the very license the name restricts.
-        # A missing name, a placeholder (``non-standard``), a pointer to a
-        # bundled file and a whole license text declare nothing, and are
-        # still answered by the URL.
+        # declaration, however long it is. Neither the URL nor deps.dev
+        # replaces it: the page or file they read may be that of the very
+        # license the name restricts. A missing name, a placeholder
+        # (``non-standard``) and a pointer to a bundled file declare nothing,
+        # and are still answered by the URL.
         #
         # A name that is only that of a license family (``Eclipse Public
-        # License``) leaves its version open, and a URL of a license of that
+        # License``) leaves its version open, and a URL of a version of that
         # family states it.
         #
         # A ``<name>`` that is a comma- or slash-separated list does not
@@ -540,12 +540,12 @@ def resolve_maven_central_license(
             from_url = spdx_from_license_url(url)
             unlisted = declares_unlisted_license(name)
             if from_url and (
-                names_family_of(name, from_url)
+                versions_stated_beside(name, [from_url])
                 or (primary in ("UNKNOWN", "Proprietary") and not unlisted)
             ):
-                primary = all_apply = normalize_license(from_url)
+                primary = all_apply = from_url
             else:
-                declared = declared or unlisted
+                declared = declared or unlisted or primary not in ("UNKNOWN", "Proprietary")
             normalized_parts.append(primary)
             all_apply_parts.append(all_apply)
         raw = _license_string_from_pom(licenses)

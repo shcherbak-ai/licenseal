@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 import respx
 
 from licenseal.analysis.risk import classify_risk
 from licenseal.analysis.spdx import normalize_license
 from licenseal.models import Dependency, Ecosystem, RiskLevel
-from licenseal.resolvers.pypi import _is_junk_license, resolve_python_license
+from licenseal.resolvers.pypi import _is_license_text, resolve_python_license
 
 
 class TestCompoundSpdxRisk:
@@ -185,32 +186,35 @@ class TestSpdxNormalizerCompound:
         assert normalize_license("some random words here") == "UNKNOWN"
 
 
-class TestJunkLicenseDetection:
-    def test_copyright_notice(self):
-        assert _is_junk_license("Copyright (c) 2001 Enthought") is True
+class TestLicenseTextDetection:
+    """What of the legacy license field is the text of a license, and states none."""
 
-    def test_multiline_text(self):
-        assert _is_junk_license("MIT License\nSome text") is True
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "Permission is hereby granted, free of charge, to any person.\n" * 20,
+            "Permission is hereby granted, free of charge, to any person. " * 20,
+            "Permission to use this software is hereby granted.\n" * 7,
+        ],
+    )
+    def test_long_value_is_a_text(self, value):
+        assert _is_license_text(value) is True
 
-    def test_all_rights_reserved(self):
-        assert _is_junk_license("All Rights Reserved") is True
-
-    def test_permission_text(self):
-        assert _is_junk_license("Permission is hereby granted, free of charge") is True
-
-    def test_normal_license_not_junk(self):
-        assert _is_junk_license("MIT") is False
-        assert _is_junk_license("Apache-2.0") is False
-        assert _is_junk_license("GPL-3.0-only") is False
-
-    def test_proprietary_declaration_beside_a_notice_is_not_junk(self):
-        assert _is_junk_license("Proprietary - All Rights Reserved") is False
-        assert _is_junk_license("Copyright 2024 Acme. Commercial license.") is False
-
-    def test_text_that_only_mentions_the_word_is_still_junk(self):
-        # Several lines, or longer than a declared value.
-        assert _is_junk_license("Proprietary software.\nAll rights reserved.") is True
-        assert _is_junk_license("Copyright (c) Acme. " + "Proprietary terms apply. " * 5) is True
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "MIT",
+            "Copyright (c) 2001 Example",
+            "MIT License\nSome text",
+            "Proprietary software.\nAll rights reserved.",
+            # One sentence of terms is a statement, whatever its length.
+            "Apache License 2.0 with these additional terms: " + "no resale, " * 40,
+            # So are the lines of a short one.
+            "MIT\n\n\n\n\n\nnon-commercial use only",
+        ],
+    )
+    def test_short_value_is_a_statement(self, value):
+        assert _is_license_text(value) is False
 
 
 class TestPEP639Resolution:
@@ -446,7 +450,6 @@ class TestAdditionalPermissiveLicenses:
         assert normalize_license("ZPL-2.0") == "ZPL-2.0"
         assert normalize_license("ZPL 2.1") == "ZPL-2.1"
         assert normalize_license("ZPL 2.0") == "ZPL-2.0"
-        assert normalize_license("Zope Public License") == "ZPL-2.1"
         assert classify_risk("ZPL-2.1") == RiskLevel.PERMISSIVE
         assert classify_risk("ZPL-2.0") == RiskLevel.PERMISSIVE
         assert classify_risk("ZPL-1.1") == RiskLevel.PERMISSIVE
@@ -501,7 +504,7 @@ class TestAdditionalPermissiveLicenses:
     def test_fourth_wave_real_world_variants_normalize(self):
         # Variants surfaced by a deeper-coverage scan after URL caching made
         # previously-unnormalized prose visible. Apache/BSD/GPL/LGPL/MPL/ISC/PSF
-        # bare and abbreviated forms.
+        # abbreviated forms.
         assert normalize_license("Apache2.0") == "Apache-2.0"
         assert normalize_license("Apache 2 License") == "Apache-2.0"
         assert normalize_license("ASL") == "Apache-2.0"
@@ -515,9 +518,7 @@ class TestAdditionalPermissiveLicenses:
         assert normalize_license("BSD License (3-Clause)") == "BSD-3-Clause"
         assert normalize_license("newBSD") == "BSD-3-Clause"
 
-        # GPL bare forms — conservative default to current (3.0-only).
-        assert normalize_license("GNU GPL") == "GPL-3.0-only"
-        assert normalize_license("GNU General Public License") == "GPL-3.0-only"
+        # GPL forms.
         assert normalize_license("GNU General Public License Version 3") == "GPL-3.0-only"
         assert normalize_license("GNU General Public License v3.0") == "GPL-3.0-only"
         assert normalize_license("GPL V3.0") == "GPL-3.0-only"
@@ -529,7 +530,7 @@ class TestAdditionalPermissiveLicenses:
         assert normalize_license("GPL-3.0+") == "GPL-3.0-or-later"
         assert normalize_license("GNU GPLv3+") == "GPL-3.0-or-later"
 
-        # LGPL bare and or-later forms.
+        # LGPL forms.
         assert normalize_license("LGPL 2.1") == "LGPL-2.1-only"
         assert normalize_license("LGPL v2.1") == "LGPL-2.1-only"
         assert normalize_license("LGPL-2.1+") == "LGPL-2.1-or-later"
@@ -537,8 +538,7 @@ class TestAdditionalPermissiveLicenses:
         assert normalize_license("LGPLv2.1+") == "LGPL-2.1-or-later"
         assert normalize_license("LGPL-3.0-or-newer") == "LGPL-3.0-or-later"
 
-        # Mozilla — bare and v2.0 forms.
-        assert normalize_license("Mozilla Public License") == "MPL-2.0"
+        # Mozilla v2.0 form.
         assert normalize_license("Mozilla Public License v2.0") == "MPL-2.0"
 
         # ISC abbreviation.
@@ -568,10 +568,8 @@ class TestAdditionalPermissiveLicenses:
         assert normalize_license("FreeBSD") == "BSD-2-Clause"
         assert normalize_license("BSD2") == "BSD-2-Clause"
         assert normalize_license("GNU Lesser General Public License v3") == "LGPL-3.0-only"
-        assert normalize_license("GNU LGPL") == "LGPL-3.0-only"
         assert normalize_license("MPLv2.0") == "MPL-2.0"
         assert normalize_license("MPL v2") == "MPL-2.0"
-        assert normalize_license("Artistic License") == "Artistic-2.0"
 
     def test_ncsa_normalizes_and_is_permissive(self):
         assert normalize_license("NCSA") == "NCSA"
@@ -662,10 +660,11 @@ class TestAdditionalPermissiveLicenses:
         # `"Apache License, Version 2.0"` is in the alias map so it's caught
         # by the direct lookup before the comma-split branch runs.
         assert normalize_license("Apache License, Version 2.0") == "Apache-2.0"
-        # `"MIT, see LICENSE for details"` — second part is meaningless,
-        # so the comma-split is suppressed and the whole thing stays as-is
-        # (and ultimately classifies as UNKNOWN).
-        assert classify_risk(normalize_license("MIT, see LICENSE for details")) == RiskLevel.UNKNOWN
+        # `"MIT, see AUTHORS for details"` — nothing says what the second part
+        # is, so the comma-split is suppressed and the whole thing is UNKNOWN.
+        assert normalize_license("MIT, see AUTHORS for details") == "UNKNOWN"
+        # A pointer to the license file states nothing: no list is left.
+        assert normalize_license("MIT, see LICENSE for details") == "MIT"
 
     def test_bzip2_postgresql_openssl_are_permissive(self):
         # SPDX IDs for the bzip2 license,
@@ -694,20 +693,23 @@ class TestAdditionalPermissiveLicenses:
         assert normalize_license(expr) == "MIT OR zlib-acknowledgement"
         assert classify_risk(expr) == RiskLevel.PERMISSIVE
 
-    def test_generic_lgpl_classifier_normalizes_conservatively(self):
-        # Some older PyPI packages use the version-less LGPL classifier.
-        # Map to LGPL-3.0-only (still weak copyleft, no risk change).
-        result = normalize_license(
-            "License :: OSI Approved :: GNU Library or Lesser General Public License (LGPL)"
-        )
-        assert result == "LGPL-3.0-only"
-        assert classify_risk(result) == RiskLevel.WEAK_COPYLEFT
-
-    def test_generic_gpl_classifier_normalizes_conservatively(self):
-        # Version-less GPL classifier maps to GPL-3.0-only (most restrictive).
-        result = normalize_license("License :: OSI Approved :: GNU General Public License (GPL)")
-        assert result == "GPL-3.0-only"
-        assert classify_risk(result) == RiskLevel.STRONG_COPYLEFT
+    @pytest.mark.parametrize(
+        ("classifier", "family", "risk"),
+        [
+            (
+                "GNU Library or Lesser General Public License (LGPL)",
+                "LGPL",
+                RiskLevel.WEAK_COPYLEFT,
+            ),
+            ("GNU General Public License (GPL)", "GPL", RiskLevel.STRONG_COPYLEFT),
+            ("Zope Public License", "ZPL", RiskLevel.UNKNOWN),
+            ("Artistic License", "Artistic", RiskLevel.UNKNOWN),
+        ],
+    )
+    def test_classifier_without_a_version_is_the_family(self, classifier, family, risk):
+        # Older PyPI packages use these. No version is assumed of them.
+        result = normalize_license(f"License :: OSI Approved :: {classifier}")
+        assert (result, classify_risk(result)) == (family, risk)
 
     def test_psfl_abbreviation_normalizes(self):
         assert normalize_license("PSFL") == "PSF-2.0"

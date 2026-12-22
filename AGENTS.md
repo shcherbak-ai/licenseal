@@ -109,9 +109,10 @@ The ecosystem pages (`docs/ecosystems/<ecosystem>.md`) are the specification for
 **Licenses.**
 
 - `LicenseInfo.license_id` is the detected license and `reviewed_license_id` a reviewed override. The `effective_license_id` property returns the override when set, otherwise the detected one. Compatibility analysis and reports use the effective license, and reports show both.
-- When a source lists several licenses without defining the list (a RubyGems / Hex `licenses` array, several PyPI license classifiers, a comma- or slash-separated list in one license string), the resolver also sets `all_apply_license_id` (`analysis.spdx.read_license_array` for an array, `all_apply_reading` for a list inside one string). `compatibility._check_compat` judges both readings and reports UNKNOWN when the verdicts differ.
+- When a source lists several licenses without defining the list (a RubyGems / Hex `licenses` array, several PyPI license classifiers, a comma-, semicolon-, or slash-separated list in one license string), the resolver also sets `all_apply_license_id` (`analysis.spdx.read_license_array` for an array, `all_apply_reading` for a list inside one string). `compatibility._check_compat` judges both readings and reports UNKNOWN when the verdicts differ.
 - A source that defines its separator says so in the call (a Cargo license passes `slash_is_choice=True`).
 - A declared value that states a license licenseal does not know is never replaced by a second source (a classifier, a license URL, a scan): a resolver asks `analysis.spdx.declares_unlisted_license` before it reads one.
+- A license family whose version nothing states is its abbreviation (`GPL`), never its newest version; only a bare `Apache License` is `Apache-2.0`. `analysis.spdx.versions_stated_beside` is the one rule that completes it, from a second structured source.
 
 **Rows.**
 
@@ -207,11 +208,11 @@ A direct dependency must resolve to one version in both modes: the registry walk
 - An `OR` in the project license, at any level, is judged against the strictest of its arms, and an arm that does not classify counts as a `Proprietary` arm.
 - A `Proprietary` license on a *dependency* is always flagged for manual review, whatever the project license: `compatibility._check_compat` short-circuits before the matrix, because custom commercial terms cannot be auto-classified.
 
-**PyPI license fallback.** When the per-version endpoint (`/pypi/{name}/{version}/json`) carries no license in `License-Expression`, the legacy `license` field, or the classifiers, `resolve_python_license` reads the release's PEP 658 `.metadata` sidecar (`fetch_pep658_metadata` in `resolvers/http.py`).
+**PyPI license fallback.** When the per-version endpoint (`/pypi/{name}/{version}/json`) carries no license, or only a family without a version, in `License-Expression`, the legacy `license` field, or the classifiers, `resolve_python_license` reads the release's PEP 658 `.metadata` sidecar (`fetch_pep658_metadata` in `resolvers/http.py`).
 
 - The sidecar is the selected release's own metadata, so it is read before the project-level endpoint (`/pypi/{name}/json`, which describes the latest release).
 - A license borrowed from the project-level endpoint is marked `license_estimated`.
-- The fallback reads `License-Expression:` first, then a short single-line legacy `License:` value (guarded by length and the `_is_junk_license` prose-marker filter). A legacy `License:` value with any continuation line is rejected whole, so the first line of a license text never becomes the identifier: callers of `_parse_pep658_headers` must judge the whole folded value, never its first line.
+- The fallback reads `License-Expression:` first, then the legacy `License:` value, unless `_is_license_text` says that it is a license text. The first line of such a text must never become the identifier: callers of `_parse_pep658_headers` must judge the whole folded value, never its first line.
 - `_trim_pypi` must keep the wheel URL (it flattens it into a `wheel_url` key), or the fallback fails on the cached path.
 - A release that PyPI answers 404 for (`RegistryCache.not_found`: a build from another index, a `+local` version), pinned or selected by a range, is reported at that version with the license of a stand-in release, marked `license_estimated`. Any other failed lookup borrows nothing from another release, and `resolved_version` is never a stand-in's version.
 

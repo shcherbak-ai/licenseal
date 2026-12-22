@@ -80,7 +80,9 @@ class TestOperandThatIsNotALicense:
             ("GPL-4", "GPL-4"),
             ("GPL-Custom", "GPL-Custom"),
             ("MIT-NonCommercial", "MIT-NonCommercial"),
-            ("mit-license", "mit-license"),
+            # A license family, without the version the reviewer has to confirm.
+            ("GPL", "GPL"),
+            ("GNU Lesser General Public License", "LGPL"),
             # A ``DocumentRef-`` qualifies a ``LicenseRef-``, and nothing else.
             ("DocumentRef-vendor-sbom:MTI", "DocumentRef-vendor-sbom:MTI"),
             ("DocumentRef-vendor-sbom:MIT", "DocumentRef-vendor-sbom:MIT"),

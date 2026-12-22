@@ -702,13 +702,15 @@ class TestPyPILicenseClassifiers:
 
 _APACHE_URL = "https://www.apache.org/licenses/LICENSE-2.0"
 
-# A license text on one line, longer than any declared value, that says
-# "commercial" in passing.
-_LICENSE_TEXT = (
-    "Permission to use, modify and distribute this software for any purpose, commercial or "
-    "non-commercial, with or without fee, is granted provided that this notice is kept in "
-    "every copy."
-)
+# A license text that says "commercial" in passing.
+_LICENSE_TEXT = """\
+Permission to use, modify and distribute this software for any
+purpose, commercial or non-commercial, with or without fee, is
+granted provided that this notice is kept in every copy.
+
+The software is provided as it is, and its author disclaims all
+warranties, implied warranties of merchantability and fitness
+included. In no event is the author liable for any damages."""
 
 # A declared value and the license it is reported as.
 _PROPRIETARY_DECLARATIONS = [
@@ -752,21 +754,6 @@ class TestDeclaredProprietaryLicense:
         assert dep["verdict"] == "unknown"
 
     @pytest.mark.parametrize(
-        "text",
-        [
-            pytest.param(_LICENSE_TEXT, id="one-line"),
-            pytest.param("Commercial use is permitted.\nSee the terms below.", id="several-lines"),
-        ],
-    )
-    @respx.mock
-    def test_pypi_license_text_still_resolves_from_its_classifier(self, tmp_path, text):
-        _pypi_project(tmp_path)
-        _mock_pypi({"license": text, "classifiers": [_MIT_CLASSIFIER]})
-        exit_code, dep = _check(tmp_path)
-        assert exit_code == 0
-        assert (dep["license"], dep["verdict"]) == ("MIT", "compatible")
-
-    @pytest.mark.parametrize(
         "declared",
         [
             "Proprietary - All rights reserved",
@@ -777,9 +764,8 @@ class TestDeclaredProprietaryLicense:
     )
     @respx.mock
     def test_pypi_declaration_beside_a_notice_is_not_discarded_as_text(self, tmp_path, declared):
-        # A copyright notice or "all rights reserved" marks license text,
-        # which is discarded. A declared value that carries one is still the
-        # declaration.
+        # A copyright notice alone states no license. A declared value that
+        # carries one is still the declaration.
         _pypi_project(tmp_path)
         _mock_pypi({"license": declared, "classifiers": [_MIT_CLASSIFIER]})
         exit_code, dep = _check(tmp_path)
@@ -792,15 +778,14 @@ class TestDeclaredProprietaryLicense:
         [
             pytest.param("All rights reserved", id="notice-alone"),
             pytest.param("Copyright (c) 2024 Acme", id="copyright-alone"),
-            pytest.param("Proprietary software.\nAll rights reserved.", id="several-lines"),
-            pytest.param(
-                "Copyright (c) 2024 Acme. " + _LICENSE_TEXT + " Not for proprietary use.",
-                id="long-text",
-            ),
+            pytest.param("(c) 2024 Acme\nAll rights reserved.", id="notice-on-two-lines"),
+            pytest.param(_LICENSE_TEXT, id="text"),
+            pytest.param("Copyright (c) 2024 Acme\n\n" + _LICENSE_TEXT, id="notice-and-text"),
+            pytest.param(" ".join(_LICENSE_TEXT.split()) * 3, id="long-text-on-one-line"),
         ],
     )
     @respx.mock
-    def test_pypi_notice_or_text_is_still_discarded(self, tmp_path, text):
+    def test_pypi_notice_or_text_declares_nothing(self, tmp_path, text):
         _pypi_project(tmp_path)
         _mock_pypi({"license": text, "classifiers": [_MIT_CLASSIFIER]})
         exit_code, dep = _check(tmp_path)
@@ -870,8 +855,9 @@ class TestDeclaredProprietaryLicense:
             "non-standard",
             "N/A",
             "see LICENSE.txt",
-            # Neither does a license text.
-            _LICENSE_TEXT,
+            "See the LICENSE file for details.",
+            # Neither does a copyright notice.
+            "Copyright (c) 2024 Acme",
         ],
     )
     @respx.mock
@@ -933,7 +919,7 @@ class TestDeclaredProprietaryLicense:
         assert (dep["license"], dep["license_raw"]) == ("UNKNOWN", "MIT (non-commercial use only)")
 
     @pytest.mark.parametrize("url", [_APACHE_URL, ""])
-    @pytest.mark.parametrize("declared", _UNREADABLE_DECLARATIONS)
+    @pytest.mark.parametrize("declared", [*_UNREADABLE_DECLARATIONS, _LICENSE_TEXT])
     @respx.mock
     def test_pom_name_that_names_no_known_license_is_not_overruled(self, tmp_path, declared, url):
         # Neither by the entry's URL nor by a scan of the license file.
@@ -981,33 +967,43 @@ class TestDeclaredProprietaryLicense:
         assert (dep["license"], dep["license_raw"]) == (license_id, name)
 
     @pytest.mark.parametrize(
-        ("name", "url"),
+        ("name", "url", "license_id"),
         [
             # A license of another family.
-            ("Eclipse Public License", _APACHE_URL),
-            ("Eclipse Public License", "https://www.gnu.org/licenses/gpl-2.0.html"),
+            ("Eclipse Public License", _APACHE_URL, "EPL"),
+            ("Eclipse Public License", "https://opensource.org/licenses/MPL-1.1", "EPL"),
             # A page that names no license.
-            ("Eclipse Public License", "https://example.com/epl-v10.html"),
-            ("Eclipse Public License", ""),
+            ("Eclipse Public License", "https://example.com/epl-v10.html", "EPL"),
+            ("Eclipse Public License", "", "EPL"),
             # A name that says more than the family.
             (
                 "Eclipse Public License, academic use only",
                 "https://www.eclipse.org/legal/epl-v10.html",
+                "UNKNOWN",
             ),
             (
                 "Eclipse Public License (house terms)",
                 "https://www.eclipse.org/legal/epl-v10.html",
+                "UNKNOWN",
             ),
-            ("Eclipse Public License 7.0", "https://www.eclipse.org/legal/epl-v10.html"),
+            (
+                "Eclipse Public License 7.0",
+                "https://www.eclipse.org/legal/epl-v10.html",
+                "UNKNOWN",
+            ),
         ],
     )
     @respx.mock
-    def test_pom_name_takes_no_version_from_any_other_url(self, tmp_path, name, url):
+    def test_pom_name_takes_no_version_from_any_other_url(self, tmp_path, name, url, license_id):
         _maven_project(tmp_path, "MIT")
         _mock_maven_pom(name, url=url)
+        respx.get(
+            "https://api.deps.dev/v3/systems/MAVEN/packages/com.example%3Adep/versions/1.0.0"
+        ).mock(return_value=httpx.Response(404))
         exit_code, dep = _check(tmp_path)
         assert exit_code == 1
-        assert (dep["license"], dep["license_raw"]) == ("UNKNOWN", name)
+        assert (dep["license"], dep["license_raw"]) == (license_id, name)
+        assert dep["verdict"] != "compatible"
 
     @pytest.mark.parametrize("url", ["", "https://example.com/license.html"])
     @pytest.mark.parametrize(
@@ -1088,6 +1084,367 @@ class TestDeclaredProprietaryLicense:
         exit_code, dep = _check(tmp_path)
         assert exit_code == 1
         assert (dep["license"], dep["license_raw"]) == ("Proprietary", "Commercial License")
+
+
+_DEPS_DEV_MAVEN = "https://api.deps.dev/v3/systems/MAVEN/packages/com.example%3Adep/versions/1.0.0"
+_DEPS_DEV_NUGET = "https://api.deps.dev/v3/systems/NUGET/packages/Dep/versions/1.0.0"
+
+
+def _nuget_project(tmp_path, project_license: str = "MIT") -> None:
+    _declare_project_license(tmp_path, project_license)
+    (tmp_path / "app.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
+        '<PackageReference Include="Dep" Version="1.0.0" />'
+        "</ItemGroup></Project>"
+    )
+
+
+def _mock_nuspec(expression: str = "", url: str = "") -> None:
+    license_xml = f'<license type="expression">{expression}</license>' if expression else ""
+    url_xml = f"<licenseUrl>{url}</licenseUrl>" if url else ""
+    respx.get("https://api.nuget.org/v3-flatcontainer/dep/1.0.0/dep.nuspec").mock(
+        return_value=httpx.Response(
+            200,
+            text=(f"<package><metadata><id>Dep</id>{license_xml}{url_xml}</metadata></package>"),
+        )
+    )
+
+
+class TestLicenseUrlVersion:
+    """A license URL supplies the version it states, and none when it states none."""
+
+    @pytest.mark.parametrize("name", ["GNU Lesser General Public License", "LGPL", "GNU LGPL", ""])
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://www.gnu.org/copyleft/lesser.html",
+            "https://www.gnu.org/licenses/lgpl.html",
+            "https://www.gnu.org/licenses/lgpl.txt",
+        ],
+    )
+    @respx.mock
+    def test_page_of_the_current_version_states_none(self, tmp_path, name, url):
+        # The page has shown LGPL-2.1 and LGPL-3.0, and only one of the two is
+        # compatible with the project.
+        _maven_project(tmp_path, "GPL-2.0-only")
+        _mock_maven_pom(name, url=url)
+        respx.get(_DEPS_DEV_MAVEN).mock(return_value=httpx.Response(404))
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["verdict"]) == ("LGPL", "unknown")
+        assert "its metadata does not say which version" in dep["reason"]
+
+    @pytest.mark.parametrize(
+        ("name", "url", "license_id"),
+        [
+            (
+                "GNU General Public License",
+                "http://www.gnu.org/licenses/old-licenses/gpl-2.0.html",
+                "GPL-2.0-only",
+            ),
+            (
+                "GNU General Public License",
+                "https://www.gnu.org/licenses/old-licenses/gpl-2.0.en.html",
+                "GPL-2.0-only",
+            ),
+            ("GPL", "https://opensource.org/licenses/GPL-2.0", "GPL-2.0-only"),
+            ("GPL", "https://opensource.org/license/gpl-2-0", "GPL-2.0-only"),
+            ("GPL", "http://www.opensource.org/licenses/gpl-2.0.php", "GPL-2.0-only"),
+            ("Mozilla Public License", "http://www.mozilla.org/MPL/MPL-1.1.html", "MPL-1.1"),
+            ("Mozilla Public License", "https://www.mozilla.org/en-US/MPL/1.1/", "MPL-1.1"),
+        ],
+    )
+    @respx.mock
+    def test_version_in_the_address_completes_the_name(self, tmp_path, name, url, license_id):
+        _maven_project(tmp_path, "GPL-3.0-only")
+        _mock_maven_pom(name, url=url)
+        exit_code, dep = _check(tmp_path, "--no-strict")
+        assert exit_code == 1
+        assert (dep["license"], dep["verdict"]) == (license_id, "incompatible")
+
+    @pytest.mark.parametrize(
+        ("url", "license_id", "verdict"),
+        [
+            (
+                "http://www.gnu.org/licenses/old-licenses/lgpl-2.1.en.html",
+                "LGPL-2.1-only",
+                "compatible",
+            ),
+            ("https://opensource.org/licenses/LGPL-3.0", "LGPL-3.0-only", "incompatible"),
+            ("https://www.gnu.org/licenses/lgpl.html", "LGPL", "unknown"),
+        ],
+    )
+    @respx.mock
+    def test_nuget_license_url_is_read_by_the_same_table(self, tmp_path, url, license_id, verdict):
+        _nuget_project(tmp_path, "GPL-2.0-only")
+        _mock_nuspec(url=url)
+        _, dep = _check(tmp_path)
+        assert (dep["license"], dep["verdict"]) == (license_id, verdict)
+
+
+_GPL2_CLASSIFIER = "License :: OSI Approved :: GNU General Public License v2 (GPLv2)"
+_GPL_CLASSIFIER = "License :: OSI Approved :: GNU General Public License (GPL)"
+_ZPL_CLASSIFIER = "License :: OSI Approved :: Zope Public License"
+
+
+class TestLicenseFamilyWithoutAVersion:
+    """A license that is only the name of a family takes its version from
+    another source of the same family, and from nowhere else."""
+
+    @pytest.mark.parametrize(
+        ("info", "license_id", "raw"),
+        [
+            ({"license": "GPL", "classifiers": [_GPL2_CLASSIFIER]}, "GPL-2.0-only", None),
+            (
+                {"license": "GNU GPL", "classifiers": [_MIT_CLASSIFIER, _GPL2_CLASSIFIER]},
+                "GPL-2.0-only",
+                None,
+            ),
+            ({"classifiers": [_GPL_CLASSIFIER, _GPL2_CLASSIFIER]}, "GPL-2.0-only", None),
+            (
+                {"license_expression": "GPL-2.0-only", "classifiers": [_GPL_CLASSIFIER]},
+                "GPL-2.0-only",
+                "GPL-2.0-only",
+            ),
+            ({"license": "GPLv2", "classifiers": [_GPL_CLASSIFIER]}, "GPL-2.0-only", "GPLv2"),
+        ],
+    )
+    @respx.mock
+    def test_pypi_version_comes_from_the_source_that_states_it(
+        self, tmp_path, info, license_id, raw
+    ):
+        _pypi_project(tmp_path, "GPL-3.0-only")
+        _mock_pypi(info)
+        exit_code, dep = _check(tmp_path, "--no-strict")
+        assert exit_code == 1
+        assert (dep["license"], dep["verdict"]) == (license_id, "incompatible")
+        if raw:
+            assert dep["license_raw"] == raw
+        else:
+            assert _GPL2_CLASSIFIER in dep["license_raw"]
+
+    @pytest.mark.parametrize(
+        ("info", "license_id"),
+        [
+            ({"license": "GPL"}, "GPL"),
+            ({"license": "GPL", "classifiers": [_GPL_CLASSIFIER]}, "GPL"),
+            ({"license": "GPL", "classifiers": [_MIT_CLASSIFIER]}, "GPL"),
+            ({"classifiers": [_GPL_CLASSIFIER]}, "GPL"),
+            ({"license": "Mozilla Public License"}, "MPL"),
+            ({"classifiers": [_ZPL_CLASSIFIER]}, "ZPL"),
+        ],
+    )
+    @respx.mock
+    def test_pypi_family_alone_is_unknown(self, tmp_path, info, license_id):
+        _pypi_project(tmp_path, "GPL-3.0-only")
+        _mock_pypi(info)
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["verdict"]) == (license_id, "unknown")
+        assert (
+            f"dep uses {license_id}, and its metadata does not say which version" in dep["reason"]
+        )
+
+    @respx.mock
+    def test_family_whose_every_version_is_a_violation_is_one(self, tmp_path):
+        _pypi_project(tmp_path, "MIT")
+        _mock_pypi({"license": "GPL"})
+        exit_code, dep = _check(tmp_path, "--no-strict")
+        assert exit_code == 1
+        assert (dep["license"], dep["verdict"]) == ("GPL", "incompatible")
+
+    @respx.mock
+    def test_pypi_wheel_metadata_states_the_version(self, tmp_path):
+        _pypi_project(tmp_path, "GPL-3.0-only")
+        wheel = "https://files.pythonhosted.org/packages/aa/bb/dep-1.0.0-py3-none-any.whl"
+        respx.get("https://pypi.org/pypi/dep/json").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "info": {"version": "1.0.0", "license": "GPL", "requires_dist": []},
+                    "urls": [{"packagetype": "bdist_wheel", "url": wheel}],
+                },
+            )
+        )
+        respx.get(wheel + ".metadata").mock(
+            return_value=httpx.Response(
+                200, text="Metadata-Version: 2.4\nLicense-Expression: GPL-2.0-only\n\n"
+            )
+        )
+        _, dep = _check(tmp_path)
+        assert (dep["license"], dep["verdict"]) == ("GPL-2.0-only", "incompatible")
+
+    @respx.mock
+    def test_nuget_expression_takes_the_version_of_its_url(self, tmp_path):
+        _nuget_project(tmp_path, "GPL-3.0-only")
+        _mock_nuspec("GPL", "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html")
+        _, dep = _check(tmp_path)
+        assert (dep["license"], dep["verdict"]) == ("GPL-2.0-only", "incompatible")
+
+    @pytest.mark.parametrize(
+        ("classifiers", "project_license", "verdict"),
+        [
+            ([_GPL2_CLASSIFIER], "GPL-2.0-only", "compatible"),
+            # Nothing states the version: no license to judge against but the
+            # strictest.
+            ([], "Proprietary", "incompatible"),
+            ([_MIT_CLASSIFIER], "Proprietary", "incompatible"),
+        ],
+    )
+    @respx.mock
+    def test_license_of_the_project_is_completed_the_same_way(
+        self, tmp_path, classifiers, project_license, verdict
+    ):
+        (tmp_path / "pyproject.toml").write_text(
+            '[project]\nname = "app"\nversion = "0.1.0"\nlicense = {text = "GPL"}\n'
+            f'classifiers = {json.dumps(classifiers)}\ndependencies = ["dep"]\n'
+        )
+        _mock_pypi({"license": "GPL-2.0-only"})
+        result = CliRunner().invoke(
+            main, ["check", "--path", str(tmp_path), "--no-transitive", "-f", "json"]
+        )
+        data = json.loads(result.output[result.output.index("{") :])
+        assert data["project_license"] == project_license
+        assert data["dependencies"][0]["verdict"] == verdict
+
+
+class TestDeclaredRestriction:
+    """A restriction beside the name of a known license is part of the
+    declaration, on one line or two, and at any length."""
+
+    _RESTRICTED = (
+        "MIT (non-commercial use only), all rights reserved",
+        "Copyright Acme, non-commercial use only",
+        "Apache License 2.0\nwith Commons Clause",
+        "Apache License 2.0 with Commons Clause License Condition v1.0 "
+        "(selling the software is not permitted, see LICENSE)",
+    )
+
+    @pytest.mark.parametrize("declared", _RESTRICTED)
+    @respx.mock
+    def test_pypi_classifier_does_not_replace_it(self, tmp_path, declared):
+        _pypi_project(tmp_path)
+        _mock_pypi({"license": declared, "classifiers": [_MIT_CLASSIFIER]})
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["license_raw"]) == ("UNKNOWN", declared)
+        assert dep["verdict"] == "unknown"
+
+    @pytest.mark.parametrize("declared", _RESTRICTED)
+    @respx.mock
+    def test_pom_url_does_not_replace_it(self, tmp_path, declared):
+        _maven_project(tmp_path, "MIT")
+        _mock_maven_pom(declared, url=_APACHE_URL)
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["verdict"]) == ("UNKNOWN", "unknown")
+
+    @respx.mock
+    def test_copyleft_named_beside_a_restriction_is_a_violation(self, tmp_path):
+        _pypi_project(tmp_path)
+        _mock_pypi({"license": "GPL-3.0-only, no resale", "classifiers": [_MIT_CLASSIFIER]})
+        exit_code, dep = _check(tmp_path, "--no-strict")
+        assert exit_code == 1
+        assert dep["verdict"] == "incompatible"
+
+
+class TestWordingOfAKnownLicense:
+    """Words that state nothing about the license do not hide its name, and a
+    value of nothing else leaves the answer to the next source."""
+
+    @pytest.mark.parametrize(
+        ("declared", "classifier", "license_id"),
+        [
+            ("MIT License (see LICENSE)", _MIT_CLASSIFIER, "MIT"),
+            ("Licensed under the Apache License, Version 2.0", _APACHE_CLASSIFIER, "Apache-2.0"),
+            ('Apache License, Version 2.0 (the "License")', _APACHE_CLASSIFIER, "Apache-2.0"),
+            ("BSD (see LICENSE)", _BSD_CLASSIFIER, "BSD-3-Clause"),
+            ("GPLv3 or later", _GPL3_CLASSIFIER, "GPL-3.0-or-later"),
+        ],
+    )
+    @respx.mock
+    def test_pypi_value_is_the_license_it_names(self, tmp_path, declared, classifier, license_id):
+        _pypi_project(tmp_path, "GPL-3.0-only")
+        _mock_pypi({"license": declared, "classifiers": [classifier]})
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 0
+        assert (dep["license"], dep["license_raw"]) == (license_id, declared)
+
+    @pytest.mark.parametrize(
+        "declared",
+        [
+            "see LICENSE.md for details",
+            "Refer to LICENSE",
+            '{file = "LICENSE"}',
+            "(c) 2020 Example Inc.",
+        ],
+    )
+    @respx.mock
+    def test_pypi_value_that_states_nothing_leaves_it_to_the_classifier(self, tmp_path, declared):
+        _pypi_project(tmp_path)
+        _mock_pypi({"license": declared, "classifiers": [_GPL3_CLASSIFIER]})
+        exit_code, dep = _check(tmp_path, "--no-strict")
+        assert exit_code == 1
+        assert (dep["license"], dep["license_raw"]) == ("GPL-3.0-only", _GPL3_CLASSIFIER)
+
+    @respx.mock
+    def test_later_version_clause_is_not_a_choice_that_passes(self, tmp_path):
+        _pypi_project(tmp_path)
+        _mock_pypi({"license": "GPLv3 or later"})
+        exit_code, dep = _check(tmp_path, "--no-strict")
+        assert exit_code == 1
+        assert (dep["license"], dep["verdict"]) == ("GPL-3.0-or-later", "incompatible")
+
+
+class TestFsfListInAGplProject:
+    """A copyleft license the FSF's list names as GPL-incompatible is a
+    violation in a GPL project, not the warning for two copyleft families."""
+
+    @pytest.mark.parametrize(
+        ("declared", "verdict", "exit_code"),
+        [
+            ("OSL-3.0", "incompatible", 1),
+            ("AGPL-1.0-only", "incompatible", 1),
+            ("LPPL-1.3c", "incompatible", 1),
+            ("EUPL-1.2", "warning", 0),
+        ],
+    )
+    @respx.mock
+    def test_check_exit_code(self, tmp_path, declared, verdict, exit_code):
+        _npm_project(tmp_path, "GPL-3.0-only")
+        _mock_npm(declared)
+        code, dep = _check(tmp_path, "--no-strict")
+        assert (code, dep["license"], dep["verdict"]) == (exit_code, declared, verdict)
+
+
+class TestSpellingOfAnExpression:
+    """An exception identifier in any case, and a choice written in lower
+    case or in a list, come out as the expression they stand for."""
+
+    @respx.mock
+    def test_exception_in_another_case(self, tmp_path):
+        _npm_project(tmp_path)
+        _mock_npm("GPL-2.0-only WITH classpath-exception-2.0")
+        _, dep = _check(tmp_path)
+        assert dep["license"] == "GPL-2.0-only WITH Classpath-exception-2.0"
+        assert (dep["risk"], dep["verdict"]) == ("weak-copyleft", "warning")
+
+    @pytest.mark.parametrize(
+        "declared",
+        [
+            "AGPL-3.0-only OR Commercial",
+            "AGPL-3.0 or commercial",
+            "AGPL-3.0 or proprietary",
+            "AGPL-3.0-only; Proprietary",
+        ],
+    )
+    @respx.mock
+    def test_custom_choice_beside_copyleft(self, tmp_path, declared):
+        _npm_project(tmp_path)
+        _mock_npm(declared)
+        exit_code, dep = _check(tmp_path, "--no-strict")
+        assert exit_code == 1
+        assert dep["verdict"] == "incompatible"
 
 
 class TestDepsDevNonStandardBesideALicense:
@@ -1249,24 +1606,3 @@ class TestUnrecognizedArmOfTheProjectLicense:
         exit_code, dep = _check(tmp_path)
         assert exit_code == 0
         assert dep["verdict"] == "compatible"
-
-
-class TestFsfListInAGplProject:
-    """A copyleft license the FSF's list names as GPL-incompatible is a
-    violation in a GPL project, not the warning for two copyleft families."""
-
-    @pytest.mark.parametrize(
-        ("declared", "verdict", "exit_code"),
-        [
-            ("OSL-3.0", "incompatible", 1),
-            ("AGPL-1.0-only", "incompatible", 1),
-            ("LPPL-1.3c", "incompatible", 1),
-            ("EUPL-1.2", "warning", 0),
-        ],
-    )
-    @respx.mock
-    def test_check_exit_code(self, tmp_path, declared, verdict, exit_code):
-        _npm_project(tmp_path, "GPL-3.0-only")
-        _mock_npm(declared)
-        code, dep = _check(tmp_path, "--no-strict")
-        assert (code, dep["license"], dep["verdict"]) == (exit_code, declared, verdict)

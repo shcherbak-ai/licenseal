@@ -18,9 +18,9 @@ from licenseal.discovery._read import (
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.python import (
     DEV_GROUP_NAMES,
-    classifier_license,
     group_for,
     parse_requirement,
+    project_license,
     requirement_dependency,
     source_table_origin,
     table_spec,
@@ -788,19 +788,16 @@ def _detect_license_in_data(filepath: Path, data: dict) -> str:
 
     # PEP 639: license field can be a string (SPDX) or dict with text/file
     license_val = project.get("license")
-    if isinstance(license_val, str) and license_val:
-        return license_val
     if isinstance(license_val, dict):
-        text = license_val.get("text", "")
-        if isinstance(text, str) and text:
-            return text
-
-    # Fallback: check classifiers
+        license_val = license_val.get("text")
     classifiers = project.get("classifiers")
-    declared = classifier_license(
-        entry
-        for entry in (classifiers if isinstance(classifiers, list) else [])
-        if isinstance(entry, str)
+    declared = project_license(
+        license_val if isinstance(license_val, str) else "",
+        (
+            entry
+            for entry in (classifiers if isinstance(classifiers, list) else [])
+            if isinstance(entry, str)
+        ),
     )
     if declared:
         return declared

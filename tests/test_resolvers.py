@@ -3170,6 +3170,17 @@ class TestNpmLegacyLicensesField:
             pytest.param(["MIT", {"type": "Apache-2.0"}], "Apache-2.0 OR MIT", "", id="strings"),
             pytest.param("ISC", "ISC", "", id="one-string"),
             pytest.param({"type": " ISC "}, "ISC", "", id="one-object"),
+            # A family takes the version its URL states, and no other URL's.
+            pytest.param(
+                [
+                    {"type": "GPL", "url": "http://www.opensource.org/licenses/gpl-2.0.php"},
+                    {"type": "MPL", "url": "https://www.gnu.org/licenses/gpl-2.0.html"},
+                    {"type": "LGPL", "url": 5},
+                ],
+                "GPL-2.0-only OR LGPL OR MPL",
+                "",
+                id="family-and-url",
+            ),
             # An entry that is itself a list keeps the two readings of a list.
             pytest.param(
                 [{"type": "MIT, GPL-3.0-only"}, {"type": "ISC"}],
@@ -3402,10 +3413,8 @@ class TestPep658MetadataFallback:
 
     @respx.mock
     def test_short_legacy_license_with_prose_marker_rejected(self):
-        # A short single-line ``License:`` value can still be prose, not a
-        # clean identifier (e.g., "Copyright 2024 ACME, see LICENSE").
-        # ``_is_junk_license`` catches these via the same prose-marker filter
-        # the JSON-side resolver uses, keeping parity between the two paths.
+        # A short single-line ``License:`` value can hold a notice and a
+        # pointer to a file. It names no license, as in the JSON field.
         respx.get("https://pypi.org/pypi/pkg/1.0.0/json").mock(
             return_value=httpx.Response(
                 200,
@@ -3691,10 +3700,10 @@ class TestPep658MetadataFallback:
 
     @respx.mock
     def test_legacy_license_body_first_line_is_not_an_identifier(self):
-        # A license text pasted into the legacy field: heading on the header
-        # line, body on continuation lines, indented blank lines between
-        # paragraphs. The heading alone would normalize to an SPDX identifier,
-        # which is prose extraction — the whole field is rejected.
+        # Terms pasted into the legacy field: heading on the header line, body
+        # on continuation lines, indented blank lines between paragraphs. The
+        # heading alone would normalize to an SPDX identifier, which is prose
+        # extraction. The value is judged whole, and names no license.
         info = self._resolve_from_sidecar(
             "Metadata-Version: 2.1\n"
             "Name: pkg-a\n"
@@ -3705,47 +3714,51 @@ class TestPep658MetadataFallback:
             "\n"
         )
         assert info.license_id == "UNKNOWN"
-        assert info.license_raw == ""
+        assert info.license_raw == (
+            "MIT License\n\nRedistribution is subject to the terms set out below."
+        )
 
     @respx.mock
-    def test_legacy_license_heading_of_a_different_body_rejected(self):
-        # The heading names a license family, the body is one specific
-        # version of it. Taking the heading as the identifier would report a
-        # version the body never grants.
+    def test_legacy_license_text_is_not_read(self):
+        # A whole license text declares nothing, as in the JSON field.
+        body = "        Permission is granted to use, copy and modify this software.\n" * 8
+        info = self._resolve_from_sidecar(
+            f"Metadata-Version: 2.1\nLicense: MIT License\n        \n{body}\n"
+        )
+        assert (info.license_id, info.license_raw) == ("UNKNOWN", "")
+
+    @respx.mock
+    def test_legacy_license_heading_on_two_lines_is_read_whole(self):
+        # The heading names a license family, and its second line the version.
+        # Taking the first line alone would leave the version out.
         info = self._resolve_from_sidecar(
             "Metadata-Version: 2.1\n"
             "License: GNU GENERAL PUBLIC LICENSE\n"
             "                           Version 2, June 1991\n"
             "\n"
         )
-        assert info.license_id == "UNKNOWN"
-        assert info.license_raw == ""
+        assert info.license_id == "GPL-2.0-only"
+        assert info.license_raw == "GNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991"
 
+    @pytest.mark.parametrize("ending", ["\n        ", "\u2028"])
     @respx.mock
-    def test_legacy_license_with_only_a_blank_continuation_rejected(self):
-        # Fail-closed edge: the continuation line is blank, so the value has no
-        # extra text, but the field is still folded. A folded legacy field is
-        # never accepted, whatever its continuation lines hold.
+    def test_legacy_license_with_a_blank_line_behind_it_is_the_name(self, ending):
         info = self._resolve_from_sidecar(
-            "Metadata-Version: 2.1\nLicense: MIT\n        \nName: pkg-a\n\n"
+            f"Metadata-Version: 2.1\nLicense: MIT{ending}\nName: pkg-a\n\n"
         )
-        assert info.license_id == "UNKNOWN"
+        assert (info.license_id, info.license_raw) == ("MIT", "MIT")
 
     @pytest.mark.parametrize("separator", _LINE_SEPARATORS)
     @respx.mock
-    def test_legacy_license_with_another_line_separator_rejected(self, separator):
+    def test_legacy_license_with_another_line_separator_is_judged_whole(self, separator):
         # Only a line feed ends a line of the file. The other characters that
-        # end a line elsewhere are part of the value, which is then a license
-        # text like a folded one: its heading is not the license.
+        # end a line elsewhere are part of the value, like the continuation
+        # lines of a folded one: its heading is not the license.
         info = self._resolve_from_sidecar(
             f"Metadata-Version: 2.1\nLicense: MIT{separator}Not for commercial use.\n\n"
         )
-        assert (info.license_id, info.license_raw) == ("UNKNOWN", "")
-
-    @respx.mock
-    def test_legacy_license_ending_in_another_line_separator_rejected(self):
-        info = self._resolve_from_sidecar("Metadata-Version: 2.1\nLicense: MIT\u2028\n\n")
-        assert (info.license_id, info.license_raw) == ("UNKNOWN", "")
+        assert info.license_id == "UNKNOWN"
+        assert info.license_raw == f"MIT{separator}Not for commercial use."
 
     @pytest.mark.parametrize("separator", _LINE_SEPARATORS)
     @respx.mock
@@ -3783,7 +3796,7 @@ class TestPep658MetadataFallback:
     def test_indented_blank_line_does_not_end_the_headers(self):
         # A multi-paragraph legacy body sits before the structured field.
         # Its indented blank lines are part of the body, so parsing continues
-        # past them: the body is rejected and the structured field is read.
+        # past them and the structured field is read.
         info = self._resolve_from_sidecar(
             "Metadata-Version: 2.4\n"
             "License: MIT License\n"
@@ -6557,9 +6570,9 @@ class TestPyPIExtractRawLicenseGuard:
     def test_non_dict_input_returns_empty(self):
         # Defensive guard for malformed PyPI responses where `info` is missing
         # or arrives as a non-object JSON value.
-        assert _extract_raw_license(None) == ("", [])  # type: ignore[arg-type]
-        assert _extract_raw_license("not a dict") == ("", [])  # type: ignore[arg-type]
-        assert _extract_raw_license([]) == ("", [])  # type: ignore[arg-type]
+        assert _extract_raw_license(None) == ("", [], [])  # type: ignore[arg-type]
+        assert _extract_raw_license("not a dict") == ("", [], [])  # type: ignore[arg-type]
+        assert _extract_raw_license([]) == ("", [], [])  # type: ignore[arg-type]
 
 
 class TestPyPILicenseClassifiers:

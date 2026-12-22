@@ -18,6 +18,7 @@ from licenseal.analysis.spdx import (
     _LICENSE_URL_PREFIXES,
     _MAX_CONJUNCTION_LENGTH,
     _MAX_DECLARATION_LENGTH,
+    _MAX_EXPRESSION_LENGTH,
     _MAX_LICENSE_LENGTH,
     _NORMALIZATION_MAP,
     _looks_like_spdx,
@@ -29,10 +30,12 @@ from licenseal.analysis.spdx import (
     conjoin_licenses,
     declares_proprietary,
     declares_unlisted_license,
+    is_family_without_version,
     is_license_file_pointer,
     is_listed_license,
     license_list_items,
     malformed_expression_conjunction,
+    names_only_listed_licenses,
     normalize_license,
     normalize_r_license,
     read_license_array,
@@ -40,6 +43,7 @@ from licenseal.analysis.spdx import (
     spdx_from_license_url,
     unresolved_list_readings,
     unresolved_operand_expression,
+    versions_stated_beside,
 )
 
 
@@ -89,7 +93,7 @@ class TestNormalizeLicense:
             ("GPLv3", "GPL-3.0-only"),
             ("GPLv3+", "GPL-3.0-or-later"),
             ("GNU General Public License v3", "GPL-3.0-only"),
-            ("GNU General Public License (GPL)", "GPL-3.0-only"),
+            ("GNU General Public License (GPL)", "GPL"),
             # GNU prose "version N" / "vN.0" forms — publishers use these
             # interchangeably with "vN"; the alias map must cover all three.
             ("GNU General Public License v2.0", "GPL-2.0-only"),
@@ -112,7 +116,7 @@ class TestNormalizeLicense:
             # the "v3" alias existed for AGPL while GPL already had both.
             ("GNU Affero General Public License version 3", "AGPL-3.0-only"),
             ("GNU Affero General Public License v3.0", "AGPL-3.0-only"),
-            ("GNU Affero General Public License", "AGPL-3.0-only"),
+            ("GNU Affero General Public License", "AGPL"),
             ("GNU AGPL v3", "AGPL-3.0-only"),
             ("GNU AGPL v3+", "AGPL-3.0-or-later"),
             ("AGPLv3+", "AGPL-3.0-or-later"),
@@ -904,7 +908,7 @@ class TestUnresolvedOperandExpression:
             "Some Custom Terms AND Other Custom Terms",
             "Free for personal and commercial use",
             "See the LICENSE and NOTICE files",
-            "This software is licensed under the GPL and may be redistributed",
+            "This software uses the GPL and may be redistributed",
             "Licensed under the GPL-3.0-only or any later version",
             "Proprietary and confidential",
             "AND",
@@ -990,6 +994,9 @@ class TestOversizedLicenseString:
             pytest.param("MIT / Apache-2.0" + "\t" * 50_000 + "z", id="slash-list-then-tabs"),
             # Deeply nested redundant parens.
             pytest.param("(" * 8_000 + "MIT" + ")" * 8_000, id="nested-parens"),
+            # Wording around a license name, left out one phrase at a time.
+            pytest.param("license: " * 6_000, id="label"),
+            pytest.param("GPL" + ". " * 25_000, id="full-stops"),
         ],
     )
     def test_quadratic_inputs_return_at_once(self, raw):
@@ -997,6 +1004,8 @@ class TestOversizedLicenseString:
         # time, not wall-clock, so a loaded machine cannot fail the bound.
         started = time.process_time()
         assert normalize_license(raw) == "UNKNOWN"
+        assert declares_unlisted_license(raw)
+        assert versions_stated_beside(raw, ["GPL-3.0-only"]) == []
         assert time.process_time() - started < 1.0
 
     def test_r_license_alternative_over_the_cap_is_dropped(self):
@@ -1195,18 +1204,34 @@ class TestCanonicalLicenseIds:
             # A deprecated license ID in the exception's place is not a license.
             ("GPL-2.0 WITH GPL-3.0", "GPL-2.0-only WITH GPL-3.0"),
             ("MIT WITH GPL-2.0+", "MIT WITH GPL-2.0+"),
-            # Another case of a recognized exception is another text.
-            (
-                "GPL-2.0 WITH classpath-exception-2.0",
-                "GPL-2.0-only WITH classpath-exception-2.0",
-            ),
-            ("GPL-2.0 WITH CLASSPATH-EXCEPTION-2.0", "GPL-2.0-only WITH CLASSPATH-EXCEPTION-2.0"),
+            # So is an exception the rules do not recognize, in the case it has.
+            ("GPL-2.0 WITH made-up-Exception", "GPL-2.0-only WITH made-up-Exception"),
         ],
     )
     def test_exception_after_with_is_kept_as_written(self, raw, expected):
         assert normalize_license(raw) == expected
         # Still not one of the exceptions the rules recognize.
         assert unrecognized_exception(expected) == expected.partition(" WITH ")[2]
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            (
+                "GPL-2.0-only WITH classpath-exception-2.0",
+                "GPL-2.0-only WITH Classpath-exception-2.0",
+            ),
+            ("GPL-2.0 WITH CLASSPATH-EXCEPTION-2.0", "GPL-2.0-only WITH Classpath-exception-2.0"),
+            ("apache-2.0 WITH llvm-exception", "Apache-2.0 WITH LLVM-exception"),
+            (
+                "(gpl-3.0-or-later WITH gcc-exception-3.1)",
+                "GPL-3.0-or-later WITH GCC-exception-3.1",
+            ),
+        ],
+    )
+    def test_exception_is_recognized_in_any_case(self, raw, expected):
+        # As SPDX matches exception identifiers, like license identifiers.
+        assert normalize_license(raw) == expected
+        assert unrecognized_exception(expected) == ""
 
     def test_current_and_compound_ids_before_with_are_the_control(self):
         for expr in (
@@ -1617,11 +1642,10 @@ _NAMES_IN_USE: dict[str, tuple[str, ...]] = {
     "AGPL-3.0-only": (
         "GNU Affero General Public License v3 (AGPLv3)",
         "GNU Affero General Public License (AGPL) version 3.0",
-        "The GNU Affero General Public License",
         "AGPL-3.0 license",
         "License :: OSI Approved :: GNU Affero General Public License v3",
     ),
-    "AGPL-3.0-or-later": ("GNU Affero General Public License v3.0 or later",),
+    "AGPL-3.0-or-later": ("GNU Affero General Public License v3.0 or later", "AGPLv3 or later"),
     "Apache-1.1": ("The Apache Software License, Version 1.1", "Apache License 1.1"),
     "Apache-2.0": (
         "Apache License, Version 2.0",
@@ -1635,7 +1659,17 @@ _NAMES_IN_USE: dict[str, tuple[str, ...]] = {
         "Apache Software Licenses",
         "The Apache 2.0 License",
         "The Apache License 2.0",
+        "Apache License (Version 2.0)",
+        "Apache 2.0 Licensed",
+        # What stands beside the name in the license's own heading and notice.
+        "Apache License Version 2.0, January 2004",
+        'Apache License, Version 2.0 (the "License")',
+        "Licensed under the Apache License, Version 2.0",
+        "This project is licensed under the terms of the Apache License 2.0.",
+        "Apache License 2.0 http://www.apache.org/licenses/LICENSE-2.0",
+        "Apache 2.0 - see LICENSE for details",
     ),
+    "Apache-2.0+": ("Apache License 2.0 or later",),
     "BSD-2-Clause": (
         "2-clause BSD",
         "2-clause BSDL",
@@ -1644,6 +1678,7 @@ _NAMES_IN_USE: dict[str, tuple[str, ...]] = {
         'BSD 2-Clause "Simplified" License',
         "FreeBSD License",
         "The Simplified BSD License",
+        "Two-Clause BSD License",
     ),
     "BSD-3-Clause": (
         "3 Clause BSD License",
@@ -1663,6 +1698,13 @@ _NAMES_IN_USE: dict[str, tuple[str, ...]] = {
         "Eclipse Distribution License - v 1.0",
         "Eclipse Distribution License, Version 1.0",
         "Eclipse Distribution License (New BSD License)",
+        # ``2.0`` is the revised license in the numbering that calls the
+        # original one 1.0, not a clause count.
+        "BSD License 2.0",
+        "BSD (see LICENSE)",
+        "three-clause BSD",
+        "Modified BSD (3-clause)",
+        "BSD-3-Clause, see the LICENSE file",
     ),
     "BSD-3-Clause-Clear": ("BSD 3-Clause Clear License",),
     "BSD-4-Clause": (
@@ -1744,9 +1786,15 @@ _NAMES_IN_USE: dict[str, tuple[str, ...]] = {
     "GPL-2.0-only": (
         "GNU General Public License v2.0 only",
         "The GNU General Public License, Version 2",
+        "GNU GPL https://www.gnu.org/licenses/old-licenses/gpl-2.0.html",
         "The GNU General Public License, v2 with FOSS exception",
     ),
-    "GPL-2.0-or-later": ("GNU General Public License v2 or later (GPLv2+)",),
+    "GPL-2.0-or-later": (
+        "GNU General Public License v2 or later (GPLv2+)",
+        "GNU GPL, version 2 or later",
+        "GPL 2 or any later version",
+        "GPL (>= 2)",
+    ),
     "GPL-2.0-with-classpath-exception": (
         "GNU General Public License, version 2 (GPL2), with the classpath exception",
         "GNU General Public License (GPL), version 2, with the Classpath exception",
@@ -1755,10 +1803,20 @@ _NAMES_IN_USE: dict[str, tuple[str, ...]] = {
         "GNU General Public License v2.0 only, with Classpath exception",
         "GPL-2.0 with the GNU Classpath Exception",
     ),
-    "GPL-3.0-only": ("GNU General Public License (GPL) v3", "GPL License", "GPL-3.0 license"),
+    "GPL-3.0-only": (
+        "GNU General Public License (GPL) v3",
+        "GNU General Public License (GPLv3)",
+        "GPL-3.0 license",
+        "GNU GENERAL PUBLIC LICENSE Version 3, 29 June 2007",
+    ),
     "GPL-3.0-or-later": (
         "GNU General Public License v3 or later",
         "GNU General Public License v3.0 or later",
+        "GPLv3 or later",
+        "GPL-3.0 or later",
+        "GPL v3, or (at your option) any later version",
+        "GNU GPL v3 or newer",
+        "GPL version 3 and above",
     ),
     "HPND": (
         "Historical Permission Notice and Disclaimer",
@@ -1776,11 +1834,11 @@ _NAMES_IN_USE: dict[str, tuple[str, ...]] = {
         "GNU Library General Public License v2.1 or later",
         "GNU Lesser General Public License, Version 2.1 or later",
         "GNU Lesser General Public License v2.1 or later (LGPLv2.1+)",
+        "LGPL (>= 2.1)",
+        "LGPL >= 2.1",
     ),
     "LGPL-3.0-only": (
-        "GNU Lesser General Public License (LGPL)",
         "GNU Lesser General Public License (LGPL), Version 3",
-        "GNU Library or Lesser General Public License (LGPL)",
         "LGPLv3 License",
         "The GNU Lesser General Public Licence, Version 3.0",
     ),
@@ -1790,6 +1848,21 @@ _NAMES_IN_USE: dict[str, tuple[str, ...]] = {
         "OSI Approved :: MIT License",
         "The MIT Licence",
         "The MIT License(MIT)",
+        "mit-license",
+        "MIT Licensed",
+        "MIT (X11)",
+        "MIT Open Source License",
+        "Open source, MIT",
+        "OSI Approved: MIT",
+        "License: MIT",
+        "Licensed under MIT",
+        "Released under the MIT License.",
+        "MIT License (see LICENSE)",
+        "MIT - see LICENSE",
+        "MIT, see LICENSE.txt for the full license text",
+        "MIT License, Copyright (c) 2020 Jane Doe",
+        "Copyright (c) 2020 Jane Doe\nMIT License",
+        "MIT License\n\nCopyright 2019-2024 Example Inc. All rights reserved.",
     ),
     "MIT OR MPL-2.0": ("MPLv2.0, MIT Licences",),
     "MIT-0": ("License :: OSI Approved :: MIT No Attribution License (MIT-0)",),
@@ -1800,7 +1873,11 @@ _NAMES_IN_USE: dict[str, tuple[str, ...]] = {
         "Mozilla Public License 1.1 (MPL 1.1)",
         "Mozilla Public License, Version 1.1",
     ),
-    "MPL-2.0": ("MPL 2.0 License", "Mozilla Public License, version 2.0 (MPL-2.0)"),
+    "MPL-2.0": (
+        "MPL 2.0 License",
+        "Mozilla Public License (MPL 2.0)",
+        "Mozilla Public License, version 2.0 (MPL-2.0)",
+    ),
     "MS-PL": ("Microsoft Public License", "Microsoft Public License (Ms-PL)"),
     "MS-RL": ("Microsoft Reciprocal License", "Microsoft Reciprocal License (Ms-RL)"),
     "MulanPSL-2.0": (
@@ -1821,6 +1898,7 @@ _NAMES_IN_USE: dict[str, tuple[str, ...]] = {
     "PSF-2.0": (
         "Python Software Foundation License (PSF)",
         "Python Software Foundation License 2.0",
+        "PSF License v2",
     ),
     "PostgreSQL": ("PostgreSQL License", "The PostgreSQL License"),
     "Ruby": ("Ruby License",),
@@ -1853,7 +1931,6 @@ _NAMES_IN_USE: dict[str, tuple[str, ...]] = {
     "ZPL-2.1": (
         "Zope Public License (ZPL) Version 2.1",
         "Zope Public License 2.1",
-        "License :: OSI Approved :: Zope Public License",
     ),
     "Zlib": ("The zlib License", "The zlib/libpng License", "zlib/libpng License"),
 }
@@ -1898,6 +1975,8 @@ class TestNamesInUse:
             # The parentheses do not restate the name.
             "Apache License (GPL)",
             "GNU General Public License v2 (GPLv3)",
+            "GNU Lesser General Public License (GPLv3)",
+            "GNU General Public License (GPLv3) with exceptions",
             "Mozilla Public License 1.1 (MPL 2.0)",
             "Mozilla Public License 1.1 (MPL)",
             "Python License (CNRI Python License)",
@@ -1906,19 +1985,24 @@ class TestNamesInUse:
             "Dual license (other) consisting of the CDDL v1.1 and GPL v2",
             # A version no such license has, or none, where the versions
             # differ in what they ask for.
-            "BSD License 2.0",
             "BSD License v2",
             "GNU General Public License v4 or later",
             "GNU General Public License v2.1 only",
             "Mozilla Public License 3.0",
-            "Apache License 2.0 or later",
-            "Eclipse Public License",
-            "Eclipse Public License (EPL)",
-            "Open Software License (OSL)",
-            "European Union Public Licence",
-            "License :: OSI Approved :: Academic Free License (AFL)",
             "Elastic License",
-            "Creative Commons Attribution",
+            # Neutral words around a name, and more than the name.
+            "MIT style, see LICENSE",
+            "Licensed under the MIT License with the Commons Clause",
+            "MIT License (see LICENSE for additional restrictions)",
+            "MIT, see LICENSE for additional terms",
+            "Not licensed under MIT",
+            "Apache License 2.0 http://example.com/terms",
+            "Apache License 2.0 https://www.gnu.org/licenses/gpl-3.0.html",
+            "MIT License, Copyright (c) 2020 Example, non-commercial use only",
+            "MIT License\nnon-commercial use only",
+            "MIT, All rights reserved, no redistribution",
+            "or later",
+            "GPL or later",
             # A word that is a listed ID as well as part of other names.
             "Intel License",
             # A placeholder is no license with ``license`` behind it either.
@@ -1931,6 +2015,66 @@ class TestNamesInUse:
     def test_anything_else_is_left_to_review(self, name):
         assert normalize_license(name) in ("UNKNOWN", "Proprietary")
         assert declares_unlisted_license(name)
+
+    @pytest.mark.parametrize(
+        ("name", "family"),
+        [
+            ("GPL", "GPL"),
+            ("GPL License", "GPL"),
+            ("GPL-License", "GPL"),
+            ("GNU GPL", "GPL"),
+            ("The GNU General Public License", "GPL"),
+            ("Licensed under the GNU General Public License.", "GPL"),
+            ("GNU Affero General Public License", "AGPL"),
+            ("Affero GPL", "AGPL"),
+            ("GNU Lesser General Public License (LGPL)", "LGPL"),
+            ("GNU Library or Lesser General Public License (LGPL)", "LGPL"),
+            ("GNU Free Documentation License", "GFDL"),
+            ("Mozilla Public License", "MPL"),
+            ("Eclipse Public License (EPL)", "EPL"),
+            ("Common Development and Distribution License", "CDDL"),
+            ("Open Software License (OSL)", "OSL"),
+            ("European Union Public Licence", "EUPL"),
+            ("Creative Commons Attribution", "CC-BY"),
+            ("Creative Commons Attribution-ShareAlike", "CC-BY-SA"),
+            ("Artistic License", "Artistic"),
+            ("License :: OSI Approved :: Zope Public License", "ZPL"),
+            ("License :: OSI Approved :: Academic Free License (AFL)", "AFL"),
+        ],
+    )
+    def test_family_without_a_version_is_given_none(self, name, family):
+        # Its versions have different terms. It is reported as the family, and
+        # never judged compatible; a source that states the version answers.
+        assert normalize_license(name) == family
+        assert normalize_license(family) == family
+        assert is_family_without_version(family)
+        assert not is_listed_license(family)
+        assert not names_only_listed_licenses(f"MIT OR {family}")
+
+    @pytest.mark.parametrize(
+        ("name", "others", "stated"),
+        [
+            ("GPL", ["GPL-2.0-only"], ["GPL-2.0-only"]),
+            ("GPL", ["MIT", "GPL-3.0-or-later"], ["GPL-3.0-or-later"]),
+            (
+                "License :: OSI Approved :: GNU General Public License (GPL)",
+                ["License :: OSI Approved :: GNU General Public License v2 (GPLv2)"],
+                ["License :: OSI Approved :: GNU General Public License v2 (GPLv2)"],
+            ),
+            ("Mozilla Public License (see LICENSE)", ["MPL-1.1"], ["MPL-1.1"]),
+            ("Apache License", ["Apache-1.1"], ["Apache-1.1"]),
+            # Of another family, or of the same one without a version.
+            ("GPL", ["LGPL-2.1-only", "AGPL-3.0-only", "GPL"], []),
+            ("Mozilla Public License", ["EPL-2.0", ""], []),
+            # A name that says more than the family, a version included.
+            ("GPL-3.0-only", ["GPL-2.0-only"], []),
+            ("GPL, academic use only", ["GPL-2.0-only"], []),
+            ("MIT License", ["MIT"], []),
+            ("", ["GPL-2.0-only"], []),
+        ],
+    )
+    def test_version_comes_from_a_source_of_the_same_family(self, name, others, stated):
+        assert versions_stated_beside(name, others) == stated
 
     def test_wordings_of_one_name_have_one_license(self):
         licenses: dict[str, set[str]] = {}
@@ -1951,8 +2095,19 @@ class TestNamesInUse:
             "(" + " -" * 498 + ")",
             "1 clause " * 110,
             "1" + " license" * 120,
+            "see the " * 124,
+            "x" + " ,:(-" * 199,
+            "licensed under " * 66,
+            "open source " * 83,
+            "1 or later " * 90,
+            "1 or" + " " * 990,
+            ">= 1" * 249,
+            "a " * 490 + "http://",
+            "copyright " * 99,
+            "(c) A " * 160,
+            "1, 1 january 2004" * 58,
         ):
-            assert normalize_license(raw) == "UNKNOWN"
+            assert normalize_license(raw) == "UNKNOWN", raw[:20]
         assert time.perf_counter() - start < 2.0
 
 
@@ -2603,6 +2758,16 @@ class TestUnlistedDeclaration:
             "Commercial License",
             "Acme EULA",
             "LicenseRef-Acme",
+            "See EULA",
+            # A license that is known, under a restriction that is not.
+            "MIT (non-commercial use only), all rights reserved",
+            "Copyright Acme, non-commercial use only",
+            "GPL-3.0-only, All rights reserved, no redistribution",
+            "Apache License 2.0\nwith Commons Clause",
+            "Commercial use is permitted.\nSee the terms below.",
+            "Apache License 2.0 with Commons Clause License Condition v1.0 "
+            "(selling the software is not permitted, see LICENSE)",
+            "House terms " + "x" * 1000,
         ],
     )
     def test_value_states_a_license(self, raw):
@@ -2624,13 +2789,26 @@ class TestUnlistedDeclaration:
             "Dual License",
             "Custom",
             "non-standard",
+            "License :: OSI Approved",
             "LICENSE",
             "SEE LICENSE IN terms.txt",
             "See license file",
             "https://example.com/terms",
-            # License text.
-            "Commercial use is permitted.\nSee the terms below.",
-            "House terms " + "x" * _MAX_DECLARATION_LENGTH,
+            # A pointer to the license file, in any of its wordings.
+            "see LICENSE.md for details",
+            "See file LICENSE",
+            "Refer to LICENSE",
+            "See the LICENSE file.",
+            "Please see the bundled LICENSE.txt file for the full license text",
+            "file: LICENSE",
+            '{file = "LICENSE"}',
+            "LICENSE file",
+            # A copyright notice.
+            "(c) 2020 Example Inc.",
+            "Copyright (c) 2020 Jane van der Berg",
+            "Copyright 2019-2024 Example GmbH and contributors. All rights reserved.",
+            "All rights reserved",
+            "Copyright (c) 2020 Example Inc.\nAll rights reserved.\n\nSee LICENSE",
         ],
     )
     def test_value_states_nothing(self, raw):
@@ -2640,6 +2818,28 @@ class TestUnlistedDeclaration:
     @pytest.mark.parametrize("raw", ["MIT", "MIT OR Proprietary", "SomeVendor-1.0"])
     def test_value_with_a_reading_of_its_own_is_not_unlisted(self, raw):
         assert declares_unlisted_license(raw) is False
+
+
+class TestLongLicenseString:
+    """A string over a length limit has no reading at all. No limit cuts one
+    short, so the start of a string is never taken for the whole."""
+
+    def test_no_prefix_is_read(self):
+        padding = " OR ISC" * 200
+        for start in ("MIT", "GPL-3.0-only", "MIT AND GPL-3.0-only", "(MIT"):
+            for raw in (start + padding, f"{start}, {'x' * 1000}"):
+                assert normalize_license(raw) == "UNKNOWN"
+                assert license_list_items(raw) == ()
+                assert all_apply_reading(raw) == ""
+                assert unresolved_list_readings(raw) == ("", "")
+                assert malformed_expression_conjunction(raw) == ""
+                assert unresolved_operand_expression(raw) == ""
+                assert declares_unlisted_license(raw)
+
+    def test_expression_past_the_shorter_limit_keeps_every_operand(self):
+        raw = " AND ".join([*["MIT", "ISC", "Zlib", "Apache-2.0"] * 12, "GPL-3.0-only"])
+        assert _MAX_EXPRESSION_LENGTH < len(raw) < _MAX_LICENSE_LENGTH
+        assert normalize_license(raw) == "Apache-2.0 AND GPL-3.0-only AND ISC AND MIT AND Zlib"
 
 
 class TestReadLicenseArray:
@@ -2658,6 +2858,10 @@ class TestReadLicenseArray:
             # One license, however often it is listed.
             (["MIT"], "MIT", ""),
             (["MIT", "MIT License"], "MIT", ""),
+            # A family without a version beside a version of it.
+            (["GPL", "GPL-2.0-only"], "GPL-2.0-only", ""),
+            (["GPL", "LGPL-2.1-only"], "GPL OR LGPL-2.1-only", "GPL AND LGPL-2.1-only"),
+            (["GPL"], "GPL", ""),
             ([], "UNKNOWN", ""),
             (["Acme house terms"], "UNKNOWN", ""),
             # An unrecognized entry is still an entry.

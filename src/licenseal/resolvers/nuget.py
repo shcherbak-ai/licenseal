@@ -58,6 +58,7 @@ from licenseal.analysis.spdx import (
     declares_unlisted_license,
     normalize_license,
     spdx_from_license_url,
+    versions_stated_beside,
 )
 from licenseal.models import Dependency, Ecosystem, LicenseInfo
 from licenseal.resolvers.deps_dev import (
@@ -77,7 +78,6 @@ from licenseal.resolvers.version_selection import parse_nuget_range, select_vers
 _key = Ecosystem.DOTNET.identity
 
 _NUGET_FLATCONTAINER_URL = "https://api.nuget.org/v3-flatcontainer/{name}/{version}/{name}.nuspec"
-_LONGEST_PLACEHOLDER = 60
 # The flatcontainer's list of a package's published versions.
 _NUGET_INDEX_URL = "https://api.nuget.org/v3-flatcontainer/{name}/index.json"
 
@@ -350,8 +350,9 @@ def _resolve_via_deps_dev(
     """Per-dep deps.dev v3 single-version GET (final fallback).
 
     Reached only when the deps.dev batch pre-pass returned no usable
-    license AND the ``.nuspec`` flatcontainer fetch provides neither
-    ``<license type="expression">`` nor a mappable ``<licenseUrl>``.
+    license AND the ``.nuspec`` flatcontainer fetch provides neither a
+    ``<license type="expression">`` that can be read nor a mappable
+    ``<licenseUrl>``.
     Same parse path as the Go and Maven deps.dev fallbacks —
     :func:`_license_info_from_version_object` normalizes the response
     into an SPDX-shaped :class:`LicenseInfo`.
@@ -415,39 +416,32 @@ def resolve_nuget_license(
     nuspec_text = _fetch_nuspec(dep.name, pinned, client, fetcher)
     if nuspec_text:
         expression, license_url = _license_from_nuspec(nuspec_text)
-        if expression:
-            normalized = normalize_license(expression)
-            # An expression that cannot be read is the declaration all the
-            # same: the URL or a scan may name the very license it restricts.
-            # Only a placeholder leaves the answer to them, and none is long.
-            if (
-                normalized != "UNKNOWN"
-                or len(expression) > _LONGEST_PLACEHOLDER
-                or declares_unlisted_license(expression)
-            ):
-                return LicenseInfo(
-                    dependency=dep,
-                    license_id=normalized,
-                    license_raw=expression,
-                    resolved_version=pinned,
-                    from_registry=True,
-                    # A license expression has no ``,`` or ``/`` operator.
-                    all_apply_license_id=all_apply_reading(expression),
-                )
-        if license_url:
-            # A non-empty return is always a usable license ID. It goes
-            # through ``normalize_license`` like every other resolved
-            # license, so this path cannot hand the compatibility layer a
-            # spelling the rest of the pipeline would have rewritten.
-            mapped = spdx_from_license_url(license_url)
-            if mapped:
-                return LicenseInfo(
-                    dependency=dep,
-                    license_id=normalize_license(mapped),
-                    license_raw=license_url,
-                    resolved_version=pinned,
-                    from_registry=True,
-                )
+        from_url = spdx_from_license_url(license_url)
+        normalized = normalize_license(expression)
+        # An expression that cannot be read is the declaration all the same:
+        # the URL or a scan may name the very license it restricts. Only a
+        # placeholder leaves the answer to them, and a family without a
+        # version its version.
+        if (
+            normalized != "UNKNOWN" or declares_unlisted_license(expression)
+        ) and not versions_stated_beside(expression, [from_url]):
+            return LicenseInfo(
+                dependency=dep,
+                license_id=normalized,
+                license_raw=expression,
+                resolved_version=pinned,
+                from_registry=True,
+                # A license expression has no ``,`` or ``/`` operator.
+                all_apply_license_id=all_apply_reading(expression),
+            )
+        if from_url:
+            return LicenseInfo(
+                dependency=dep,
+                license_id=from_url,
+                license_raw=license_url,
+                resolved_version=pinned,
+                from_registry=True,
+            )
 
     # Tier 2: per-dep deps.dev v3 single-version GET.
     return _resolve_via_deps_dev(dep, pinned, client, json_fetcher)

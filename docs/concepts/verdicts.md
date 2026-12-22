@@ -28,7 +28,7 @@ A dependency with any verdict but compatible is **flagged**. What a flagged depe
 
 Unknown holds three kinds of license:
 
-- source-available and use-restricted licenses: SSPL, BUSL, Elastic, FSL, Parity, PolyForm, CC-BY-NC, CC-BY-ND, `BSD-3-Clause-No-Military-License` and the other use-restricted BSD variants, Unicode-TOU;
+- source-available and use-restricted licenses: those in the table, Parity, CC-BY-ND, `BSD-3-Clause-No-Military-License` and the other use-restricted BSD variants, Unicode-TOU;
 - missing or unrecognized licenses;
 - an unrecognized `WITH` exception on a license that is not strong or network copyleft.
 
@@ -42,7 +42,7 @@ Unknown holds three kinds of license:
 | **Network Copyleft** | OK | OK | OK | OK |
 
 - OK is the verdict compatible.
-- A dependency of unknown risk has no column: its verdict is unknown.
+- A dependency of unknown risk has no column: its verdict is unknown. So is that of a license family without a version (`GPL`, `MPL`), unless the matrix makes the whole family a violation.
 - A project checked as `Proprietary`, and one under a source-available license (BUSL, SSPL, Elastic, FSL, Parity, PolyForm), is judged by the **Permissive** row: permissive dependencies are compatible, weak copyleft is a warning, and strong or network copyleft is a violation.
 
 ## Pair-level overrides

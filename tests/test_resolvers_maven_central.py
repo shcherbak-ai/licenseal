@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import re
+
 import httpx
 import pytest
 import respx
 
 from licenseal.analysis.compatibility import check_compatibility
-from licenseal.analysis.spdx import spdx_from_license_url
+from licenseal.analysis.spdx import (
+    _LICENSE_URL_PREFIXES,
+    _UNVERSIONED_LICENSE_URLS,
+    is_family_without_version,
+    spdx_from_license_url,
+)
 from licenseal.models import CompatibilityVerdict, RiskLevel
 from licenseal.resolvers.http import (
     RegistryCache,
@@ -307,8 +314,17 @@ class TestSpdxFromLicenseUrl:
             "https://www.apache.org/licenses/LICENSE-2.0.html.exe",
             "https://www.gnu.org/licenses/gpl-faq.html",
             "https://www.gnu.org/licenses/lgpl-java.html",
-            "https://opensource.org/licenses/MIT-0",
-            "https://opensource.org/licenses/BSD-3-Clause-Clear",
+            "https://www.gnu.org/licenses/gpl-violation.html",
+            "https://www.gnu.org/licenses/gpl/other.html",
+            "https://www.gnu.org/licenses/old-licenses/gpl-2.0-faq.html",
+            "https://www.gnu.org/old-licenses/gpl-2.0.html",
+            "https://www.mozilla.org/en-US/MPL/2.0-draft/",
+            "https://www.mozilla.org/other/MPL/2.0/",
+            "https://opensource.org/licenses/MIT-modified",
+            "https://opensource.org/licenses/",
+            "https://opensource.org/licenses/alphabetical",
+            "https://opensource.org/licenses/other",
+            "https://opensource.org/osd/MIT",
             "https://creativecommons.org/licenses/by/4.0-draft/",
         ],
     )
@@ -325,10 +341,7 @@ class TestSpdxFromLicenseUrl:
             ("https://www.apache.org/licenses/LICENSE-2.0.txt", "Apache-2.0"),
             ("https://www.apache.org/licenses/LICENSE-2.0.html", "Apache-2.0"),
             ("https://www.gnu.org/licenses/gpl-3.0.en.html", "GPL-3.0-only"),
-            ("https://www.gnu.org/licenses/gpl.txt", "GPL-3.0-only"),
-            ("https://www.gnu.org/licenses/lgpl.html", "LGPL-3.0-only"),
             ("https://www.gnu.org/licenses/agpl-3.0.html", "AGPL-3.0-only"),
-            ("https://www.gnu.org/copyleft/lesser.html", "LGPL-2.1-only"),
             ("http://www.opensource.org/licenses/bsd-license.php", "BSD-2-Clause"),
             ("https://www.eclipse.org/org/documents/epl-v10.php", "EPL-1.0"),
             ("https://www.json.org/license.html", "JSON"),
@@ -358,6 +371,87 @@ class TestSpdxFromLicenseUrl:
     )
     def test_canonical_url_variants_recognized(self, url, expected):
         assert spdx_from_license_url(url) == expected
+
+    @pytest.mark.parametrize(
+        "url, expected",
+        [
+            # The GNU project keeps a superseded version in a directory of its
+            # own, and every page in several formats and languages.
+            ("http://www.gnu.org/licenses/old-licenses/gpl-1.0.html", "GPL-1.0-only"),
+            ("http://www.gnu.org/licenses/old-licenses/gpl-2.0.html", "GPL-2.0-only"),
+            ("https://www.gnu.org/licenses/old-licenses/gpl-2.0.en.html", "GPL-2.0-only"),
+            ("https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt", "GPL-2.0-only"),
+            ("https://www.gnu.org/licenses/old-licenses/gpl-2.0-standalone.html", "GPL-2.0-only"),
+            ("https://www.gnu.org/licenses/old-licenses/lgpl-2.0.html", "LGPL-2.0-only"),
+            ("https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html", "LGPL-2.1-only"),
+            ("https://www.gnu.org/licenses/old-licenses/lgpl-2.1.zh-cn.html", "LGPL-2.1-only"),
+            ("https://www.gnu.org/licenses/old-licenses/fdl-1.2.html", "GFDL-1.2-only"),
+            ("https://www.gnu.org/licenses/gpl-3.0.md", "GPL-3.0-only"),
+            ("https://www.gnu.org/licenses/fdl-1.3.html", "GFDL-1.3-only"),
+            # The OSI names its pages after the SPDX ID, in two spellings, and
+            # its older ones after the license.
+            ("https://opensource.org/licenses/GPL-2.0", "GPL-2.0-only"),
+            ("https://opensource.org/licenses/gpl-2.0.php", "GPL-2.0-only"),
+            ("http://www.opensource.org/licenses/lgpl-2.1.php", "LGPL-2.1-only"),
+            ("https://opensource.org/license/gpl-2-0", "GPL-2.0-only"),
+            ("https://opensource.org/license/lgpl-2-1/", "LGPL-2.1-only"),
+            ("https://opensource.org/license/mpl-1-1", "MPL-1.1"),
+            ("https://opensource.org/license/apache-2-0", "Apache-2.0"),
+            ("https://opensource.org/license/bsd-3-clause", "BSD-3-Clause"),
+            ("https://opensource.org/license/mit", "MIT"),
+            ("https://opensource.org/license/mit-license-php", "MIT"),
+            ("https://opensource.org/license/isc-license-txt", "ISC"),
+            ("https://opensource.org/license/artistic-license-2-0-php", "Artistic-2.0"),
+            ("https://opensource.org/licenses/MIT-0", "MIT-0"),
+            ("https://opensource.org/licenses/BSD-3-Clause-Clear", "BSD-3-Clause-Clear"),
+            ("https://opensource.org/licenses/LGPL-3.0-or-later", "LGPL-3.0-or-later"),
+            ("http://www.opensource.org/licenses/apache2.0.php", "Apache-2.0"),
+            ("http://www.opensource.org/licenses/eclipse-1.0.php", "EPL-1.0"),
+            ("http://www.opensource.org/licenses/mozilla1.1.php", "MPL-1.1"),
+            ("http://www.opensource.org/licenses/cddl1.php", "CDDL-1.0"),
+            # Mozilla: with and without a language, and the older file names.
+            ("https://www.mozilla.org/en-US/MPL/1.1/", "MPL-1.1"),
+            ("https://www.mozilla.org/en-US/MPL/2.0/", "MPL-2.0"),
+            ("https://www.mozilla.org/media/MPL/2.0/index.815ca599c9df.txt", "MPL-2.0"),
+            ("http://www.mozilla.org/MPL/MPL-1.0.html", "MPL-1.0"),
+            ("http://www.mozilla.org/MPL/MPL-1.1.html", "MPL-1.1"),
+            ("http://www.mozilla.org/MPL/MPL-1.1.txt", "MPL-1.1"),
+        ],
+    )
+    def test_version_a_steward_states_in_the_address_is_read(self, url, expected):
+        assert spdx_from_license_url(url) == expected
+
+    @pytest.mark.parametrize(
+        "url, family",
+        [
+            ("https://www.gnu.org/licenses/gpl.txt", "GPL"),
+            ("https://www.gnu.org/licenses/gpl.html", "GPL"),
+            ("https://www.gnu.org/licenses/gpl.en.html", "GPL"),
+            ("https://www.gnu.org/licenses/lgpl.html", "LGPL"),
+            ("https://www.gnu.org/licenses/agpl.html", "AGPL"),
+            ("https://www.gnu.org/licenses/fdl.html", "GFDL"),
+            ("http://www.gnu.org/copyleft/gpl.html", "GPL"),
+            ("http://www.gnu.org/copyleft/lesser.html", "LGPL"),
+            ("http://www.gnu.org/copyleft/lesser.txt", "LGPL"),
+            ("http://www.mozilla.org/MPL/", "MPL"),
+            ("https://www.mozilla.org/en-US/MPL/", "MPL"),
+            ("http://www.opensource.org/licenses/gpl-license.php", "GPL"),
+            ("http://www.opensource.org/licenses/lgpl-license.php", "LGPL"),
+            ("http://www.opensource.org/licenses/artistic-license.php", "Artistic"),
+        ],
+    )
+    def test_page_of_the_current_version_is_the_family_alone(self, url, family):
+        # Which version it shows depends on when it is read.
+        assert spdx_from_license_url(url) == family
+
+    def test_no_row_gives_a_version_its_address_does_not_state(self):
+        # Every family with several versions, over both tables.
+        for marker, license_id in _LICENSE_URL_PREFIXES:
+            version = re.search(r"-(\d+)\.(\d+)", license_id)
+            if version and marker != "glassfish.java.net/public/cddl-gplv2-ce":
+                assert re.search(rf"{version[1]}\.?{version[2]}$", marker), marker
+        for address, family in _UNVERSIONED_LICENSE_URLS.items():
+            assert is_family_without_version(family), address
 
     @pytest.mark.parametrize(
         "text",

@@ -682,6 +682,22 @@ class TestSetupCfgLicenseDetection:
         )
         assert detect_project_license_setup_cfg(tmp_path / "setup.cfg") == "MIT License"
 
+    @pytest.mark.parametrize(
+        ("field", "declared"),
+        [
+            ("GPL", "GNU General Public License v2 (GPLv2)"),
+            ("GPL-3.0-only", "GPL-3.0-only"),
+            ("LGPL", "LGPL"),
+        ],
+    )
+    def test_family_takes_its_version_from_a_classifier(self, tmp_path, field, declared):
+        (tmp_path / "setup.cfg").write_text(
+            f"[metadata]\nlicense = {field}\nclassifiers =\n"
+            "    License :: OSI Approved :: MIT License\n"
+            "    License :: OSI Approved :: GNU General Public License v2 (GPLv2)\n"
+        )
+        assert detect_project_license_setup_cfg(tmp_path / "setup.cfg") == declared
+
     def test_pyproject_wins_over_setup_cfg(self, tmp_path):
         """When both files exist, pyproject's PEP 621 license takes
         precedence — that's the modern source of truth."""

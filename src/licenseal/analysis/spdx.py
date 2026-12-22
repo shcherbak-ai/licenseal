@@ -11,8 +11,10 @@ from urllib.parse import urlsplit
 from licenseal.analysis.risk import (
     DEPRECATED_SPDX_IDS,
     KNOWN_SPDX_IDS,
+    canonical_exception,
     classify_risk,
     nests_too_deep,
+    split_exception,
 )
 from licenseal.models import RiskLevel
 
@@ -50,6 +52,17 @@ _OPERAND_TOKEN_RE = re.compile(r"^[A-Za-z0-9.-]+\+?$")
 _VERSION_COMMA_RE = re.compile(
     r"(?<!\d),\s*(?=(?:version|ver|v)\.?\s*\d|\d+(?:\.\d+)*\+?\s*(?:[,/)]|$))",
     re.IGNORECASE,
+)
+
+# A later-version clause: ``GPLv3 or later``, ``GPL 2 or any later version``,
+# ``LGPL (>= 2.1)``. Its ``or`` joins no licenses.
+_LATER_VERSION_RE = re.compile(
+    r"(?<=\d),?\s+(?:or|and)\s+(?:\(?at\s+your\s+option\)?,?\s+)?(?:any\s+)?"
+    r"(?:later|newer|above|higher|greater|up)(?:\s+versions?)?\b",
+    re.IGNORECASE,
+)
+_MINIMUM_VERSION_RE = re.compile(
+    r"(?<!\s)\s*(?P<paren>\()?>=\s*v?(?P<version>\d+(?:\.\d+)*)(?(paren)\))", re.IGNORECASE
 )
 
 # Publisher conventions that point at a bundled license file rather than
@@ -173,6 +186,7 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "bsd license 3": "BSD-3-Clause",
     "bsd licence 2": "BSD-2-Clause",
     "bsd license 2": "BSD-2-Clause",
+    "bsd license 2.0": "BSD-3-Clause",
     "bsd licence": "BSD-3-Clause",  # British spelling, no version (defaults to most-common 3-clause)
     "the bsd licence": "BSD-3-Clause",
     # ``GNU General Public License, version 2, with the Classpath Exception`` —
@@ -280,7 +294,6 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "isc license": "ISC",
     "isc license (iscl)": "ISC",
     # GPL variants
-    "gpl": "GPL-3.0-only",
     "gpl-2.0": "GPL-2.0-only",
     "gpl-2.0-only": "GPL-2.0-only",
     "gpl-2.0-or-later": "GPL-2.0-or-later",
@@ -305,19 +318,14 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "gpl-3+": "GPL-3.0-or-later",
     "gpl-3.0+": "GPL-3.0-or-later",
     "gplv3+": "GPL-3.0-or-later",
-    "gnu gpl": "GPL-3.0-only",  # bare/version-less, conservative default
-    "gnu-gpl": "GPL-3.0-only",
     "gnu gpl 3": "GPL-3.0-only",
     "gnu gplv3+": "GPL-3.0-or-later",
-    "gnu general public license": "GPL-3.0-only",  # bare/version-less
     "gnu general public license v3": "GPL-3.0-only",
     "gnu general public license v3.0": "GPL-3.0-only",
     "gnu general public license version 3": "GPL-3.0-only",
     "gnu general public license v3 (gplv3)": "GPL-3.0-only",
     "gnu gplv3": "GPL-3.0-only",
-    "gnu general public license (gpl)": "GPL-3.0-only",
     # LGPL variants
-    "lgpl": "LGPL-3.0-only",
     "lgpl-2.1": "LGPL-2.1-only",
     "lgpl-2.1-only": "LGPL-2.1-only",
     "lgpl-2.1-or-later": "LGPL-2.1-or-later",
@@ -344,7 +352,6 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "lgpl v3": "LGPL-3.0-only",
     "lgplv3+": "LGPL-3.0-or-later",
     "lgpl v3+": "LGPL-3.0-or-later",
-    "gnu lgpl": "LGPL-3.0-only",  # bare/version-less form, conservative
     "gnu lgpl v3": "LGPL-3.0-only",
     "gnu lgpl v3+": "LGPL-3.0-or-later",
     "gnu lesser general public license v3": "LGPL-3.0-only",
@@ -353,7 +360,6 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "gnu lesser general public license v3 (lgplv3)": "LGPL-3.0-only",
     "gnu lesser general public license v3 or later (lgplv3+)": "LGPL-3.0-or-later",
     # AGPL
-    "agpl": "AGPL-3.0-only",
     "agpl-3.0": "AGPL-3.0-only",
     "agpl-3.0-only": "AGPL-3.0-only",
     "agpl-3.0-or-later": "AGPL-3.0-or-later",
@@ -362,12 +368,9 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "agplv3+": "AGPL-3.0-or-later",
     "agpl v3": "AGPL-3.0-only",
     "agpl v3+": "AGPL-3.0-or-later",
-    "gnu agpl": "AGPL-3.0-only",  # bare/version-less, conservative default
     "gnu agpl v3": "AGPL-3.0-only",
     "gnu agpl v3+": "AGPL-3.0-or-later",
     "gnu agplv3": "AGPL-3.0-only",
-    "gnu affero gpl": "AGPL-3.0-only",
-    "gnu affero general public license": "AGPL-3.0-only",  # bare/version-less
     "gnu affero general public license v3": "AGPL-3.0-only",
     "gnu affero general public license v3.0": "AGPL-3.0-only",
     "gnu affero general public license version 3": "AGPL-3.0-only",
@@ -386,10 +389,8 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "dual licensed - gnu affero gpl 3.0 or artifex commercial license": "AGPL-3.0-only OR Proprietary",
     "artifex commercial license": "Proprietary",
     # MPL
-    "mpl": "MPL-2.0",
     "mpl-2.0": "MPL-2.0",
     "mpl 2.0": "MPL-2.0",
-    "mozilla public license": "MPL-2.0",  # bare/version-less, conservative
     "mozilla public license v2.0": "MPL-2.0",
     "mozilla public license 2.0": "MPL-2.0",
     "mozilla public license 2.0 (mpl 2.0)": "MPL-2.0",
@@ -403,7 +404,6 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "mpl 1.1": "MPL-1.1",
     "mozilla public license 1.1": "MPL-1.1",
     # EPL
-    "epl": "EPL-2.0",
     "epl-1.0": "EPL-1.0",
     "epl-2.0": "EPL-2.0",
     "eclipse public license 1.0": "EPL-1.0",
@@ -449,9 +449,6 @@ _NORMALIZATION_MAP: dict[str, str] = {
     # artifacts). The long-form name's
     # parenthesized "(CDDL)" hint trips the comma-split heuristic
     # without an alias entry.
-    "cddl": "CDDL-1.0",
-    "cddl license": "CDDL-1.0",
-    "common development and distribution license": "CDDL-1.0",
     "common development and distribution license (cddl) v1.0": "CDDL-1.0",
     "common development and distribution license (cddl) version 1.0": "CDDL-1.0",
     "common development and distribution license (cddl) 1.0": "CDDL-1.0",
@@ -514,12 +511,6 @@ _NORMALIZATION_MAP: dict[str, str] = {
     # (the LicenseRef-* fallthrough at the bottom of normalize_license
     # would route here too, but a direct alias is more explicit).
     "apple license": "Proprietary",
-    # Some publishers write EPL+LGPL dual licensing as AND in the POM
-    # (over-conservative — either license is sufficient by their own
-    # stated SPDX expression). Map the literal compound string to keep
-    # the AND form rather than rewriting publisher intent.
-    "eclipse public license - v 1.0 and gnu lesser general public license": "EPL-1.0 AND LGPL-2.1-only",
-    "eclipse public license - v 2.0 and gnu lesser general public license": "EPL-2.0 AND LGPL-2.1-only",
     # EPL variants that appear as split halves of compound POM strings
     # ("EPL 2.0 AND GPL2 w/ CPE"); decompose-and-normalize needs each
     # half to map independently.
@@ -539,9 +530,6 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "eclipse public license - version 1.0": "EPL-1.0",
     "eclipse public license - version 2.0": "EPL-2.0",
     # LGPL variants surfaced by various JVM analysis / dataset libraries.
-    # Some POMs spell "Licence" (British), or omit "General", or include a
-    # version number in the name.
-    "gnu lesser general public license": "LGPL-3.0-only",  # bare (version-less)
     "gnu lesser general public license 2.1": "LGPL-2.1-only",
     "gnu lesser general public license, version 2.1": "LGPL-2.1-only",
     "gnu lesser general public license 3.0": "LGPL-3.0-only",
@@ -551,10 +539,7 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "cddl 1.1": "CDDL-1.1",
     "cddl-1.0": "CDDL-1.0",
     "cddl-1.1": "CDDL-1.1",
-    "gnu lesser general public licence": "LGPL-3.0-only",  # British spelling
     "gnu lesser general public licence 2.1": "LGPL-2.1-only",
-    "gnu lesser public license": "LGPL-3.0-only",  # missing "General" — seen in some POMs
-    "gnu general public library": "GPL-3.0-only",  # POM typo: "Library" → "License"
     # Mozilla variants
     "mozilla public license version 2.0": "MPL-2.0",
     "mozilla public license version 1.1": "MPL-1.1",
@@ -626,7 +611,6 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "psf license": "PSF-2.0",
     # Artistic
     "artistic-2.0": "Artistic-2.0",
-    "artistic license": "Artistic-2.0",  # bare form, defaults to current version
     "artistic license 2.0": "Artistic-2.0",
     # 0BSD
     "0bsd": "0BSD",
@@ -650,14 +634,12 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "ncsa": "NCSA",
     "university of illinois/ncsa open source license": "NCSA",
     # Zope Public License (OSI-approved permissive)
-    "zpl": "ZPL-2.1",
     "zpl-1.1": "ZPL-1.1",
     "zpl 1.1": "ZPL-1.1",
     "zpl-2.0": "ZPL-2.0",
     "zpl 2.0": "ZPL-2.0",
     "zpl-2.1": "ZPL-2.1",
     "zpl 2.1": "ZPL-2.1",
-    "zope public license": "ZPL-2.1",
     # Proprietary / no license
     "proprietary": "Proprietary",
     # npm convention: "UNLICENSED" means "private package, not for redistribution".
@@ -688,6 +670,15 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "bsd 4-clause original or old": "BSD-4-Clause",
     "bsd license (2-clause)": "BSD-2-Clause",
     "bsd new": "BSD-3-Clause",
+    "bsd (new)": "BSD-3-Clause",
+    "bsd (revised)": "BSD-3-Clause",
+    "bsd (simplified)": "BSD-2-Clause",
+    "bsd 2-clause freebsd license": "BSD-2-Clause",
+    "bsd v3": "BSD-3-Clause",
+    "modified bsd 3-clause": "BSD-3-Clause",
+    "new bsd 3-clause": "BSD-3-Clause",
+    "revised bsd 3-clause": "BSD-3-Clause",
+    "simplified bsd 2-clause": "BSD-2-Clause",
     "bsd zero clause": "0BSD",
     "zero-clause bsd": "0BSD",
     "cc0 1.0 universal public domain dedication": "CC0-1.0",
@@ -712,12 +703,14 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "gnu general public license v2.0 only, with classpath exception": "GPL-2.0-with-classpath-exception",
     # The exception only adds permissions to the license it is named beside.
     "gnu general public license, v2 with foss exception": "GPL-2.0-only",
-    "gnu library or lesser general public license": "LGPL-3.0-only",
     "historical permission notice and disclaimer": "HPND",
     "standard pil license": "HPND",
     "json license": "JSON",
     "microsoft public license": "MS-PL",
     "microsoft reciprocal license": "MS-RL",
+    # The X11 license of the X Consortium is what is known as the MIT license.
+    "mit x11": "MIT",
+    "mit (x11)": "MIT",
     # The version is in the name, the parentheses hold the bare abbreviation.
     "mozilla public license 1.0 (mpl)": "MPL-1.0",
     "openssl license": "OpenSSL",
@@ -747,7 +740,9 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "not specified": "UNKNOWN",
     "null": "UNKNOWN",
     "open source": "UNKNOWN",
+    "open source license": "UNKNOWN",
     "osi approved": "UNKNOWN",
+    "osi approved license": "UNKNOWN",
     "other": "UNKNOWN",
     "see license file": "UNKNOWN",
     "see the license file": "UNKNOWN",
@@ -776,9 +771,6 @@ _CLASSIFIER_MAP: dict[str, str] = {
     "License :: OSI Approved :: BSD License": "BSD-3-Clause",
     "License :: OSI Approved :: Apache Software License": "Apache-2.0",
     "License :: OSI Approved :: ISC License (ISCL)": "ISC",
-    # Generic (version-less) GPL classifier — conservative pick is the
-    # most-restrictive current GPL (GPL-3.0-only).
-    "License :: OSI Approved :: GNU General Public License (GPL)": "GPL-3.0-only",
     "License :: OSI Approved :: GNU General Public License v2 (GPLv2)": "GPL-2.0-only",
     "License :: OSI Approved :: GNU General Public License v2 or later (GPLv2+)": "GPL-2.0-or-later",
     "License :: OSI Approved :: GNU General Public License v3 (GPLv3)": "GPL-3.0-only",
@@ -787,11 +779,6 @@ _CLASSIFIER_MAP: dict[str, str] = {
     "License :: OSI Approved :: GNU Lesser General Public License v2 or later (LGPLv2+)": "LGPL-2.0-or-later",
     "License :: OSI Approved :: GNU Lesser General Public License v3 (LGPLv3)": "LGPL-3.0-only",
     "License :: OSI Approved :: GNU Lesser General Public License v3 or later (LGPLv3+)": "LGPL-3.0-or-later",
-    # Generic (version-less) LGPL classifier — conservative pick is the
-    # most-restrictive current LGPL (LGPL-3.0-only). Still weak copyleft, so
-    # risk classification is unaffected vs. picking 2.0/2.1.
-    "License :: OSI Approved :: GNU Library or Lesser General Public License (LGPL)": "LGPL-3.0-only",
-    "License :: OSI Approved :: GNU Lesser General Public License (LGPL)": "LGPL-3.0-only",
     "License :: OSI Approved :: GNU Affero General Public License v3": "AGPL-3.0-only",
     "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)": "AGPL-3.0-or-later",
     "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)": "MPL-2.0",
@@ -799,7 +786,6 @@ _CLASSIFIER_MAP: dict[str, str] = {
     "License :: OSI Approved :: Eclipse Public License 1.0 (EPL-1.0)": "EPL-1.0",
     "License :: OSI Approved :: The Unlicense (Unlicense)": "Unlicense",
     "License :: OSI Approved :: Python Software Foundation License": "PSF-2.0",
-    "License :: OSI Approved :: Artistic License": "Artistic-2.0",
     "License :: OSI Approved :: zlib/libpng License": "Zlib",
     "License :: OSI Approved :: University of Illinois/NCSA Open Source License": "NCSA",
     "License :: CC0 1.0 Universal (CC0 1.0) Public Domain Dedication": "CC0-1.0",
@@ -819,11 +805,12 @@ _CLASSIFIER_MAP: dict[str, str] = {
 #
 # Each row is ``<host>/<path>``. The host must equal the URL's hostname or
 # be a dot-suffix of it (``www.`` and other subdomains of the license
-# steward), and the path must be followed by an explicit boundary — end of
-# path, ``/``, or one of ``_LICENSE_URL_PATH_SUFFIXES`` — so a different
+# steward), and the path, without the ending that names its format or language
+# (``_PAGE_SUFFIX_RE``), must end there or go on with ``/`` — so a different
 # document that merely starts the same way (``…/LICENSE-2.0-with-…``) is not
 # recognized. A host-only row matches every path on that host. First match
-# wins; matching is case-insensitive.
+# wins; matching is case-insensitive. The OSI's pages are named after the
+# license and need no rows (``_osi_page_license``).
 _LICENSE_URL_PREFIXES: tuple[tuple[str, str], ...] = (
     # Apache Foundation
     ("apache.org/licenses/license-2.0", "Apache-2.0"),
@@ -833,33 +820,15 @@ _LICENSE_URL_PREFIXES: tuple[tuple[str, str], ...] = (
     # each maps to the ``-only`` ID — the same reading SPDX gives the
     # deprecated bare ID (``GPL-3.0``).
     ("gnu.org/licenses/lgpl-3.0", "LGPL-3.0-only"),
-    ("gnu.org/licenses/lgpl-3.0-standalone", "LGPL-3.0-only"),
     ("gnu.org/licenses/lgpl-2.1", "LGPL-2.1-only"),
     ("gnu.org/licenses/lgpl-2.0", "LGPL-2.0-only"),
-    ("gnu.org/licenses/lgpl", "LGPL-3.0-only"),
     ("gnu.org/licenses/gpl-3.0", "GPL-3.0-only"),
-    ("gnu.org/licenses/gpl-3.0-standalone", "GPL-3.0-only"),
     ("gnu.org/licenses/gpl-2.0", "GPL-2.0-only"),
     ("gnu.org/licenses/gpl-1.0", "GPL-1.0-only"),
-    ("gnu.org/licenses/gpl", "GPL-3.0-only"),
     ("gnu.org/licenses/agpl-3.0", "AGPL-3.0-only"),
-    ("gnu.org/licenses/agpl-3.0-standalone", "AGPL-3.0-only"),
-    ("gnu.org/licenses/agpl", "AGPL-3.0-only"),
-    ("gnu.org/copyleft/lesser", "LGPL-2.1-only"),
-    ("gnu.org/copyleft/gpl", "GPL-3.0-only"),
-    # OSI canonical, plus the legacy ``<name>-license`` file names
-    ("opensource.org/licenses/mit", "MIT"),
-    ("opensource.org/licenses/mit-license", "MIT"),
-    ("opensource.org/licenses/bsd-3-clause", "BSD-3-Clause"),
-    ("opensource.org/licenses/bsd-2-clause", "BSD-2-Clause"),
-    ("opensource.org/licenses/bsd-license", "BSD-2-Clause"),
-    ("opensource.org/licenses/apache-2.0", "Apache-2.0"),
-    ("opensource.org/licenses/mpl-2.0", "MPL-2.0"),
-    ("opensource.org/licenses/cddl-1.0", "CDDL-1.0"),
-    ("opensource.org/licenses/cddl1.1", "CDDL-1.1"),
-    ("opensource.org/licenses/cddl1", "CDDL-1.0"),
-    ("opensource.org/licenses/isc", "ISC"),
-    ("opensource.org/licenses/isc-license", "ISC"),
+    ("gnu.org/licenses/fdl-1.3", "GFDL-1.3-only"),
+    ("gnu.org/licenses/fdl-1.2", "GFDL-1.2-only"),
+    ("gnu.org/licenses/fdl-1.1", "GFDL-1.1-only"),
     # Eclipse Foundation
     ("eclipse.org/legal/epl-v20", "EPL-2.0"),
     ("eclipse.org/legal/epl-2.0", "EPL-2.0"),
@@ -873,6 +842,9 @@ _LICENSE_URL_PREFIXES: tuple[tuple[str, str], ...] = (
     ("mozilla.org/mpl/2.0", "MPL-2.0"),
     ("mozilla.org/mpl/1.1", "MPL-1.1"),
     ("mozilla.org/mpl/1.0", "MPL-1.0"),
+    ("mozilla.org/mpl/mpl-2.0", "MPL-2.0"),
+    ("mozilla.org/mpl/mpl-1.1", "MPL-1.1"),
+    ("mozilla.org/mpl/mpl-1.0", "MPL-1.0"),
     # GlassFish / Java legacy
     ("glassfish.dev.java.net/public/cddlv1.0", "CDDL-1.0"),
     ("glassfish.java.net/public/cddl-gplv2-ce", "GPL-2.0-with-classpath-exception"),
@@ -899,19 +871,43 @@ _LICENSE_URL_PREFIXES: tuple[tuple[str, str], ...] = (
     ("aopalliance.sourceforge.net/license", "LicenseRef-Public-Domain"),
 )
 
-# File-format and language variants of one license page (``gpl-3.0.html``,
-# ``gpl-3.0.en.html``, ``LICENSE-2.0.txt``). Longest first, so the
-# ``spdx.org`` branch strips ``.en.html`` whole rather than ``.html`` alone.
-_LICENSE_URL_PATH_SUFFIXES: tuple[str, ...] = (
-    ".en.html",
-    ".html",
-    ".htm",
-    ".txt",
-    ".md",
-    ".php",
-    ".json",
-    ".xml",
+# Pages that show whatever version of a license is the current one. Their
+# address names the family and states no version, so it stands for the family
+# alone. Matched as the whole path.
+_UNVERSIONED_LICENSE_URLS: dict[str, str] = {
+    "gnu.org/copyleft/gpl": "GPL",
+    "gnu.org/copyleft/lesser": "LGPL",
+    "gnu.org/licenses/agpl": "AGPL",
+    "gnu.org/licenses/fdl": "GFDL",
+    "gnu.org/licenses/gpl": "GPL",
+    "gnu.org/licenses/lgpl": "LGPL",
+    "mozilla.org/mpl": "MPL",
+}
+
+# What the address of one license page ends in for each format and language it
+# is published in: ``gpl-3.0.html``, ``gpl-3.0.en.html``,
+# ``gpl-3.0-standalone.html``, ``LICENSE-2.0.txt``.
+_PAGE_SUFFIX_RE = re.compile(
+    r"(?:-standalone)?(?:(?:\.[a-z]{2}(?:-[a-z]{2})?)?\.(?:html?|txt|md|php|json|xml))?$",
+    re.IGNORECASE,
 )
+# The directories the GNU project and Mozilla keep a license page in beside
+# its short address: ``/licenses/old-licenses/gpl-2.0.html``,
+# ``/en-US/MPL/1.1/``, ``/media/MPL/1.1/``.
+_PAGE_DIRECTORY_RE = re.compile(
+    r"(?<=^/licenses/)old-licenses/|^/(?:[a-z]{2,3}(?:-[a-z]{2,4})?|media)(?=/mpl(?:/|$))"
+)
+
+# Addresses of the OSI's older pages that neither are an SPDX ID nor hold a
+# name the license is known by.
+_OSI_PAGES: dict[str, str] = {
+    "bsd-license": "BSD-2-Clause",
+    "eclipse-1.0": "EPL-1.0",
+    "ibmpl": "IPL-1.0",
+    "mozilla1.0": "MPL-1.0",
+    "mozilla1.1": "MPL-1.1",
+    "uoi-ncsa": "NCSA",
+}
 
 # Deprecated SPDX IDs that keep a page under ``spdx.org/licenses/`` but are
 # absent from the bundled list (current IDs only). Recognized so an
@@ -964,13 +960,19 @@ _LISTED_IDS_BY_LOWERCASE: dict[str, str] = {
     )
 }
 
+# The same IDs the way the OSI writes them in the address of a page
+# (``/license/gpl-2-0``): the dots are hyphens.
+_LISTED_IDS_BY_SLUG: dict[str, str] = {
+    key.replace(".", "-"): license_id for key, license_id in _LISTED_IDS_BY_LOWERCASE.items()
+}
+
 # The name of a license family and a version, the way package metadata writes
 # them next to each other: ``GPL-3``, ``GPL-v3``, ``EPL v1``, ``LGPL version
 # 2.1``, ``GNU AGPL 3``, ``GNU General Public License v. 2``. ``name`` holds no
 # digit, so it ends where the version starts.
 _FAMILY_AND_VERSION_RE = re.compile(
     r"^(?P<name>[a-z][a-z\s._-]*)(?P<version>\d+(?:\.\d+)*)"
-    r"(?P<suffix>\+|-only|-or-later| only| or later)?$",
+    r"(?P<suffix>\+|[ -]only|-or-later)?$",
     re.IGNORECASE,
 )
 _NAME_SEPARATORS = " \t\r\n._-"
@@ -978,6 +980,7 @@ _NAME_SEPARATORS = " \t\r\n._-"
 _FAMILY_ABBREVIATIONS: dict[str, str] = {
     "academic free license": "afl",
     "affero general public license": "agpl",
+    "affero gpl": "agpl",
     "apache license": "apache",
     "apache public license": "apache",
     "apache software license": "apache",
@@ -995,9 +998,16 @@ _FAMILY_ABBREVIATIONS: dict[str, str] = {
     "educational community license": "ecl",
     "elastic license": "elastic",
     "european union public license": "eupl",
+    "fdl": "gfdl",
+    "free documentation license": "gfdl",
+    "general public library": "gpl",  # typo for "License", seen in POMs
     "general public license": "gpl",
+    "gnu public license": "gpl",
     "lesser general public license": "lgpl",
+    "lesser gpl": "lgpl",
+    "lesser public license": "lgpl",
     "library general public license": "lgpl",
+    "library or lesser general public license": "lgpl",
     "lucent public license": "lpl",
     "mozilla public license": "mpl",
     "mulan permissive software license": "mulanpsl",
@@ -1013,11 +1023,21 @@ _FAMILY_ABBREVIATIONS: dict[str, str] = {
 # The wordings in which one license name is written, each with the one that
 # stands for all of them in the alias table. None drops a word that could be a
 # condition. ``2`` and ``2.0`` stay apart: ``BSD License 2`` is the 2-clause
-# license, ``BSD License 2.0`` names none.
+# license, ``BSD License 2.0`` the revised one of three clauses.
 _NAME_WORDINGS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r'"'), ""),
     (re.compile(r"^the\s+"), ""),
     (re.compile(r"\blicen[cs]es?\b"), "license"),
+    (re.compile(r"\btwo(?=[\s-]clause\b)"), "2"),
+    (re.compile(r"\bthree(?=[\s-]clause\b)"), "3"),
+    (re.compile(r"\bfour(?=[\s-]clause\b)"), "4"),
+    # ``Apache License (Version 2.0)``, ``Modified BSD (3-clause)``
+    (
+        re.compile(
+            r"\((?:(?:version|ver|v)[\s.]*(?=\d))?(\d+(?:\.\d+)+\+?|(?<!\()\d+\+?|\d[\s-]clause)\)"
+        ),
+        r"\1",
+    ),
     # ``, Version 1.0`` (the comma is `_VERSION_COMMA_RE`), ``- v 1.0``,
     # ``v. 1.0``, ``1.0``
     (re.compile(r"(?<![\s._-])[\s._-]*(?:version|ver|v)[\s._-]*(?=\d)"), " v"),
@@ -1029,8 +1049,17 @@ _NAME_WORDINGS: tuple[tuple[re.Pattern[str], str], ...] = (
         " with classpath exception",
     ),
 )
-# A name that ends in the word license, as in ``GPL-3.0 license``.
-_LICENSE_WORD_RE = re.compile(r"\slicen[cs]es?$", re.IGNORECASE)
+# A name that ends in the word license, as in ``GPL-3.0 license``,
+# ``MIT-License`` and ``MIT Licensed``.
+_LICENSE_WORD_RE = re.compile(r"(?<![\s-])[\s-]+licen[cs]e[ds]?$", re.IGNORECASE)
+# A name with a URL behind it, and the pages of the stewards that list their
+# licenses and state none.
+_NAME_BESIDE_URL_RE = re.compile(
+    r"^(?P<name>[^\s:]+(?: [^\s:]+)*?)[,(:-]* \(?(?P<url>https?://[^\s()]+)\)?$", re.IGNORECASE
+)
+_LICENSE_INDEX_RE = re.compile(
+    r"^https?://(?:www\.)?(?:apache|gnu|opensource)\.org/licenses/?$", re.IGNORECASE
+)
 # A name with one parenthesized part, as in ``Mozilla Public License 1.1 (MPL
 # 1.1)`` and ``GNU General Public License (GPL), Version 2``.
 _NAME_IN_PARENS_RE = re.compile(r"^(?P<name>[^()]+)\((?P<short>[^()]+)\)(?P<rest>[^()]*)$")
@@ -1055,23 +1084,65 @@ def is_listed_license(license_id: str) -> bool:
 
 def _family_abbreviation(name: str) -> str:
     """The lowercase abbreviation a license family is listed under, by any name of it."""
-    name = _name_key(name).removeprefix("gnu").strip(_NAME_SEPARATORS)
-    return _FAMILY_ABBREVIATIONS.get(name, name)
+    name = _name_key(name)
+    for spelling in (
+        name,
+        name.removeprefix("gnu").strip(_NAME_SEPARATORS),
+        # ``GPL license``, ``PSF License``
+        name.removeprefix("gnu").removesuffix(" license").strip(_NAME_SEPARATORS),
+    ):
+        family = _FAMILY_ABBREVIATIONS.get(spelling, spelling)
+        if family in _PUBLISHED_VERSIONS:
+            return family
+    return name
 
 
-def names_family_of(name: str, license_id: str) -> bool:
-    """True when ``name`` is the bare name of the family ``license_id`` is a version of.
+def _family_named(name: str) -> str:
+    """The abbreviation of the license family ``name`` is the bare name of, or ``""``.
 
-    ``Eclipse Public License`` and ``Eclipse Public License (EPL)`` for
-    ``EPL-1.0``. A name that says anything more, a version included, is not.
+    ``GPL``, ``Eclipse Public License``, ``Eclipse Public License (EPL)``. A
+    name that says anything more, a version included, is not one.
     """
     match = _NAME_IN_PARENS_RE.match(name)
     names = [match["name"], match["short"]] if match and not match["rest"].strip() else [name]
-    base = license_id.lower().removesuffix("-only").removesuffix("-or-later")
+    families = {_family_abbreviation(each) for each in names}
+    family = families.pop()
+    return family if not families and family in _PUBLISHED_VERSIONS else ""
+
+
+def _family_of_version(license_id: str) -> str:
+    """The abbreviation of the license family ``license_id`` is a version of, or ``""``."""
+    base = license_id.lower().rstrip("+").removesuffix("-only").removesuffix("-or-later")
     family, _, version = base.rpartition("-")
-    return version in _PUBLISHED_VERSIONS.get(family, []) and all(
-        _family_abbreviation(each) == family for each in names
-    )
+    return family if version in _PUBLISHED_VERSIONS.get(family, ()) else ""
+
+
+def is_family_without_version(license_id: str) -> bool:
+    """True for the ID that stands for a license family whose version is not stated.
+
+    ``GPL``, ``MPL``. Not a listed SPDX ID: the versions of a family have
+    different terms, so the name alone can be a violation, when every version
+    of it is one, and never compatible.
+    """
+    return license_id in _UNVERSIONED_FAMILY_IDS.values()
+
+
+def versions_stated_beside(name: str, others: Iterable[str]) -> list[str]:
+    """The entries of ``others`` that state the version ``name`` leaves open.
+
+    ``name`` is a declared license, and ``others`` what a second structured
+    source beside it holds: a license URL's ID, trove classifiers. Empty
+    unless ``name`` is the bare name of a license family. This is the one
+    rule that completes such a name; no version is ever assumed.
+    """
+    if len(name) > _MAX_LICENSE_LENGTH:
+        return []
+    family = _family_named(_plain_name(_CLASSIFIER_PREFIX_RE.sub("", name.strip())))
+    return [
+        other
+        for other in others
+        if family and _family_of_version(normalize_license(other)) == family
+    ]
 
 
 def _published_versions() -> dict[str, list[str]]:
@@ -1094,6 +1165,15 @@ def _version_key(version: str) -> tuple[int, ...]:
 
 _PUBLISHED_VERSIONS = _published_versions()
 
+# What a family with several versions is reported as when none is stated: its
+# abbreviation, in the case of its SPDX IDs.
+_UNVERSIONED_FAMILY_IDS: dict[str, str] = {
+    family: license_id[: len(family)]
+    for license_id in KNOWN_SPDX_IDS
+    for family in _FAMILY_ABBREVIATIONS.values()
+    if license_id.lower().startswith(f"{family}-") and len(_PUBLISHED_VERSIONS[family]) > 1
+}
+
 
 def _family_with_version(key: str) -> str:
     """The listed SPDX ID a license family's name with a version stands for, or ``""``.
@@ -1102,11 +1182,6 @@ def _family_with_version(key: str) -> str:
     ``CDDL-1.0`` and ``GNU General Public License v. 2`` ``GPL-2.0-only``.
     Accepted only when the result is a listed ID, so no version is made up:
     ``GPL-4`` and ``MPL-3`` stand for nothing.
-
-    ``only`` and ``or later`` as words of their own count after a name that is
-    written out (``GNU General Public License v2 or later``). After an
-    abbreviation (``GPLv2 or later``) the ``or`` is read as the operator it is
-    in an expression.
     """
     match = _FAMILY_AND_VERSION_RE.match(key)
     if not match:
@@ -1115,15 +1190,18 @@ def _family_with_version(key: str) -> str:
     version = match["version"]
     if "." not in version:
         version += ".0"
-    suffix = match["suffix"] or ""
-    if suffix.startswith(" ") and "license" not in family:
-        return ""
-    suffix = suffix.replace(" ", "-")
+    suffix = (match["suffix"] or "").replace(" ", "-")
     return _listed_license_id(f"{_family_abbreviation(family)}-{version}{suffix}")
 
 
 def _join_version(text: str) -> str:
-    """``text`` without the commas that stand between a license name and its version."""
+    """``text`` with each version written as one with its license name.
+
+    Without the comma between the two, and with a later-version clause as the
+    ``+`` of an SPDX ID. A ``;`` separates licenses as a comma does.
+    """
+    text = _LATER_VERSION_RE.sub("+", text.replace(";", ","))
+    text = _MINIMUM_VERSION_RE.sub(r" \g<version>+", text)
     return _VERSION_COMMA_RE.sub(" ", text)
 
 
@@ -1146,19 +1224,130 @@ _PLACEHOLDERS: frozenset[str] = frozenset(
     | {key for key, license_id in _LICENSES_BY_NAME_KEY.items() if license_id == "UNKNOWN"}
 )
 
+# A pointer to a file that is named as a license file is, in the words it is
+# written in: ``see LICENSE``, ``refer to the LICENSE.md file for details``.
+_LICENSE_FILE = (
+    r"['\"`<]?(?:licen[cs]es?|copying|readme)"
+    r"(?:\.(?:adoc|html?|lesser|markdown|md|pdf|rst|txt))?['\"`>]?"
+)
+_FILE_POINTER = (
+    r"(?:please )?(?:see|refer to|read|check) (?:licen[cs]e in )?(?:the )?"
+    r"(?:(?:accompanying|attached|bundled|enclosed|included) )?(?:file )?"
+    rf"{_LICENSE_FILE}(?: file)?"
+    r"(?: for (?:the )?(?:(?:complete|full|further|more) )?(?:licen[cs]e )?"
+    r"(?:details?|info|information|terms|text))?"
+)
+_FILE_POINTER_RE = re.compile(
+    rf"(?:{_FILE_POINTER}|\{{? ?file ?[:=]? ?{_LICENSE_FILE} ?\}}?|{_LICENSE_FILE} file)\.?",
+    re.IGNORECASE,
+)
+_MONTH = (
+    r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
+)
+# What package metadata writes around a license name that states nothing about
+# the license. Each is a fixed phrase at one end of the value, or in one place
+# of it, that goes with any license; words of any other kind stay, and the
+# value then names no license.
+_NEUTRAL_WORDINGS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        # ``This software is licensed under the terms of the``
+        r"^(?:(?:this|the) \w+ is )?(?:distributed|licen[cs]ed|provided|released) under "
+        r"(?:(?:the )?terms of )?(?=\S)",
+        r"^licen[cs]e ?: ?(?=[^\s:])",
+        r"^(?:open[ -]source|osi[ -]approved)(?: ?(?:::|[:,-]) ?| )(?=\S)",
+        # ``MIT Open Source License``
+        r" open[ -]source(?= licen[cs]e\b)",
+        # ``MIT (see LICENSE)``, ``Apache 2.0 - see LICENSE for details``
+        rf"(?<!\band)(?<!\bor)(?<!\bwith)(?<!^please)(?<![ ,:(-])[ ,:(-]+{_FILE_POINTER}\)?$",
+        # ``Apache License, Version 2.0 (the "License")``
+        r" \((?:the )?[\"“]licen[cs]e[\"”]\)$",
+        # ``GNU General Public License Version 3, 29 June 2007``: the date in
+        # the license's own heading
+        rf"(?<=\d),? \(?(?:\d{{1,2}} )?{_MONTH} \d{{4}}\)?$",
+        r"(?<!\.)\.+$",
+    )
+)
+
+
+def _plain_name(text: str) -> str:
+    """``text`` without the wording around a license name that states nothing.
+
+    See ``_NEUTRAL_WORDINGS``. A copyright notice behind the name goes too.
+    """
+    text = " ".join(text.split())
+    before = ""
+    while text != before:
+        before = text
+        for wording in _NEUTRAL_WORDINGS:
+            text = wording.sub("", text)
+        notice = _NOTICE_MARK_RE.search(text)
+        if notice and notice.start() and _is_copyright_notice(text[notice.start() :]):
+            text = text[: notice.start()].rstrip(" ,.;-")
+    return text
+
+
+# The mark a copyright notice starts with.
+_NOTICE_MARK_RE = re.compile(r"(?:\bcopyright\b|©|\(c\))", re.IGNORECASE)
+_RIGHTS_RESERVED_RE = re.compile(r"\ball rights reserved\b", re.IGNORECASE)
+# What a notice holds beside the name of the holder: marks, years, ``by``.
+_NOTICE_FILLER_RE = re.compile(
+    r"\bcopyright\b|©|\(c\)|\b(?:19|20)\d\d\b|\bpresent\b|\bby\b|<[^<>\s]*>", re.IGNORECASE
+)
+# The words of a holder that are not written with a capital letter.
+_HOLDER_WORDS = frozenset(
+    {"al", "and", "authors", "contributors", "de", "der", "et", "of", "team", "the", "van", "von"}
+)
+# Words that make a line a statement about the license, not only a notice.
+_TERM_WORD_RE = re.compile(
+    r"\b(?:commercial|confidential|free|gpl|licen[cs]\w*|mit|no|non|not|only|permi\w+|"
+    r"prohibited|proprietary|public|restricted|terms|under|use|without)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_copyright_notice(line: str) -> bool:
+    """True when ``line`` is a copyright notice and says nothing about the license.
+
+    ``(c) 2020 Example Inc.``, ``Copyright 2019-2024 Jane Doe. All rights
+    reserved.`` and ``All rights reserved`` alone. Nothing but the marks, the
+    years and a holder's name may stand in it.
+    """
+    holder, reserved = _RIGHTS_RESERVED_RE.subn(" ", line)
+    if not reserved and not _NOTICE_MARK_RE.match(line.lstrip()):
+        return False
+    if _TERM_WORD_RE.search(holder):
+        return False
+    words = re.findall(r"\w[\w'’-]*", _NOTICE_FILLER_RE.sub(" ", holder))
+    return all(not word[0].islower() or word.lower() in _HOLDER_WORDS for word in words)
+
+
+def _without_notices(raw: str) -> str:
+    """``raw`` without the lines of it that are blank or a copyright notice."""
+    lines = [line for line in raw.splitlines() if line.strip() and not _is_copyright_notice(line)]
+    return "\n".join(lines)
+
 
 def _named_license(text: str) -> str:
     """The license ``text`` is a name of, or ``""``.
 
     The one place a license name is looked up, for a whole declared string
     and for each operand of an expression alike: the URL of a license, the
-    alias table, a listed SPDX ID in any case, a family's name with a version,
-    and any of these with ``license`` behind it or restated in parentheses. A
-    name of a dual license gives an expression, and a placeholder gives
-    ``UNKNOWN``.
+    alias table, a listed SPDX ID in any case, a family's name with a version
+    or without, and any of these with ``license`` behind it, restated in
+    parentheses, or in wording that states nothing (`_NEUTRAL_WORDINGS`). A
+    name of a dual license gives an expression, a placeholder gives
+    ``UNKNOWN``, and a family without a version its abbreviation
+    (:func:`is_family_without_version`).
     """
     if _looks_like_url(text):
         return spdx_from_license_url(text)
+    plain = _plain_name(text)
+    return _license_by_name(text) or (_license_by_name(plain) if plain != text else "")
+
+
+def _license_by_name(text: str) -> str:
+    """The license ``text`` is a name of as it is worded, or ``""``."""
     key = _name_key(text)
     return (
         _LICENSES_BY_NAME_KEY.get(key, "")
@@ -1166,6 +1355,8 @@ def _named_license(text: str) -> str:
         or _family_with_version(key)
         or _name_before_license_word(text)
         or _name_restated_in_parens(text)
+        or _name_beside_url(text)
+        or _UNVERSIONED_FAMILY_IDS.get(_family_named(text), "")
     )
 
 
@@ -1181,8 +1372,27 @@ def _name_before_license_word(text: str) -> str:
         return ""
     license_id = _LICENSES_BY_NAME_KEY.get(_name_key(name), "")
     if not license_id and any(char.isdigit() for char in name):
-        license_id = _named_license(name)
+        license_id = _license_by_name(name)
+    if not license_id:
+        license_id = _UNVERSIONED_FAMILY_IDS.get(_family_named(name), "")
     return "" if license_id in ("UNKNOWN", "Proprietary") else license_id
+
+
+def _name_beside_url(text: str) -> str:
+    """The license of a name with that license's own URL behind it, or ``""``.
+
+    ``Apache License 2.0 http://www.apache.org/licenses/LICENSE-2.0``. The URL
+    of another license, or of a page nobody knows, may be a condition.
+    """
+    match = _NAME_BESIDE_URL_RE.match(text)
+    if not match:
+        return ""
+    name, url = match["name"], match["url"]
+    license_id = _license_by_name(name)
+    stated = spdx_from_license_url(url)
+    if stated and versions_stated_beside(name, [stated]):
+        return stated
+    return license_id if stated == license_id or _LICENSE_INDEX_RE.match(url) else ""
 
 
 def _name_restated_in_parens(text: str) -> str:
@@ -1190,19 +1400,23 @@ def _name_restated_in_parens(text: str) -> str:
 
     The parentheses are left out only when they hold another name of the same
     license (``Mozilla Public License 1.1 (MPL 1.1)``) or of the same family
-    (``Eclipse Public License (EPL) 1.0``). Anything else in them may be a
-    condition (``MIT (non-commercial use only)``) or another license.
+    (``Eclipse Public License (EPL) 1.0``), whose version they may also be the
+    only one to state (``GNU General Public License (GPLv3)``). Anything else
+    in them may be a condition (``MIT (non-commercial use only)``) or another
+    license.
     """
     match = _NAME_IN_PARENS_RE.match(text)
     if not match:
         return ""
     name, short = match["name"].strip(), match["short"].strip()
+    if not match["rest"].strip() and versions_stated_beside(name, [short]):
+        return _named_license(short)
     family = _family_abbreviation(name)
     if family not in _PUBLISHED_VERSIONS or _family_abbreviation(short) != family:
-        license_id = _named_license(name)
+        license_id = _license_by_name(name)
         if license_id in ("", "UNKNOWN") or _named_license(short) != license_id:
             return ""
-    return _named_license(name + match["rest"])
+    return _license_by_name(name + match["rest"])
 
 
 def _url_host_is(host: str, domain: str) -> bool:
@@ -1235,8 +1449,8 @@ def spdx_from_license_url(url: str) -> str:
     host = parts.hostname or ""
     if parts.scheme not in ("http", "https") or not host:
         return ""
-    cased_path = parts.path.rstrip("/")
-    path = cased_path.lower()
+    cased_path = _PAGE_SUFFIX_RE.sub("", parts.path.rstrip("/"), count=1)
+    path = _PAGE_DIRECTORY_RE.sub("", cased_path.lower())
 
     # SPDX canonical (some publishers point directly at SPDX): the ID is the
     # path segment after ``/licenses/``, accepted only when it is a real ID.
@@ -1244,10 +1458,6 @@ def spdx_from_license_url(url: str) -> str:
         if not path.startswith("/licenses/"):
             return ""
         tail = cased_path[len("/licenses/") :].split("/", 1)[0]
-        for suffix in _LICENSE_URL_PATH_SUFFIXES:
-            if tail.lower().endswith(suffix):
-                tail = tail[: -len(suffix)]
-                break
         # A deprecated GNU ID and its ``+`` form each keep a page. Recognize
         # the page by its bare ID and return the current spelling: ``-only``
         # for the bare ID, ``-or-later`` for ``+``. A ``+`` on any other ID
@@ -1257,17 +1467,30 @@ def spdx_from_license_url(url: str) -> str:
             return canonical_license_id(tail).rstrip("+")
         return ""
 
+    if _url_host_is(host, "opensource.org"):
+        return _osi_page_license(path)
     for marker, spdx in _LICENSE_URL_PREFIXES:
         marker_host, slash, marker_path = marker.partition("/")
-        if not _url_host_is(host, marker_host):
-            continue
-        prefix = slash + marker_path
-        if not path.startswith(prefix):
-            continue
-        rest = path[len(prefix) :]
-        if not rest or rest.startswith("/") or rest in _LICENSE_URL_PATH_SUFFIXES:
+        if _url_host_is(host, marker_host) and f"{path}/".startswith(f"{slash}{marker_path}/"):
             return spdx
-    return ""
+    return _UNVERSIONED_LICENSE_URLS.get(host.removeprefix("www.") + path, "")
+
+
+def _osi_page_license(path: str) -> str:
+    """The license of a page below ``opensource.org/licenses/``, or ``""``.
+
+    A page is named after the SPDX ID (``/licenses/GPL-2.0``,
+    ``/license/gpl-2-0``) or, in the older addresses, after the license
+    (``/licenses/mit-license.php``, ``/license/artistic-license-2-0-php``).
+    """
+    match = re.match(r"/licenses?/([^/]+)", path)
+    if not match:
+        return ""
+    page = re.sub(r"-(?:html|php|txt)$", "", match[1])
+    license_id = _OSI_PAGES.get(page) or _LISTED_IDS_BY_SLUG.get(page.replace(".", "-"))
+    if not license_id:
+        license_id = _license_by_name(re.sub(r"(?<=\d)-(?=\d)", ".", page).replace("-", " "))
+    return "" if license_id in ("UNKNOWN", "Proprietary") else canonical_license_id(license_id)
 
 
 def _looks_like_url(value: str) -> bool:
@@ -1410,12 +1633,13 @@ def _canonical_leaf(leaf: str) -> str:
     exception. A custom ``LicenseRef-*`` leaf becomes ``Proprietary``; any
     name :func:`_named_license` knows becomes the license it names, before
     ``WITH`` too, so the risk classes and the pair rules, which key on
-    current SPDX IDs, see one spelling of each license. What follows ``WITH``
-    is kept as written: an exception is recognized by its exact text, so it
-    is never rewritten. A name of a dual license before ``WITH`` is left
-    alone, since nothing says which of the two the exception is for.
+    current SPDX IDs, see one spelling of each license. The same goes for an
+    exception the rules recognize; any other text after ``WITH`` is kept as
+    written. A name of a dual license before ``WITH`` is left alone, since
+    nothing says which of the two the exception is for.
     """
     name, with_keyword, exception = leaf.partition(" WITH ")
+    exception = canonical_exception(exception)
     name = _strip_outer_parens(name)
     term = name + with_keyword + exception
     if _LICENSE_REF_RE.match(term):
@@ -1624,13 +1848,15 @@ def read_license_array(entries: Iterable[str]) -> tuple[str, str]:
     the entries as a choice, and the entries all applying. The second is
     ``""`` when the array holds one license, or a pair that is a choice by
     the license's own terms. An entry that is itself a comma- or
-    slash-separated list contributes its items.
+    slash-separated list contributes its items. A family without a version
+    beside a version of it (``GPL``, ``GPL-2.0-only``) adds no license.
     """
     items: list[str] = []
     for entry in entries:
         items.extend(license_list_items(entry) or (normalize_license(entry),))
     if not items:
         return "UNKNOWN", ""
+    items = [item for item in items if not versions_stated_beside(item, items)] or items
     alternatives = _unconfirmed_alternatives(items)
     return (
         _canonicalize_spdx_operands(" OR ".join(items)),
@@ -1674,6 +1900,27 @@ def declares_proprietary(raw: str) -> bool:
     )
 
 
+def _states_no_license(raw: str) -> bool:
+    """True when ``raw`` says nothing about the license, neither a name nor a condition.
+
+    Empty or a dash, a placeholder (``UNKNOWN``, ``N/A``, ``non-standard``), a
+    URL, a pointer to a bundled license file, or a copyright notice alone. A
+    pointer to a file whose own name says the license is a commercial one
+    (``See EULA``) states that much.
+    """
+    stated = _strip_outer_parens(" ".join(_without_notices(raw).split()))
+    pointer = any(
+        pattern.fullmatch(stated)
+        for pattern in (_FILE_PATH_POINTER_RE, _LICENSE_FILENAME_RE, _FILE_POINTER_RE)
+    )
+    return (
+        not any(char.isalnum() for char in stated)
+        or _looks_like_url(stated)
+        or (pointer and not re.search(r"eula|commercial|proprietary", stated, re.IGNORECASE))
+        or _name_key(_plain_name(stated)) in _PLACEHOLDERS
+    )
+
+
 def declares_unlisted_license(raw: str) -> bool:
     """True when ``raw`` declares a license that is none licenseal knows.
 
@@ -1684,21 +1931,23 @@ def declares_unlisted_license(raw: str) -> bool:
     ``UNKNOWN`` or ``Proprietary`` that :func:`normalize_license` reads, since
     that source may name the very license the value restricts.
 
-    A placeholder (empty, ``UNKNOWN``, ``N/A``, ``non-standard``, a dash), a
-    URL and a pointer to a bundled file declare nothing. Neither does
-    anything longer than a declared value or spread over several lines, which
-    is license text.
+    A value that says nothing declares none (:func:`_states_no_license`).
+    Any other one does, however long it is: a caller whose field may hold a
+    whole license text tells that apart first.
     """
-    stripped = raw.strip()
-    return (
-        len(stripped) <= _MAX_DECLARATION_LENGTH
-        and len(stripped.splitlines()) == 1
-        and any(char.isalnum() for char in stripped)
-        and _name_key(stripped) not in _PLACEHOLDERS
-        and not _looks_like_url(stripped)
-        and not is_license_file_pointer(stripped)
-        and normalize_license(stripped) in ("UNKNOWN", "Proprietary")
+    return len(raw.strip()) > _MAX_LICENSE_LENGTH or (
+        normalize_license(raw) in ("UNKNOWN", "Proprietary") and not _states_no_license(raw)
     )
+
+
+def names_only_listed_licenses(license_id: str) -> bool:
+    """True when every license of the normalized expression ``license_id`` is a listed one.
+
+    False for ``UNKNOWN``, ``Proprietary``, an ID nobody listed and a family
+    without a version, alone or as an operand.
+    """
+    leaves = re.split(r" (?:OR|AND) ", license_id.replace("(", "").replace(")", ""))
+    return all(is_listed_license(split_exception(leaf)[0]) for leaf in leaves)
 
 
 def _normalize_part(raw: str) -> str:
@@ -1770,7 +2019,7 @@ def _normalize_license_inner(
     if not raw or len(raw) > _MAX_LICENSE_LENGTH:
         return "UNKNOWN"
 
-    stripped = raw.strip()
+    stripped = _without_notices(raw).strip()
 
     # URL inputs: some publishers populate the ``license`` field with a
     # URL to the canonical license text (common in Python ``setup.py`` /
@@ -1803,7 +2052,7 @@ def _normalize_license_inner(
         return named
 
     declared = stripped
-    stripped = _join_version(stripped)
+    stripped = _join_version(_plain_name(stripped))
     if part and "/" in stripped:
         return "UNKNOWN"
 
@@ -1826,6 +2075,12 @@ def _normalize_license_inner(
     # Neither reads the whole string when it is a list that names a license
     # beside the pointer or the signal: that license still binds.
     in_expression = any(operator in stripped for operator in (" OR ", " AND ", " WITH "))
+    # A choice is read before the signals: the licenses beside the one that
+    # says proprietary bind too (``AGPL-3.0 or proprietary``).
+    if not in_expression and " or " in stripped.lower():
+        connected = _connected_names(stripped)
+        if connected:
+            return connected
     proprietary = not names_license and (
         is_license_file_pointer(stripped)
         or (not in_expression and _PROPRIETARY_SIGNAL_RE.search(stripped))
@@ -1899,6 +2154,15 @@ def _connected_names(text: str) -> str:
             operands = [_named_license(part) or "UNKNOWN" for part in parts]
         else:
             operands = [_normalize_part(part) for part in parts]
+            if connector == " or " and any(map(_names_license, operands)):
+                # ``AGPL-3.0 or commercial license`` is a choice between two
+                # licenses, one of them custom, as ``AGPL-3.0 OR Commercial`` is.
+                operands = [
+                    "Proprietary"
+                    if operand == "UNKNOWN" and declares_proprietary(part)
+                    else operand
+                    for part, operand in zip(parts, operands, strict=True)
+                ]
         if "UNKNOWN" not in operands:
             return join(operands)
         split_before = True
@@ -2007,7 +2271,7 @@ def unresolved_operand_expression(raw: str) -> str:
     operand that does not resolve holds a comma or a slash: whether such a
     list separator binds tighter than the operator is anyone's guess.
     """
-    text = _INNER_PAREN_SPACE_RE.sub("", " ".join(raw.split()))
+    text = _INNER_PAREN_SPACE_RE.sub("", _join_version(" ".join(raw.split())))
     if len(text) > _MAX_EXPRESSION_LENGTH or _looks_like_spdx(text):
         return ""
     if len(_operator_runs(_strip_outer_parens(text).split(), "OR")) > 1:

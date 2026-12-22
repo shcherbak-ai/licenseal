@@ -550,10 +550,9 @@ def fetch_pep658_metadata(
     starting with whitespace) are folded into the header they continue, each
     one marked by a newline in the returned value (see
     :func:`_parse_pep658_headers`). The caller needs the whole value to decide:
-    a folded ``License-Expression`` is unfolded and validated complete, while a
-    legacy ``License:`` value with any continuation is a license-text body and
-    is refused whole — per the no-prose-extraction rule, the first line of a
-    body must never become the identifier.
+    a folded ``License-Expression`` is unfolded, and a legacy ``License:``
+    value is judged with all of its lines — per the no-prose-extraction rule,
+    the first line of a license text must never become the identifier.
 
     Returns ``None`` for every failed lookup. As in :func:`fetch_registry_json`,
     ``url`` is added to ``not_found`` when the lookup ends on a 404: the wheel

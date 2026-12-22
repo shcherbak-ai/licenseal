@@ -17,6 +17,7 @@ from licenseal.analysis.risk import (
 )
 from licenseal.analysis.spdx import (
     canonical_license_id,
+    is_family_without_version,
     is_listed_license,
     malformed_expression_conjunction,
     normalize_license,
@@ -803,7 +804,8 @@ def _judge(
             reason=(
                 _unread_exception_reason(license_info, [exception])
                 if exception
-                else _unresolved_and_reason(license_info, outcome.unresolved)
+                else _unversioned_family_reason(license_info)
+                or _unresolved_and_reason(license_info, outcome.unresolved)
             ),
         )
 
@@ -945,6 +947,17 @@ def _unresolved_and_reason(license_info: LicenseInfo, unresolved: list[str]) -> 
     )
 
 
+def _unversioned_family_reason(license_info: LicenseInfo) -> str:
+    """Reason for a license family without a version, ``""`` for any other license."""
+    family = license_info.effective_license_id
+    if not is_family_without_version(family):
+        return ""
+    return (
+        f"{license_info.dependency.name} uses {family}, and its metadata does not say which "
+        f"version; the versions have different terms — manual review required"
+    )
+
+
 def _malformed_expression_reason(license_info: LicenseInfo, judged_reason: str) -> str:
     """Reason for a violation found in a malformed license expression.
 
@@ -1069,7 +1082,10 @@ def _build_reason(
                 f"license — manual review required"
             )
         return f"{dep_name} has no license information — manual review required"
-    return f"{dep_name} uses {dep_license} — could not determine compatibility with {project_spdx}"
+    return (
+        _unversioned_family_reason(license_info)
+        or f"{dep_name} uses {dep_license} — could not determine compatibility with {project_spdx}"
+    )
 
 
 def analyze(project_license: str, license_infos: list[LicenseInfo]) -> AnalysisReport:

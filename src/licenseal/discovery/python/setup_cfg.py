@@ -17,9 +17,9 @@ from licenseal.discovery._read import (
 )
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.python import (
-    classifier_license,
     group_for,
     parse_requirement,
+    project_license,
     requirement_dependency,
     requirement_lines,
     with_own_extras,
@@ -216,7 +216,7 @@ def detect_project_license_setup_cfg(setup_cfg: Path) -> str:
 
     Reads ``[metadata] license`` (a raw SPDX-ish string) and falls back to
     the license classifiers in ``[metadata] classifiers`` if the bare
-    license field is empty (:func:`classifier_license`).
+    license field is empty, or states no version (:func:`project_license`).
 
     A value is interpolated when it is read, as setuptools reads it. One that
     cannot be (a stray ``%``, as in ``license = 100% free``, or a reference
@@ -229,11 +229,12 @@ def detect_project_license_setup_cfg(setup_cfg: Path) -> str:
         return ""
     try:
         license_val = config.get("metadata", "license", fallback="").strip()
-        if license_val:
-            return license_val
-        classifiers = config.get("metadata", "classifiers", fallback="")
     except configparser.InterpolationError:
         return ""
+    try:
+        classifiers = config.get("metadata", "classifiers", fallback="")
+    except configparser.InterpolationError:
+        classifiers = ""
     # One to a line, or on a single line separated by commas.
     listed = classifiers.splitlines() if "\n" in classifiers else classifiers.split(",")
-    return classifier_license(line.strip() for line in listed)
+    return project_license(license_val, (line.strip() for line in listed))

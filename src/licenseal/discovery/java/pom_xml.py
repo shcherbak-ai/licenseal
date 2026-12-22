@@ -94,6 +94,7 @@ from pathlib import Path
 
 from defusedxml import ElementTree as DefusedET
 
+from licenseal.analysis.spdx import versions_stated_beside
 from licenseal.discovery._origin import UNRECORDED
 from licenseal.discovery._read import (
     read_xml_bytes,
@@ -791,8 +792,12 @@ def detect_project_license_pom_xml(pom_xml: Path) -> str:
         return ""
     # Use the name when populated; fall back to the URL otherwise (some
     # POMs omit the name and rely on the URL alone, esp. for SPDX-style
-    # identifiers like ``https://spdx.org/licenses/MIT``).
-    names = [name or url for name, url in pom.licenses]
+    # identifiers like ``https://spdx.org/licenses/MIT``), and where the name
+    # is that of a license family and the URL states its version.
+    names = [
+        url if not name or versions_stated_beside(name, [url]) else name
+        for name, url in pom.licenses
+    ]
     if len(names) == 1:
         return names[0]
     return " AND ".join(names)

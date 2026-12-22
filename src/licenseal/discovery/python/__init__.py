@@ -20,7 +20,7 @@ from typing import Any, cast
 
 from packaging.requirements import Requirement
 
-from licenseal.analysis.spdx import read_license_array
+from licenseal.analysis.spdx import read_license_array, versions_stated_beside
 from licenseal.discovery._origin import (
     UNRECORDED,
     git_origin,
@@ -374,14 +374,22 @@ def license_classifiers(classifiers: Iterable[str]) -> list[str]:
     ]
 
 
-def classifier_license(classifiers: Iterable[str]) -> str:
-    """The license a project's trove classifiers declare, ``""`` when they name none.
+def project_license(field: str, classifiers: Iterable[str]) -> str:
+    """The license a project declares, ``""`` when it names none.
+
+    ``field`` is its license field, and the trove classifiers stand in for an
+    empty one. A field that only names a license family (``GPL``) takes its
+    version from the classifiers that state one.
 
     One classifier is its own last part. Several do not say whether they are
     a choice: they are read as one, which a project's license is judged on by
     the strictest of its arms.
     """
     named = license_classifiers(classifiers)
+    if field:
+        named = versions_stated_beside(field, named)
+        if not named:
+            return field
     if len(named) > 1:
         return read_license_array(named)[0]
     return named[0].rsplit("::", 1)[-1].strip() if named else ""

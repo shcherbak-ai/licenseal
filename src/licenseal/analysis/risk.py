@@ -106,6 +106,8 @@ def nests_too_deep(expr: str) -> bool:
 # Family patterns: tried in declaration order; first match wins. Each pattern
 # matches a *simple* SPDX ID (no spaces, parens, or `+`). The simple-ID
 # classifier strips a trailing `+` before matching, so `MPL-2.0+` → MPL-2.0.
+# A copyleft pattern matches the family without a version (`GPL`) as well:
+# every version of it is of that class.
 _RISK_PATTERNS: list[tuple[re.Pattern[str], RiskLevel]] = [
     # Source-available license families — must precede permissive patterns so
     # ``FSL-1.0-Apache-2.0`` (which contains ``Apache-2.0``) classifies as
@@ -120,7 +122,7 @@ _RISK_PATTERNS: list[tuple[re.Pattern[str], RiskLevel]] = [
     (re.compile(r"^Parity-"), RiskLevel.UNKNOWN),
     (re.compile(r"^PolyForm-"), RiskLevel.UNKNOWN),
     # Network copyleft — must precede the GPL pattern since AGPL has its own.
-    (re.compile(r"^AGPL-"), RiskLevel.NETWORK_COPYLEFT),
+    (re.compile(r"^AGPL(?:-|$)"), RiskLevel.NETWORK_COPYLEFT),
     # Strong copyleft. Share-alike on derivative works (CC-BY-SA, ODbL,
     # CDLA-Sharing) is strong copyleft — the share-alike obligation extends
     # to the whole derivative work, not just modifications of the licensed
@@ -128,12 +130,12 @@ _RISK_PATTERNS: list[tuple[re.Pattern[str], RiskLevel]] = [
     # FSF documents it as plain strong copyleft. EUPL is "interoperable
     # copyleft" with a compatibility appendix; by itself its copyleft is
     # "comparable to the GPL's" per the FSF, so strong.
-    (re.compile(r"^GPL-"), RiskLevel.STRONG_COPYLEFT),
+    (re.compile(r"^GPL(?:-|$)"), RiskLevel.STRONG_COPYLEFT),
     # GFDL (GNU Free Documentation License) is GPL-flavoured copyleft for docs.
-    (re.compile(r"^GFDL-"), RiskLevel.STRONG_COPYLEFT),
-    (re.compile(r"^OSL-"), RiskLevel.STRONG_COPYLEFT),
-    (re.compile(r"^EUPL-"), RiskLevel.STRONG_COPYLEFT),
-    (re.compile(r"^CC-BY-SA-"), RiskLevel.STRONG_COPYLEFT),
+    (re.compile(r"^GFDL(?:-|$)"), RiskLevel.STRONG_COPYLEFT),
+    (re.compile(r"^OSL(?:-|$)"), RiskLevel.STRONG_COPYLEFT),
+    (re.compile(r"^EUPL(?:-|$)"), RiskLevel.STRONG_COPYLEFT),
+    (re.compile(r"^CC-BY-SA(?:-|$)"), RiskLevel.STRONG_COPYLEFT),
     (re.compile(r"^ODbL-"), RiskLevel.STRONG_COPYLEFT),
     (re.compile(r"^CDLA-Sharing"), RiskLevel.STRONG_COPYLEFT),
     # Weak copyleft — file-scope reciprocity: modifications to licensed files
@@ -142,10 +144,10 @@ _RISK_PATTERNS: list[tuple[re.Pattern[str], RiskLevel]] = [
     # permissive licenses below, are GPL-incompatible; the coarse matrix can't
     # express that, so ``compatibility._pair_conflict`` surfaces those pairs
     # explicitly when the project license is GPL-family.
-    (re.compile(r"^LGPL-"), RiskLevel.WEAK_COPYLEFT),
-    (re.compile(r"^MPL-"), RiskLevel.WEAK_COPYLEFT),
-    (re.compile(r"^EPL-"), RiskLevel.WEAK_COPYLEFT),
-    (re.compile(r"^CDDL-"), RiskLevel.WEAK_COPYLEFT),
+    (re.compile(r"^LGPL(?:-|$)"), RiskLevel.WEAK_COPYLEFT),
+    (re.compile(r"^MPL(?:-|$)"), RiskLevel.WEAK_COPYLEFT),
+    (re.compile(r"^EPL(?:-|$)"), RiskLevel.WEAK_COPYLEFT),
+    (re.compile(r"^CDDL(?:-|$)"), RiskLevel.WEAK_COPYLEFT),
     # Permissive families
     (re.compile(r"^BSD"), RiskLevel.PERMISSIVE),
     (re.compile(r"^MIT"), RiskLevel.PERMISSIVE),
@@ -367,6 +369,20 @@ _DEPRECATED_WITH_IDS: dict[str, str] = {
 }
 
 
+_EXCEPTIONS_BY_LOWERCASE: dict[str, str] = {
+    exception.lower(): exception
+    for exception in (*_LINKING_EXCEPTIONS, *_ADDED_PERMISSION_EXCEPTIONS)
+}
+
+
+def canonical_exception(exception: str) -> str:
+    """``exception`` in its listed spelling, or as written when it is none of the above.
+
+    SPDX matches exception IDs without regard to case, like license IDs.
+    """
+    return _EXCEPTIONS_BY_LOWERCASE.get(exception.lower(), exception)
+
+
 def _with_expression(leaf: str) -> str:
     """``leaf`` with a deprecated ``-with-`` ID written as the expression it stands for.
 
@@ -472,7 +488,8 @@ def classify_risk(spdx_id: str) -> RiskLevel:
         base, exception = split_exception(expr)
         base_risk = classify_risk(base)
         if exception in _LINKING_EXCEPTIONS:
-            return RiskLevel.WEAK_COPYLEFT if base.startswith("GPL-") else base_risk
+            gpl = base_risk == RiskLevel.STRONG_COPYLEFT and base.startswith("GPL")
+            return RiskLevel.WEAK_COPYLEFT if gpl else base_risk
         if exception in _ADDED_PERMISSION_EXCEPTIONS:
             return base_risk
         return _aggregate([base_risk, RiskLevel.UNKNOWN], prefer_lower=False)

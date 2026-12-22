@@ -207,6 +207,7 @@ If no pattern fits and the user gives no concrete reason, leave unreviewed.
   - **Special case — license list with an unrecognized entry** (`license` is `UNKNOWN` and `reason` says the declared string is *a license list with an entry that did not resolve to a recognized license*): the registry string is a comma- or slash-separated list (`GPL-3.0-only, acme internal license`) whose recognized entries are all violations in this project.
     - Show the user `license_raw` and `actionability.investigate_url` and ask: *"{name} declares '{license_raw}'. What is the part licenseal could not read — a second license you may choose instead, extra terms on top of the first, or only a note?"*
     - A confirmed alternative license the project can take → reviewable with the full `OR` expression as `license`, each operand a value step 6 accepts, and where it was confirmed in `note`. Extra terms, a note, or nobody has confirmed → the violation stands: continue with the context branches for the license named in `reason`.
+  - **Special case — no version** (`license` is a bare `GPL`, `AGPL`, …): ask which version the package states, and record that ID.
   - Context branch — `context.distribution` = internal-use only **and** `context.shipped_artifacts` is empty **and** the license trigger is distribution-based (`GPL-*`, `CC-BY-SA-*`, `EUPL-*`, `ODbL-*`, `CDLA-Sharing-*`, `Sleepycat`, `GFDL-*`, `RPL-*`): copyleft does not trigger without distribution.
     - Ask: *"This is internal-use only with no shipped artifacts, and {license} only triggers on distribution. Confirm you don't ship binaries / source externally?"*
     - Confirmed → reviewable with the internal-use rationale in `note`. Not confirmed → leave unreviewed.
@@ -267,8 +268,8 @@ When the user reports a license in one of those two patterns, write it as a valu
   - **`Proprietary` as one operand of a compound** (e.g. `license == "MIT AND Proprietary"`, verdict `unknown`): the operand is a custom-terms license, usually a `LicenseRef-*` reference, and `license_raw` shows the declared string. Ask the terms questions above about that operand. With recordable terms → reviewable with the full expression as `license` and the arrangement in `note`. Without → leave unreviewed.
   - **Never review a proprietary dependency without recordable terms.** The `note` must name *what permits the use*: an agreement reference, a quoted clause, a ToS URL, or a concise factual description of the binding terms. *"looks fine"* / *"we use it"* / *"we have a contract somewhere"* are not recordable terms. The test: a future reviewer reading the `note` alone can verify, or at least re-check, whether the use is still authorized.
 
-- **UNKNOWN — none of the above** (the registry exposed no license, or one that is not an SPDX ID):
-  - Ask: *"Can you check {actionability.investigate_url} and tell me the actual license?"* Wait for the answer.
+- **UNKNOWN — none of the above** (the registry exposed no license, one that is not an SPDX ID, or a family without a version):
+  - Ask: *"Can you check {actionability.investigate_url} and tell me the actual license, with its version?"* Wait for the answer.
   - The user names it → record it as a license the user reports (above). Unknown → leave unreviewed.
 
 ### 5. Scaffold (or extend) the review file

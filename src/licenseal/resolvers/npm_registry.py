@@ -7,7 +7,12 @@ from collections.abc import Callable
 
 import httpx
 
-from licenseal.analysis.spdx import all_apply_reading, normalize_license, read_license_array
+from licenseal.analysis.spdx import (
+    all_apply_reading,
+    normalize_license,
+    read_license_array,
+    versions_stated_beside,
+)
 from licenseal.discovery.npm._specs import declared_package, published_spec_origin
 from licenseal.models import Dependency, DependencyGroup, Ecosystem, LicenseInfo
 from licenseal.resolvers.deps_dev import resolve_via_deps_dev_stable_get
@@ -124,6 +129,20 @@ def _extract_homepage_url(data: dict) -> str:
     return ""
 
 
+def _license_name(entry: object) -> object:
+    """The license of a ``license`` / ``licenses`` entry, which may be an object.
+
+    That of the legacy ``{"type": ..., "url": ...}`` object is its ``type``,
+    or its URL when the type names a license family and the URL the version.
+    """
+    if not isinstance(entry, dict):
+        return entry
+    name, url = entry.get("type"), entry.get("url")
+    if isinstance(name, str) and isinstance(url, str) and versions_stated_beside(name, [url]):
+        return url
+    return name
+
+
 def _read_legacy_licenses(raw: object) -> tuple[str, str, str]:
     """Read the pre-modern ``licenses`` (plural) field.
 
@@ -140,7 +159,7 @@ def _read_legacy_licenses(raw: object) -> tuple[str, str, str]:
     unread: the entries beside it do not say what it says.
     """
     entries = raw if isinstance(raw, list) else [raw]
-    types = [entry.get("type") if isinstance(entry, dict) else entry for entry in entries]
+    types = [_license_name(entry) for entry in entries]
     names = [value.strip() for value in types if isinstance(value, str)]
     if not names or len(names) != len(types) or not all(names):
         return "", "UNKNOWN", ""
@@ -257,9 +276,7 @@ def resolve_npm_license(
 
     # ``license`` is a string, or the legacy ``{"type": ...}`` object. Any
     # other shape, at either level, carries no license string.
-    license_val = data.get("license", "")
-    if isinstance(license_val, dict):
-        license_val = license_val.get("type")
+    license_val = _license_name(data.get("license", ""))
     raw_license = license_val if isinstance(license_val, str) else ""
     license_id = normalize_license(raw_license)
     # npm defines ``license`` as an SPDX expression: ``,`` and ``/`` between

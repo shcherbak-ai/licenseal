@@ -15,7 +15,7 @@ Every verdict compares a dependency's license with the project's own. licenseal 
 ## When no license is found
 
 - When no manifest in the scanned directory declares a license, the project is checked as `Proprietary` (a closed-source project can use permissive dependencies but not copyleft ones), and the stderr line and the reports say the license is assumed.
-- A declared value that is not a recognised license (`"license": "-"`, a sentence) is not used: the project is checked as `Proprietary`, and a `Warning:` names the file and the value; it does not fail the check.
+- A declared value that is not a recognised license (`"license": "-"`, a sentence, `GPL` where no classifier or license URL beside it states the version) is not used: the project is checked as `Proprietary`, and a `Warning:` names the file and the value; it does not fail the check.
 
 No option sets the project license. A project whose manifests are not in the list above (a Go module, a Gradle build, a `Gemfile` without a gemspec) is therefore checked as `Proprietary`. How a `Proprietary` project is judged is under [How licenseal decides](verdicts.md#the-matrix).
 

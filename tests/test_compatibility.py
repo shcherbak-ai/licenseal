@@ -676,7 +676,6 @@ class TestMalformedExpressionVerdict:
             "Dual GPL-3.0-only",
             "GPL-3.0-only license terms",
             "GPL-3.0-only CustomLicense",
-            "GPL-3.0-only; MIT",
             "GPL-3.0-only & MIT",
             "GPL-3.0-only + MIT",
         ],
@@ -816,33 +815,52 @@ class TestOperandThatDidNotResolve:
         assert result.reason == self._PLAIN_UNKNOWN.format(raw)
 
     @pytest.mark.parametrize(
-        "raw, reported",
+        "raw",
         [
             # The text that cannot be read may be a license the project could
             # have chosen, so the violating choice beside it is not definite.
-            ("GPL-3.0-only OR Some Custom Terms", "UNKNOWN"),
-            ("Some Custom Terms OR GPL-3.0-only", "UNKNOWN"),
-            ("GPL-2.0 or BSD (dual licensed)", "UNKNOWN"),
-            ("BSD or GPL-2.0 (dual licensed)", "UNKNOWN"),
-            ("GPLv3 or later", "UNKNOWN"),
-            ("GPL-3.0-only or commercial license", "Proprietary"),
-            ("see license in LICENSE.txt or GPL-3.0-only", "Proprietary"),
+            "GPL-3.0-only OR Some Custom Terms",
+            "Some Custom Terms OR GPL-3.0-only",
+            "GPL-2.0 or BSD (dual licensed)",
+            "BSD or GPL-2.0 (dual licensed)",
+            "Some Custom Terms or GPLv3 or later",
             # A choice at the top level, whatever its arms hold.
-            ("MIT OR Some Custom Terms", "UNKNOWN"),
-            ("MIT OR GPL-3.0-only AND Some Custom Terms", "UNKNOWN"),
-            ("GPL-3.0-only AND Some Custom Terms OR AGPL-3.0-only", "UNKNOWN"),
-            ("(GPL-3.0-only AND Some Custom Terms) OR GPL-2.0-only", "UNKNOWN"),
-            ("(GPL-3.0-only OR Some Custom Terms)", "UNKNOWN"),
+            "MIT OR Some Custom Terms",
+            "MIT OR GPL-3.0-only AND Some Custom Terms",
+            "GPL-3.0-only AND Some Custom Terms OR AGPL-3.0-only",
+            "(GPL-3.0-only AND Some Custom Terms) OR GPL-2.0-only",
+            "(GPL-3.0-only OR Some Custom Terms)",
         ],
     )
-    def test_string_with_a_choice_at_its_top_level_is_not_read(self, raw, reported):
-        assert normalize_license(raw) == reported
+    def test_string_with_a_choice_at_its_top_level_is_not_read(self, raw):
+        assert normalize_license(raw) == "UNKNOWN"
         result = self._check("MIT", raw)
         assert result.verdict == CompatibilityVerdict.UNKNOWN
         assert result.risk_level == RiskLevel.UNKNOWN
-        assert result.reason == (
-            self._PROPRIETARY if reported == "Proprietary" else self._PLAIN_UNKNOWN.format(raw)
-        )
+        assert result.reason == self._PLAIN_UNKNOWN.format(raw)
+
+    @pytest.mark.parametrize(
+        "raw, license_id",
+        [
+            # A later-version clause is part of the license, not a choice.
+            ("GPLv3 or later", "GPL-3.0-or-later"),
+            ("GPL-3.0-only or commercial license", "GPL-3.0-only OR Proprietary"),
+            ("AGPL-3.0 or commercial", "AGPL-3.0-only OR Proprietary"),
+            ("AGPL-3.0 or proprietary", "AGPL-3.0-only OR Proprietary"),
+            ("AGPL-3.0-only; Proprietary", "AGPL-3.0-only OR Proprietary"),
+            ("AGPL-3.0-only, Proprietary", "AGPL-3.0-only OR Proprietary"),
+            ("see license in LICENSE.txt or GPL-3.0-only", "GPL-3.0-only OR Proprietary"),
+        ],
+    )
+    def test_custom_license_as_the_other_choice_is_read_as_the_operator_reads(
+        self, raw, license_id
+    ):
+        # The custom license is never the one taken, however the choice is
+        # written: ``AGPL-3.0 OR Commercial`` is the control.
+        assert normalize_license(raw) == license_id
+        result = self._check("MIT", raw)
+        assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
+        assert self._check("MIT", "AGPL-3.0 OR Commercial").verdict == result.verdict
 
     def test_well_formed_choice_with_a_one_word_operand_is_the_control(self):
         # An unrecognized choice of one word is a well-formed expression: it
@@ -872,14 +890,13 @@ class TestOperandThatDidNotResolve:
             # Sentences with "and" / "or" in which no operand is a license.
             ("Free for personal and commercial use", "Proprietary"),
             ("See the LICENSE and NOTICE files", "UNKNOWN"),
-            ("This software is licensed under the GPL and may be redistributed", "UNKNOWN"),
+            ("This software uses the GPL and may be redistributed", "UNKNOWN"),
             ("Licensed under the GPL-3.0-only or any later version", "UNKNOWN"),
             ("you can redistribute it and/or modify it under the GPL-3.0-only", "UNKNOWN"),
             ("Proprietary and confidential", "Proprietary"),
             # An operand is a license the project can take.
             ("MIT or similar permissive terms", "UNKNOWN"),
             ("BSD and other open source terms", "UNKNOWN"),
-            ("LGPL-2.1 or later", "UNKNOWN"),
             ("Dual licensed under MIT or commercial terms", "Proprietary"),
         ],
     )
@@ -896,7 +913,11 @@ class TestOperandThatDidNotResolve:
         "raw, judged_as",
         [
             ("GPL-3.0-only and see the LICENSE file for details", "GPL-3.0-only AND UNKNOWN"),
-            ("Dual MIT and GPL", "GPL-3.0-only AND UNKNOWN"),
+            ("Dual MIT and GPL", "GPL AND UNKNOWN"),
+            (
+                "This software is licensed under the GPL and may be redistributed",
+                "GPL AND UNKNOWN",
+            ),
         ],
     )
     def test_prose_with_a_violating_license_as_a_whole_operand_is_a_violation(self, raw, judged_as):
@@ -1738,6 +1759,44 @@ class TestGplIncompatibleLicense:
         assert result.verdict == CompatibilityVerdict.COMPATIBLE
         result = check_compatibility("GPL-3.0-only", _make_license_info("ISC AND OpenSSL"))
         assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
+
+
+class TestLicenseFamilyWithoutAVersion:
+    """A license whose version no source states is judged by what holds for
+    every version of it, which is never that the project can take it."""
+
+    @pytest.mark.parametrize(
+        ("project", "family", "verdict"),
+        [
+            ("MIT", "GPL", CompatibilityVerdict.INCOMPATIBLE),
+            ("MIT", "AGPL", CompatibilityVerdict.INCOMPATIBLE),
+            ("MIT", "OSL", CompatibilityVerdict.INCOMPATIBLE),
+            ("MIT", "LGPL", CompatibilityVerdict.UNKNOWN),
+            ("MIT", "MPL", CompatibilityVerdict.UNKNOWN),
+            ("MIT", "ZPL", CompatibilityVerdict.UNKNOWN),
+            ("MIT", "Artistic", CompatibilityVerdict.UNKNOWN),
+            ("GPL-3.0-only", "GPL", CompatibilityVerdict.UNKNOWN),
+            ("GPL-2.0-only", "LGPL", CompatibilityVerdict.UNKNOWN),
+            ("GPL-3.0-only", "MPL", CompatibilityVerdict.UNKNOWN),
+            ("GPL-3.0-only", "OSL", CompatibilityVerdict.UNKNOWN),
+        ],
+    )
+    def test_verdict(self, project, family, verdict):
+        result = check_compatibility(project, _make_license_info(family))
+        assert result.verdict == verdict
+        assert ("does not say which version" in result.reason) == (
+            verdict == CompatibilityVerdict.UNKNOWN
+        )
+
+    def test_choice_beside_it_is_taken(self):
+        result = check_compatibility("MIT", _make_license_info("GPL OR MIT"))
+        assert result.verdict == CompatibilityVerdict.COMPATIBLE
+        result = check_compatibility("GPL-3.0-only", _make_license_info("GPL AND MIT"))
+        assert result.verdict == CompatibilityVerdict.UNKNOWN
+
+    def test_is_no_project_license(self):
+        assert not is_recognised_project_license("GPL")
+        assert is_recognised_project_license("GPL-3.0")
 
 
 class TestCopyleftOfAnotherFamily:
@@ -3732,14 +3791,23 @@ class TestUnreadableOperandDrivesTheExitCode:
                 "UNKNOWN",
             ),
             ("GPL-3.0-only OR Some Custom Terms", [], 1, "unknown", "unknown", "UNKNOWN"),
-            ("GPLv3 or later", ["--no-strict"], 0, "unknown", "unknown", "UNKNOWN"),
+            # Not beside text that can: a later-version clause, and a custom
+            # license, which is never the choice taken.
+            (
+                "GPLv3 or later",
+                ["--no-strict"],
+                1,
+                "incompatible",
+                "strong-copyleft",
+                "GPL-3.0-or-later",
+            ),
             (
                 "GPL or commercial license",
                 ["--no-strict"],
-                0,
-                "unknown",
-                "unknown",
-                "Proprietary",
+                1,
+                "incompatible",
+                "strong-copyleft",
+                "GPL OR Proprietary",
             ),
             # A one-word operand is a well-formed expression: the control.
             (
@@ -3756,7 +3824,7 @@ class TestUnreadableOperandDrivesTheExitCode:
             ("MIT OR Some Custom Terms", ["--no-strict"], 0, "unknown", "unknown", "UNKNOWN"),
             ("Dual GPL-3.0-only", ["--no-strict"], 0, "unknown", "unknown", "UNKNOWN"),
             (
-                "This software is licensed under the GPL and may be redistributed",
+                "This software uses the GPL and may be redistributed",
                 ["--no-strict"],
                 0,
                 "unknown",

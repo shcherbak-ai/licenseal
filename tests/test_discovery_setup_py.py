@@ -113,6 +113,23 @@ class TestSetupPyLicense:
         )
         assert detect_project_license_setup_py(tmp_path / "setup.py") == "BSD-3-Clause"
 
+    def test_family_takes_its_version_from_a_classifier(self, tmp_path):
+        _write(
+            tmp_path / "setup.py",
+            """\
+            from setuptools import setup
+            setup(
+                license="LGPL",
+                classifiers=[
+                    "License :: OSI Approved :: GNU Lesser General Public License v3 (LGPLv3)",
+                ],
+            )
+            """,
+        )
+        assert detect_project_license_setup_py(tmp_path / "setup.py") == (
+            "GNU Lesser General Public License v3 (LGPLv3)"
+        )
+
     def test_classifier_fallback_via_name_reference(self, tmp_path):
         # Classifiers can also live in a module-level constant referenced by
         # name — mirror the install_requires resolution path.

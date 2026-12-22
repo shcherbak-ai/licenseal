@@ -42,8 +42,8 @@ from licenseal.discovery._read import (
 )
 from licenseal.discovery._walk import walk_project_files, walk_project_files_matching
 from licenseal.discovery.python import (
-    classifier_license,
     group_for,
+    project_license,
     requirement_dependency,
     requirement_lines,
     with_own_extras,
@@ -856,16 +856,17 @@ def detect_project_license_setup_py(setup_py: Path) -> str:
     """Return the license one ``setup.py`` gives its ``setup(...)`` call, or ``""``.
 
     The license classifiers stand in for a ``license`` argument that is
-    missing or not written out (:func:`classifier_license`).
+    missing, not written out, or states no version (:func:`project_license`).
     """
     evaluated = _evaluated(setup_py, record_failure=True)
     for arguments, _ in evaluated.file.found if evaluated is not None else ():
         declared = arguments.get("license")
-        if isinstance(declared, str) and declared:
-            return declared
         classifiers = arguments.get("classifiers")
         listed = classifiers if isinstance(classifiers, list) else []
-        named = classifier_license(item for item in listed if isinstance(item, str))
+        named = project_license(
+            declared if isinstance(declared, str) else "",
+            (item for item in listed if isinstance(item, str)),
+        )
         if named:
             return named
     return ""
