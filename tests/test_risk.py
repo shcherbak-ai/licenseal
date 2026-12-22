@@ -218,12 +218,13 @@ class TestPatternBasedClassification:
             ("MS-PL", RiskLevel.PERMISSIVE),
             ("NTP", RiskLevel.PERMISSIVE),
             ("PHP-3.01", RiskLevel.PERMISSIVE),
-            ("Sendmail", RiskLevel.PERMISSIVE),
             ("Vim", RiskLevel.PERMISSIVE),
             ("W3C", RiskLevel.PERMISSIVE),
             # Weak copyleft via override (no family prefix).
             ("MS-RL", RiskLevel.WEAK_COPYLEFT),
             ("IPL-1.0", RiskLevel.WEAK_COPYLEFT),
+            # Redistribution comes with the source or is free of charge.
+            ("Sendmail", RiskLevel.WEAK_COPYLEFT),
             # Strong copyleft via override.
             ("RPL-1.5", RiskLevel.STRONG_COPYLEFT),
             # Sleepycat / Berkeley DB: source disclosure extends to any

@@ -189,7 +189,6 @@ _RISK_OVERRIDES: dict[str, RiskLevel] = {
     "OpenSSL": RiskLevel.PERMISSIVE,
     "PHP-3.01": RiskLevel.PERMISSIVE,
     "PostgreSQL": RiskLevel.PERMISSIVE,
-    "Sendmail": RiskLevel.PERMISSIVE,
     "Spencer-86": RiskLevel.PERMISSIVE,
     "Spencer-94": RiskLevel.PERMISSIVE,
     "Spencer-99": RiskLevel.PERMISSIVE,
@@ -204,6 +203,9 @@ _RISK_OVERRIDES: dict[str, RiskLevel] = {
     # Weak copyleft with no family prefix.
     "MS-RL": RiskLevel.WEAK_COPYLEFT,  # Microsoft Reciprocal License
     "IPL-1.0": RiskLevel.WEAK_COPYLEFT,  # IBM Public License
+    # Redistribution, modified or not, comes with the source of sendmail under
+    # substantially the same terms, or is free of charge.
+    "Sendmail": RiskLevel.WEAK_COPYLEFT,
     # Strong copyleft with no family prefix.
     "RPL-1.1": RiskLevel.STRONG_COPYLEFT,  # Reciprocal Public License
     "RPL-1.5": RiskLevel.STRONG_COPYLEFT,
