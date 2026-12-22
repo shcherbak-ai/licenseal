@@ -17,7 +17,7 @@ from collections.abc import Iterable
 
 from licenseal._graph import compute_direct_ancestors
 from licenseal.discovery._origin import UNRECORDED, hosted_git_origin
-from licenseal.models import Dependency, DependencyGroup, Ecosystem
+from licenseal.models import Dependency, DependencyGroup, Ecosystem, strip_url_credentials
 
 # (name, version, origin) of a lockfile entry. The origin is empty for a CRAN
 # package and None for a local package of this project.
@@ -47,7 +47,7 @@ def hosted_origin(source: str, username: str, repository: str, revision: str, ho
 
 def source_label_origin(source: str) -> str:
     """Origin of a package whose lockfile entry records a source label and no locator."""
-    return source or UNRECORDED
+    return strip_url_credentials(source) or UNRECORDED
 
 
 def _reachable(edges: dict[str, set[str]], roots: set[str]) -> set[str]:

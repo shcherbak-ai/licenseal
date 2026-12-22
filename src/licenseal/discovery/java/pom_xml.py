@@ -103,7 +103,7 @@ from licenseal.discovery._read import (
 )
 from licenseal.discovery._tokens import LONGEST_NAMED_VALUE
 from licenseal.discovery._walk import walk_project_files
-from licenseal.models import Dependency, DependencyGroup, Ecosystem
+from licenseal.models import Dependency, DependencyGroup, Ecosystem, strip_url_credentials
 
 # Maven POM XML lives in this namespace (stable since Maven 2).
 _POM_NS = "http://maven.apache.org/POM/4.0.0"
@@ -739,7 +739,7 @@ def discover_pom_xml_dependencies(
             if scope == "system":
                 # A JAR on the local filesystem, never a repository artifact,
                 # and not something the scan reads wherever it lies.
-                origin, version = system_path or UNRECORDED, ""
+                origin, version = strip_url_credentials(system_path) or UNRECORDED, ""
             out.append(
                 Dependency(
                     name=coord,

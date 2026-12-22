@@ -144,6 +144,11 @@ class TestOriginStrings:
             ("../relative/path", "../relative/path"),
             # An ``@`` after the host is part of the path, not user-info.
             ("https://example.org/a/b@v1", "https://example.org/a/b@v1"),
+            # A mirror that takes the URL it serves as its path.
+            (
+                "https://mirror.example/https://user:pw@example.org/p.tgz",
+                "https://mirror.example/https://example.org/p.tgz",
+            ),
         ],
     )
     def test_strip_credentials(self, url, expected):
@@ -6326,3 +6331,160 @@ class TestPythonLocationNames:
             "../": "../",
         }
         assert respx.calls.call_count == 0
+
+
+_WITH_PASSWORD = "https://user:s3cret@git.example.org/team/pkg"
+
+
+def _npm_lock(entry: dict) -> dict[str, str]:
+    packages = {"": {"dependencies": {"pkg": "^1.0.0"}}, "node_modules/pkg": entry}
+    return {
+        "package.json": json.dumps({"dependencies": {"pkg": "^1.0.0"}}),
+        "package-lock.json": json.dumps({"lockfileVersion": 3, "packages": packages}),
+    }
+
+
+class TestCredentialsOfAUrlReachNoOutput:
+    """A URL can hold a password, and a manifest or a lockfile can hold a URL
+    in any of its values: a version, a file to include, the project's license."""
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("files", "shown"),
+        [
+            pytest.param(
+                _npm_lock({"version": f"git+{_WITH_PASSWORD}.git#0123abcd"}),
+                "git+https://git.example.org/team/pkg.git@0123abcd",
+                id="npm-lockfile-version",
+            ),
+            pytest.param(
+                {
+                    "mix.exs": "defmodule A.MixProject do\n  use Mix.Project\n"
+                    '  def project, do: [app: :a, deps: [{:pkg, "~> 1.0"}]]\nend\n',
+                    "mix.lock": f'%{{\n  "pkg": {{:hex, :pkg, "{_WITH_PASSWORD}", "abc", [:mix], '
+                    '[], "hexpm", "def"},\n}\n',
+                },
+                "https://git.example.org/team/pkg",
+                id="hex-lockfile-version",
+            ),
+            pytest.param(
+                {"package.json": json.dumps({"dependencies": {_WITH_PASSWORD: "^1.0.0"}})},
+                "https://git.example.org/team/pkg",
+                id="name",
+            ),
+            pytest.param(
+                {"package.json": json.dumps({"dependencies": {"a": f"npm:{_WITH_PASSWORD}@1"}})},
+                "https://git.example.org/team/pkg",
+                id="npm-alias",
+            ),
+            pytest.param(
+                {"requirements.txt": "https://user:s3cret@git.example.org\n"},
+                "git.example.org",
+                id="python-url-without-a-path",
+            ),
+            pytest.param(
+                {"requirements.txt": f"-r {_WITH_PASSWORD}/r.txt?token=s3cret\n"},
+                "references 'https://git.example.org/team/pkg/r.txt', which is a URL",
+                id="requirements-include",
+            ),
+            pytest.param(
+                {"setup.cfg": f"[options]\ninstall_requires = file: {_WITH_PASSWORD}\n"},
+                "references 'https://git.example.org/team/pkg', which is a URL",
+                id="setuptools-file",
+            ),
+            pytest.param(
+                {
+                    "App.csproj": '<Project Sdk="Microsoft.NET.Sdk"/>',
+                    "Directory.Build.props": '<Project><Import Project="'
+                    f'https://user:s3cret{"x" * 120}@git.example.org/a.props"/></Project>',
+                },
+                "references 'https://git.example.org/a.props'",
+                id="msbuild-import-that-is-cut",
+            ),
+            pytest.param(
+                {
+                    "App.csproj": '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference '
+                    f'Include="{_WITH_PASSWORD}.csproj"/></ItemGroup></Project>'
+                },
+                "https://git.example.org/team/pkg.csproj",
+                id="msbuild-project-reference",
+            ),
+            pytest.param(
+                {
+                    "pom.xml": "<project><dependencies><dependency><groupId>g</groupId>"
+                    "<artifactId>a</artifactId><version>1</version><scope>system</scope>"
+                    f"<systemPath>{_WITH_PASSWORD}</systemPath></dependency></dependencies>"
+                    "</project>"
+                },
+                "https://git.example.org/team/pkg",
+                id="maven-system-path",
+            ),
+            pytest.param(
+                {
+                    "DESCRIPTION": "Package: a\nImports: pkg\n",
+                    "packrat/packrat.lock": "PackratFormat: 1.4\n\nPackage: pkg\n"
+                    f"Source: {_WITH_PASSWORD}\nVersion: 1.0\n",
+                },
+                "https://git.example.org/team/pkg",
+                id="packrat-source",
+            ),
+            pytest.param(
+                {"Pipfile": f'[packages]\npkg = {{path = "{_WITH_PASSWORD}"}}\n'},
+                "https://git.example.org/team/pkg",
+                id="url-in-the-place-of-a-path",
+            ),
+            pytest.param(
+                {
+                    "Cargo.toml": '[package]\nname = "a"\n[dependencies]\n'
+                    f'pkg = {{git = "{_WITH_PASSWORD}", rev = "{_WITH_PASSWORD}"}}\n'
+                },
+                "git+https://git.example.org/team/pkg@https://git.example.org/team/pkg",
+                id="url-in-the-place-of-a-revision",
+            ),
+            pytest.param(
+                {"package.json": json.dumps({"license": _WITH_PASSWORD})},
+                "declares the license 'https://git.example.org/team/pkg'",
+                id="project-license",
+            ),
+        ],
+    )
+    def test_in_no_format_request_or_review_file(self, tmp_path, files, shown):
+        _refuse_everything_else()
+        for name, text in files.items():
+            _write(tmp_path / name, text)
+        review = tmp_path / REVIEW_FILE_NAME
+        runs = [
+            ["check", "-f", "json"],
+            ["check", "-f", "markdown"],
+            ["check", "-f", "table"],
+            ["init-review-file"],
+        ]
+        for command, *options in runs:
+            result = CliRunner().invoke(main, [command, "--path", str(tmp_path), "--dev", *options])
+            assert isinstance(result.exception, SystemExit | None), result.exception
+            assert "s3cret" not in result.output, options
+            if "json" in options:
+                assert shown in result.output
+        assert not review.exists() or "s3cret" not in review.read_text(encoding="utf-8")
+        assert _requests_mentioning("s3cret") == []
+
+    def test_review_source_copied_from_the_manifest_matches_the_origin(self):
+        origin = git_origin(f"git+{_WITH_PASSWORD}.git", "v1")
+        copied = f"git+{_WITH_PASSWORD}.git@v1"
+        assert source_review_key("npm", "pkg", copied) == source_review_key("npm", "pkg", origin)
+        assert "s3cret" not in source_review_key("npm", "pkg", copied)
+
+    def test_an_invalid_reviewed_license_is_named_without_them(self, tmp_path):
+        _review_file(
+            tmp_path,
+            f"""\
+            [[review]]
+            ecosystem = "npm"
+            package = "pkg"
+            version = "1.0.0"
+            license = "{_WITH_PASSWORD}"
+            """,
+        )
+        with pytest.raises(click.ClickException) as caught:
+            load_review_file(tmp_path)
+        assert "'https://git.example.org/team/pkg'" in caught.value.message

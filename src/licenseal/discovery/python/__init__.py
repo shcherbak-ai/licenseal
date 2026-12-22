@@ -33,7 +33,7 @@ from licenseal.discovery._read import (
     record_unread_declaration,
     typed_field,
 )
-from licenseal.models import Dependency, DependencyGroup, Ecosystem
+from licenseal.models import Dependency, DependencyGroup, Ecosystem, strip_url_credentials
 
 # Everything ``Requirement(text)`` raises on text it cannot parse.
 # ``InvalidRequirement`` is a ``ValueError``. The marker parser adds the rest:
@@ -149,7 +149,7 @@ def _location_name(location: str) -> str:
     bare ``.whl``, the root) names nothing: the location as written is the
     name then, so the requirement is neither dropped nor called ``*``.
     """
-    main, _, fragment = location.partition("#")
+    main, _, fragment = strip_url_credentials(location).partition("#")
     egg = _EGG_RE.search(fragment)
     if egg:
         return egg.group("name")

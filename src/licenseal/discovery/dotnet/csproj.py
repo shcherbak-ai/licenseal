@@ -83,7 +83,7 @@ from licenseal.discovery.dotnet._msbuild import (
     read_document,
     split_list,
 )
-from licenseal.models import Dependency, DependencyGroup, Ecosystem
+from licenseal.models import Dependency, DependencyGroup, Ecosystem, strip_url_credentials
 
 # File extensions we treat as .NET project files. All three share the
 # MSBuild schema; ``.vcxproj`` (C++) and ``.shproj`` (shared) are
@@ -262,7 +262,7 @@ def _project_reference_dependencies(
                     ecosystem=Ecosystem.DOTNET,
                     group=DependencyGroup.PROD,
                     source=project_file.relative_to(scan_root).as_posix(),
-                    origin=written,
+                    origin=strip_url_credentials(written),
                 )
             )
     return out

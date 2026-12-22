@@ -8,6 +8,25 @@ from enum import StrEnum
 
 _PEP503_SEPARATORS_RE = re.compile(r"[-_.]+")
 
+# ``://user:secret@host``: everything up to the last ``@`` of the authority is
+# user-info.
+_USERINFO_RE = re.compile(r"(?<=://)[^/?#]*@")
+_QUERY_RE = re.compile(r"\?[^#]*")
+
+
+def strip_url_credentials(text: str) -> str:
+    """Return ``text`` without the user-info and the query string of a URL it holds.
+
+    A token is written into a URL as user-info (``https://token@host/…``) or as
+    a query parameter (``…?private_token=…``). Neither is needed to say what a
+    URL points at, so both are dropped whatever they hold. Text without a URL
+    is returned as it is.
+    """
+    before, separator, url = text.partition("://")
+    if not separator:
+        return text
+    return before + _QUERY_RE.sub("", _USERINFO_RE.sub("", separator + url))
+
 
 class Ecosystem(StrEnum):
     """Package ecosystem."""
@@ -157,6 +176,17 @@ class Dependency:
     # registry walks and for a direct dep declared with a range or with no
     # constraint; False for every row a lockfile supplies.
     version_estimated: bool = False
+
+    def __post_init__(self) -> None:
+        """Keep the credentials of a URL out of what is reported and looked up.
+
+        A manifest or a lockfile can hold a URL where a name or a version
+        belongs. ``origin`` was built without credentials, and is left alone:
+        the ``@`` of a revision can follow the host in it.
+        """
+        self.name = strip_url_credentials(self.name)
+        self.version_constraint = strip_url_credentials(self.version_constraint)
+        self.registry_name = strip_url_credentials(self.registry_name)
 
     @property
     def is_transitive(self) -> bool:

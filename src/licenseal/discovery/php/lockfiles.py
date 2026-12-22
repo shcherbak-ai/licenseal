@@ -59,7 +59,7 @@ from licenseal.discovery.php._repositories import (
     package_origin,
     repository_url,
 )
-from licenseal.models import Dependency, DependencyGroup, Ecosystem
+from licenseal.models import Dependency, DependencyGroup, Ecosystem, strip_url_credentials
 
 # What a gap names when an entry of ``packages`` / ``packages-dev``, or a
 # field inside one, is not the type the lockfile format defines.
@@ -363,7 +363,7 @@ def extract_composer_lock_licenses(path: Path, scan_root: Path) -> LockfileLicen
     packages are left out: they have no row to resolve a license for.
     """
     return {
-        (entry.key, entry.version, entry.origin): entry.license
+        (entry.key, entry.version, entry.origin): strip_url_credentials(entry.license)
         for entry in _read_entries(path, scan_root)
         if entry.origin is not None
     }

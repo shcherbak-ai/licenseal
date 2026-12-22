@@ -75,7 +75,7 @@ from licenseal.discovery.rust.cargo_toml import (
     detect_project_license_cargo_toml,
     discover_cargo_toml_dependencies,
 )
-from licenseal.models import Dependency, DependencyGroup
+from licenseal.models import Dependency, DependencyGroup, strip_url_credentials
 
 
 @dataclass(frozen=True)
@@ -176,7 +176,8 @@ def detect_project_license(
             if is_manifest(path.name):
                 declared = probe(path)
                 if declared:
-                    declarations.append((path.name, declared, normalize(declared)))
+                    shown = strip_url_credentials(declared)
+                    declarations.append((path.name, shown, normalize(declared)))
     if not declarations:
         return ProjectLicense()
     manifest, declared, spdx = declarations[0]

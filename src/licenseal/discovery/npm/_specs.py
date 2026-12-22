@@ -21,6 +21,7 @@ from licenseal.discovery._origin import (
     url_origin,
     written_path,
 )
+from licenseal.models import strip_url_credentials
 
 # The hosting shorthands npm expands, and the host each one names.
 _HOSTED_PREFIXES = {
@@ -136,7 +137,7 @@ def unpack_alias(spec: str) -> tuple[str, str] | None:
     """
     if not spec.startswith("npm:"):
         return None
-    target = spec[len("npm:") :]
+    target = strip_url_credentials(spec[len("npm:") :])
     if not target or _RANGE_START_RE.match(target):
         return None
     # The ``@`` that starts a scoped name separates nothing.

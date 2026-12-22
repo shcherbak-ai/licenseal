@@ -37,4 +37,4 @@ No option turns the registry lookup off, for one package or for all. If the name
 
 ## Sources in reports
 
-An off-registry source is written to a report or a scaffolded review file with the user-info part of a URL and its query string removed, so a token embedded in a repository or download URL reaches neither file.
+A URL from a manifest or a lockfile is shown without its user-info part and its query string, so a token embedded in a repository or download URL reaches no report, no scaffolded review file, and no message on stderr.

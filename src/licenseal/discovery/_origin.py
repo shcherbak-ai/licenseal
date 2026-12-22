@@ -33,6 +33,7 @@ from pathlib import Path
 
 from licenseal.discovery._read import followed_inside
 from licenseal.discovery._walk import is_walked_directory
+from licenseal.models import strip_url_credentials
 
 # What an origin reads when a lockfile marks a package as not coming from the
 # registry and records nothing that locates it.
@@ -40,9 +41,6 @@ UNRECORDED = "unrecorded source"
 # The origin of an R package from the Bioconductor repository.
 BIOCONDUCTOR = "Bioconductor"
 
-# ``scheme://user:secret@host`` — everything up to the last ``@`` of the
-# authority is user-info.
-_USERINFO_RE = re.compile(r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@")
 # ``user@host:path``, the scp-like form git accepts in place of a URL.
 _SCP_USER_RE = re.compile(r"^[^/@:\s]+@(?=[^/:\s]+:)")
 _QUERY_RE = re.compile(r"\?[^#]*")
@@ -59,12 +57,10 @@ _URL_USER_RE = re.compile(r"^[^/@]+@")
 def strip_credentials(url: str) -> str:
     """Return ``url`` without user-info and without a query string.
 
-    A token is written into a URL as user-info (``https://token@host/…``) or
-    as a query parameter (``…?private_token=…``). Neither is needed to say
-    where a dependency comes from, so both are dropped whatever they hold.
+    :func:`strip_url_credentials`, for a value that is known to be a location:
+    the scp-like form and a location without a scheme lose them too.
     """
-    url = _USERINFO_RE.sub(r"\g<scheme>", url.strip())
-    url = _SCP_USER_RE.sub("", url)
+    url = _SCP_USER_RE.sub("", strip_url_credentials(url.strip()))
     return _QUERY_RE.sub("", url)
 
 
@@ -80,7 +76,7 @@ def git_origin(url: str, revision: str = "", *, vcs: str = "git") -> str:
         vcs = prefixed.group("vcs")
         url = url.strip()[prefixed.end() :]
     origin = f"{vcs}+{strip_credentials(url)}"
-    revision = revision.strip()
+    revision = strip_url_credentials(revision.strip())
     return f"{origin}@{revision}" if revision else origin
 
 
@@ -243,9 +239,10 @@ def same_source(
 def written_path(path: str) -> str:
     """A path as a file writes it, without a ``file:`` scheme and its host.
 
-    Text only: nothing is looked up on disk.
+    Text only: nothing is looked up on disk. A URL that stands in the path's
+    place loses its credentials.
     """
-    written = path.strip()
+    written = strip_url_credentials(path.strip())
     if written.startswith("file:"):
         written = written[len("file:") :]
         if written.startswith("//"):

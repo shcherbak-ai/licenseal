@@ -39,6 +39,7 @@ from licenseal.discovery._read import (
     rejected_path_reference,
 )
 from licenseal.discovery._tokens import LONGEST_NAMED_VALUE
+from licenseal.models import strip_url_credentials
 
 # The namespace of project files written before the SDK style, which has none.
 _NAMESPACE = "{http://schemas.microsoft.com/developer/msbuild/2003}"
@@ -431,7 +432,9 @@ class Evaluation:
                 elif not (section.optional or _looks_for_a_file(element)):
                     why = "is not there"
             if why and holds is not False:
-                shown = written if len(written) <= 100 else f"{written[:100]}..."
+                # Before the cut, which can leave a password without its host.
+                shown = strip_url_credentials(written)
+                shown = shown if len(shown) <= 100 else f"{shown[:100]}..."
                 record_unfollowed_reference(file.path, shown, why)
             if path is None or (path, holds is not False) in self._read:
                 continue

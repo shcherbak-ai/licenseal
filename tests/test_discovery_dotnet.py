@@ -842,19 +842,28 @@ class TestDetectProjectLicenseCsproj:
         )
 
     @pytest.mark.parametrize(
-        "url",
+        ("url", "shown"),
         [
-            "https://not-unlicense.org/commercial",
-            "https://unlicense.org@evil.example/terms",
-            "https://example.org/apache.org/licenses/LICENSE-2.0",
-            "https://example.org/spdx.org/licenses/MIT",
+            ("https://not-unlicense.org/commercial", "https://not-unlicense.org/commercial"),
+            # The user-info of a URL can be a password, and is not shown.
+            ("https://unlicense.org@evil.example/terms", "https://evil.example/terms"),
+            (
+                "https://example.org/apache.org/licenses/LICENSE-2.0",
+                "https://example.org/apache.org/licenses/LICENSE-2.0",
+            ),
+            (
+                "https://example.org/spdx.org/licenses/MIT",
+                "https://example.org/spdx.org/licenses/MIT",
+            ),
         ],
     )
-    def test_license_url_naming_a_canonical_host_elsewhere_is_not_mapped(self, tmp_path, url):
+    def test_license_url_naming_a_canonical_host_elsewhere_is_not_mapped(
+        self, tmp_path, url, shown
+    ):
         # The project's own ``PackageLicenseUrl`` only mentions a canonical
         # license host — in a lookalike domain, the user-info, or another
         # site's path. No project license is detected from it.
         _write(
             tmp_path / "Lib.csproj", self._project(f"<PackageLicenseUrl>{url}</PackageLicenseUrl>")
         )
-        assert detect_project_license(tmp_path) == ProjectLicense(declared=(("Lib.csproj", url),))
+        assert detect_project_license(tmp_path) == ProjectLicense(declared=(("Lib.csproj", shown),))

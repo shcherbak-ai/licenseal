@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from licenseal.models import (
     AnalysisReport,
     CompatibilityResult,
@@ -11,7 +13,49 @@ from licenseal.models import (
     Ecosystem,
     LicenseInfo,
     RiskLevel,
+    strip_url_credentials,
 )
+
+
+class TestStripUrlCredentials:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("https://user:pw@example.org/x.git#v1", "https://example.org/x.git#v1"),
+            ("==git+ssh://git@example.org/x.git", "==git+ssh://example.org/x.git"),
+            ("https://example.org/x?token=pw#sha256=ab", "https://example.org/x#sha256=ab"),
+            ("a.props;https://pw@example.org/b.props", "a.props;https://example.org/b.props"),
+            (
+                "https://a:1@one.example https://b:2@two.example/x",
+                "https://one.example https://two.example/x",
+            ),
+            # No URL: a scoped name, a pattern, an address.
+            ("@scope/name", "@scope/name"),
+            ("lib?/*.props", "lib?/*.props"),
+            ("user@example.org", "user@example.org"),
+            ("", ""),
+        ],
+    )
+    def test_strips(self, text, expected):
+        assert strip_url_credentials(text) == expected
+
+    @pytest.mark.parametrize("text", ["://" * 100_000, "://" + "a" * 300_000, "://?" * 100_000])
+    def test_a_long_value_is_read_once(self, text):
+        assert "@" not in strip_url_credentials(text)
+
+    def test_a_dependency_holds_none_in_its_name_and_version(self):
+        dep = Dependency(
+            name="https://pw@example.org/a",
+            version_constraint="==https://pw@example.org/b",
+            ecosystem=Ecosystem.NPM,
+            registry_name="https://pw@example.org/c",
+            # The revision of a repository at the root of its host.
+            origin="git+https://example.org@v1",
+        )
+        assert dep.name == "https://example.org/a"
+        assert dep.version_constraint == "==https://example.org/b"
+        assert dep.registry_name == "https://example.org/c"
+        assert dep.origin == "git+https://example.org@v1"
 
 
 class TestRiskLevel:

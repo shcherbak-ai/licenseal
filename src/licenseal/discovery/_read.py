@@ -62,6 +62,8 @@ from typing import Any, TypeVar, cast
 
 import yaml
 
+from licenseal.models import strip_url_credentials
+
 __all__ = [
     "YAML_CONTENT_ERRORS",
     "ReadDiagnostic",
@@ -376,11 +378,12 @@ def record_walk_error(directory: Path, exc: OSError) -> None:
 def record_unfollowed_reference(manifest: Path, value: str, why: str) -> None:
     """Record that ``manifest`` names a file that was not read (a gap).
 
-    ``value`` is the reference as written and ``why`` completes "which …":
-    whatever that file declares is missing from the scan, and the gap is on
-    the manifest that points at it.
+    ``value`` is the reference as written, shown without the credentials of a
+    URL, and ``why`` completes "which …": whatever that file declares is missing
+    from the scan, and the gap is on the manifest that points at it.
     """
-    _record(manifest, f"references {value!r}, which {why}; not followed", is_gap=True)
+    shown = strip_url_credentials(value)
+    _record(manifest, f"references {shown!r}, which {why}; not followed", is_gap=True)
 
 
 def record_unlisted_dependencies(manifest: Path, why: str, remedy: str) -> None:

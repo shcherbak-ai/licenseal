@@ -35,7 +35,13 @@ from licenseal.analysis.compatibility import (
 )
 from licenseal.analysis.risk import DEPRECATED_SPDX_IDS, KNOWN_SPDX_IDS
 from licenseal.analysis.spdx import normalize_license, reads_as_license_list
-from licenseal.models import CompatibilityResult, CompatibilityVerdict, Ecosystem, LicenseInfo
+from licenseal.models import (
+    CompatibilityResult,
+    CompatibilityVerdict,
+    Ecosystem,
+    LicenseInfo,
+    strip_url_credentials,
+)
 from licenseal.report import _printable  # noqa: PLC2701
 
 REVIEW_FILE_NAME = "licenseal.review.toml"
@@ -111,7 +117,10 @@ def source_review_key(
     """
     eco = ecosystem.value if isinstance(ecosystem, Ecosystem) else ecosystem
     version = f"@{version_text.strip()}" if version_text.strip() else ""
-    return f"off-registry {eco}:{canonical_name(ecosystem, name)}{version} from {source.strip()}"
+    # An origin holds no credentials. A source copied from the manifest can, and
+    # the key is printed when no row has it.
+    place = strip_url_credentials(source.strip())
+    return f"off-registry {eco}:{canonical_name(ecosystem, name)}{version} from {place}"
 
 
 def _review_keys(
@@ -217,7 +226,8 @@ def _normalize_reviewed_license(raw_license: str, label: str) -> str:
     normalized = normalize_license(raw_license)
     if normalized == "UNKNOWN":
         raise click.ClickException(
-            f"Invalid reviewed license {raw_license!r}. Use a valid SPDX ID or SPDX expression."
+            f"Invalid reviewed license {strip_url_credentials(raw_license)!r}. "
+            "Use a valid SPDX ID or SPDX expression."
         )
     operand = _operand_that_is_no_license(normalized)
     if operand:
