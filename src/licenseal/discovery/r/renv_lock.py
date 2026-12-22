@@ -15,7 +15,9 @@
     }
 
 ``Requirements`` is the dependency-edge list (names only) → reverse-BFS group
-attribution. ``Source: Repository`` on a CRAN mirror is on-registry. Every other
+attribution. A newer layout of an entry has the ``Depends``, ``Imports``, and
+``LinkingTo`` of the package's DESCRIPTION in its place, each an array of
+``"name (>= 1.0)"``. ``Source: Repository`` on a CRAN mirror is on-registry. Every other
 source is not in the CRAN index and gets an ``origin``: the repository and
 ``RemoteSha`` for ``GitHub`` / ``GitLab`` / ``Bitbucket`` / ``git``, the
 ``RemoteUrl`` for ``URL`` and ``Local``, and the source label alone
@@ -25,6 +27,7 @@ source is not in the CRAN index and gets an ``origin``: the repository and
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from licenseal.discovery._origin import git_origin, path_origin, url_origin
 from licenseal.discovery._read import (
@@ -35,6 +38,7 @@ from licenseal.discovery._read import (
     typed_field,
 )
 from licenseal.discovery._walk import walk_project_files
+from licenseal.discovery.r._dcf import parse_package_list
 from licenseal.discovery.r._lock import (
     LockSpec,
     build_lock_dependencies,
@@ -74,6 +78,22 @@ _ENTRY_STRINGS = (
     "RemoteRef",
     "RemoteUrl",
 )
+
+
+# The fields of an entry that say what the package requires.
+_ENTRY_REQUIREMENTS = ("Requirements", "Depends", "Imports", "LinkingTo")
+
+
+def _required_names(path: Path, entry: dict[str, Any]) -> set[str]:
+    """The identity keys of the packages that a renv ``Packages`` entry requires."""
+    names: set[str] = set()
+    for field in _ENTRY_REQUIREMENTS:
+        for item in typed_field(path, entry, field, list, _PACKAGES_ENTRY) or []:
+            if isinstance(item, str):
+                names.update(_key(name) for name, _constraint in parse_package_list(item))
+            else:
+                record_unexpected_type(path, _PACKAGES_ENTRY)
+    return names
 
 
 def _entry_origin(entry: dict[str, str], lock_dir: Path, scan_root: Path) -> str | None:
@@ -145,12 +165,8 @@ def parse_renv_lock(
         normalized = _key(name)
         version = strings["Version"]
         origin = _entry_origin(strings, path.parent, scan_root)
-        reqs = typed_field(path, entry, "Requirements", list, _PACKAGES_ENTRY) or []
-        if not all(isinstance(r, str) for r in reqs):
-            record_unexpected_type(path, _PACKAGES_ENTRY)
-        child_names = [r.strip() for r in reqs if isinstance(r, str) and r.strip()]
         specs.append((name, version, origin))
-        edges.setdefault(normalized, set()).update(_key(c) for c in child_names)
+        edges.setdefault(normalized, set()).update(_required_names(path, entry))
     record_unread_entries(path, len(packages), len(specs))
 
     return build_lock_dependencies(

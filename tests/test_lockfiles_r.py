@@ -6,6 +6,8 @@ import json
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from licenseal.discovery.r._lock import (
     build_lock_dependencies,
 )
@@ -257,6 +259,53 @@ class TestParseRenvLock:
         deps = self._parse(tmp_path, include_dev=False)
         assert "testthat" not in deps
         assert "cli" in deps  # prod-reachable survives
+
+    @pytest.mark.parametrize("include_dev", [True, False])
+    def test_layout_with_the_fields_of_the_description(self, tmp_path, include_dev):
+        # The newer layout of an entry has no ``Requirements``.
+        expected = self._parse(tmp_path, include_dev=include_dev)
+        fields = {"ggplot2": "Imports", "testthat": "LinkingTo"}
+        packages = {}
+        for name, entry in _RENV_LOCK["Packages"].items():
+            packages[name] = {k: v for k, v in entry.items() if k != "Requirements"}
+            packages[name]["Depends"] = ["R (>= 3.4.0)", "methods"]
+            if required := entry.get("Requirements"):
+                packages[name][fields[name]] = [f"{child} (>= 1.0)" for child in required]
+        (tmp_path / "renv.lock").write_text(json.dumps({"Packages": packages}), encoding="utf-8")
+        deps = parse_renv_lock(
+            tmp_path / "renv.lock",
+            direct_names={"ggplot2", "testthat"},
+            dev_direct_names={"testthat"},
+            include_dev=include_dev,
+        )
+        assert _by_name(deps) == expected
+
+    def test_what_only_a_dev_package_requires_is_dev_in_the_newer_layout(self, tmp_path):
+        lock = {
+            "Packages": {
+                "testthat": {
+                    "Version": "3.1.0",
+                    "Imports": ["brio"],
+                    "Depends": ["waldo (>= 0.4)"],
+                },
+                "brio": {"Version": "1.1.0", "Suggests": ["unlisted"]},
+                "waldo": {"Version": "0.5.0"},
+            }
+        }
+        for entry in lock["Packages"].values():
+            entry["Source"] = "Repository"
+        (tmp_path / "renv.lock").write_text(json.dumps(lock), encoding="utf-8")
+        deps = parse_renv_lock(
+            tmp_path / "renv.lock",
+            direct_names={"testthat"},
+            dev_direct_names={"testthat"},
+            include_dev=True,
+        )
+        assert {(d.name, d.group, d.direct_ancestors) for d in deps} == {
+            ("testthat", DependencyGroup.DEV, ()),
+            ("brio", DependencyGroup.DEV, ("testthat",)),
+            ("waldo", DependencyGroup.DEV, ("testthat",)),
+        }
 
     def test_name_from_key_fallback(self, tmp_path):
         (tmp_path / "renv.lock").write_text(

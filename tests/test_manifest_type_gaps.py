@@ -1306,6 +1306,16 @@ class TestRenvLock:
                 {("x", "==1.0.0", PROD)},
                 id="requirement-number",
             ),
+            pytest.param(
+                {"x": {"Package": "x", "Version": "1.0.0", "Imports": ["rlang (>= 1.0)", 3]}},
+                {("x", "==1.0.0", PROD)},
+                id="import-number",
+            ),
+            pytest.param(
+                {"x": {"Package": "x", "Version": "1.0.0", "Depends": {"R": "4.1"}}},
+                {("x", "==1.0.0", PROD)},
+                id="depends-object",
+            ),
         ],
     )
     def test_entry_of_the_wrong_type_is_a_gap_and_the_others_are_rows(
