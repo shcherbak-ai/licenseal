@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from typing import NamedTuple
 
@@ -171,11 +172,12 @@ _COMPAT_MATRIX: dict[tuple[RiskLevel, RiskLevel], CompatibilityVerdict] = {
 #
 # The coarse (project_risk, dep_risk) matrix cannot express incompatibilities
 # between specific license pairs that land in a too-soft cell. The entries
-# below are the high-confidence, FSF-documented conflicts; an override only
-# ever STRENGTHENS the matrix verdict, never relaxes it. For a multi-licensed
-# project every simple-ID leaf of the project expression is checked — the
-# project distributes under every arm it offers, so a conflict against any
-# arm flags (the same deps-must-clear-every-arm semantics as the
+# below are the conflicts the FSF documents, and the open question two copyleft
+# licenses of different families leave; an override only ever STRENGTHENS the
+# matrix verdict, never relaxes it. For a multi-licensed project every
+# simple-ID leaf of the project expression is checked — the project
+# distributes under every arm it offers, so a conflict against any arm flags
+# (the same deps-must-clear-every-arm semantics as the
 # strictest-row selection in ``_project_compat_risk``).
 
 # GPLv3-family dep licenses that cannot be combined into a GPL-2.0-only work:
@@ -194,20 +196,50 @@ _GPL3_FAMILY_DEP_IDS: frozenset[str] = frozenset(
     }
 )
 
-# Weak-copyleft licenses the FSF documents as GPL-incompatible (patent /
-# choice-of-law / additional-restriction clauses). The conflict holds for
-# every GPL/AGPL version, so these flag under any GPL-family project.
+# Permissive and weak-copyleft licenses that the FSF's license list
+# (https://www.gnu.org/licenses/license-list.html) names as incompatible with
+# the GNU GPL, whatever its version. The two MPL entries beside MPL-1.1 are in
+# its text on MPL-2.0. A version the list does not name is not here, and neither
+# is a license whose class is UNKNOWN: that one goes to manual review anyway.
 # EPL-2.0 is handled separately: it is GPL-compatible only when the
 # contributor designated the GPL as a secondary license, which metadata
 # can't reveal — so it warns instead of hard-failing.
-_GPL_INCOMPATIBLE_WEAK_DEP_IDS: frozenset[str] = frozenset(
+_GPL_INCOMPATIBLE_DEP_IDS: frozenset[str] = frozenset(
     {
-        "EPL-1.0",
+        "AFL-1.1",
+        "AFL-1.2",
+        "AFL-2.0",
+        "AFL-2.1",
+        "AFL-3.0",
+        "Apache-1.0",
+        "Apache-1.1",
+        "BSD-4-Clause",
         "CDDL-1.0",
         "CDDL-1.1",
+        "EPL-1.0",
+        "IPL-1.0",
+        "LPPL-1.2",
+        "LPPL-1.3a",
+        "MPL-1.0",
         "MPL-1.1",
+        "MPL-2.0-no-copyleft-exception",
+        "MS-PL",
+        "MS-RL",
+        "OLDAP-2.3",
+        "OpenSSL",
+        "PHP-3.01",
+        "Zend-2.0",
+        "ZPL-1.1",
     }
 )
+
+# Licenses the same list calls compatible with GPLv3 and incompatible with
+# GPLv2, with the terms it gives as the cause.
+_GPL2_INCOMPATIBLE_DEP_TERMS: dict[str, str] = {
+    "Apache-2.0": "patent-termination and indemnification terms",
+    "ECL-2.0": "patent-license and indemnification terms",
+    "FTL": "attribution requirements",
+}
 
 # Exceptions that lift the Apache-2.0 / GPL-2.0-only conflict: the LLVM
 # exception lets a recipient waive the Apache-2.0 sections that conflict
@@ -237,11 +269,58 @@ _GPL3_FAMILY_PROJECT_IDS: frozenset[str] = frozenset(
 )
 
 
-def _pair_conflict(project_spdx: str, dep_leaf: str) -> tuple[CompatibilityVerdict, str] | None:
+# Dependencies under a copyleft license whose own terms, or whose publisher,
+# allow the combined work to carry the project's license of another family.
+# Creative Commons names GPLv3 alone as a license adapted CC-BY-SA-4.0 material
+# may be put under, and does not name CC-BY-SA-4.0 as one for GPLv3 code: the
+# pair is compatible in this direction only. The FSF lists the Sleepycat
+# license as compatible with the GNU GPL.
+_COMPATIBLE_COPYLEFT_PROJECT_IDS: dict[str, frozenset[str]] = {
+    "CC-BY-SA-4.0": frozenset({"GPL-2.0-or-later", "GPL-3.0-only", "GPL-3.0-or-later"}),
+    "Sleepycat": _GPL_FAMILY_PROJECT_IDS,
+}
+
+
+def _copyleft_family(license_id: str) -> str:
+    """Family of a strong- or network-copyleft license, ``""`` for any other license.
+
+    The family is the ID up to its version. The GNU GPL and AGPL-3.0 are one:
+    section 13 of GPL-3.0 and of AGPL-3.0 permits combining them. AGPL-1.0 is
+    not of that family: the FSF lists it as incompatible with the GNU GPL.
+    """
+    if classify_risk(license_id) not in (RiskLevel.STRONG_COPYLEFT, RiskLevel.NETWORK_COPYLEFT):
+        return ""
+    if license_id.startswith("AGPL-3.0"):
+        return "GPL"
+    return re.split(r"-\d", license_id, maxsplit=1)[0]
+
+
+def _project_copyleft_families(project_spdx: str) -> frozenset[str]:
+    """Copyleft families that every arm of the project license is under.
+
+    A project under ``GPL-3.0-only AND CC-BY-SA-4.0`` is under both, so a
+    dependency of either family adds no terms the project does not carry.
+    """
+    if nests_too_deep(project_spdx):
+        return frozenset()
+    expr = _strip_outer_parens(project_spdx.strip())
+    for sep, combine in ((" OR ", frozenset.intersection), (" AND ", frozenset.union)):
+        parts = _split_top_level(expr, sep)
+        if len(parts) > 1:
+            return combine(*map(_project_copyleft_families, parts))
+    return frozenset({_copyleft_family(canonical_license_id(split_exception(expr)[0]))} - {""})
+
+
+def _pair_conflict(
+    project_spdx: str, project_families: frozenset[str], dep_leaf: str
+) -> tuple[CompatibilityVerdict, str] | None:
     """Pair-specific verdict + reason fragment for a conflict the matrix misses.
 
-    ``dep_leaf`` is a single expression leaf (no top-level OR/AND). Returns
-    ``None`` when the pair has no override — the matrix verdict stands.
+    ``project_spdx`` is one simple-ID arm of the project license and
+    ``project_families`` what :func:`_project_copyleft_families` returns for
+    the whole of it. ``dep_leaf`` is a single expression leaf (no top-level
+    OR/AND). Returns ``None`` when the pair has no override — the matrix
+    verdict stands.
 
     The entries key on current SPDX IDs, so a deprecated GNU spelling is
     rewritten first: ``GPL-3.0`` is ``GPL-3.0-only`` and ``GPL-3.0+`` is
@@ -277,12 +356,13 @@ def _pair_conflict(project_spdx: str, dep_leaf: str) -> tuple[CompatibilityVerdi
                 f"{leaf} carries GPLv3-family terms that GPLv2 § 6 treats as further "
                 f"restrictions, and a GPL-2.0-only project has no upgrade clause",
             )
-        if leaf == "Apache-2.0" and exception not in _APACHE_GPL2_WAIVER_EXCEPTIONS:
+        waived = leaf == "Apache-2.0" and exception in _APACHE_GPL2_WAIVER_EXCEPTIONS
+        if leaf in _GPL2_INCOMPATIBLE_DEP_TERMS and not waived:
             return (
                 CompatibilityVerdict.INCOMPATIBLE,
-                "the FSF documents Apache-2.0 as GPLv2-incompatible (patent-termination "
-                "and indemnification terms), and a GPL-2.0-only project cannot upgrade "
-                "to GPLv3 to resolve it",
+                f"the FSF documents {leaf} as GPLv2-incompatible "
+                f"({_GPL2_INCOMPATIBLE_DEP_TERMS[leaf]}), and a GPL-2.0-only project cannot "
+                f"upgrade to GPLv3 to resolve it",
             )
     if (leaf == "GPL-2.0-only" and project_spdx in _GPL3_FAMILY_PROJECT_IDS) or (
         leaf == "GPL-1.0-only" and project_spdx in _GPL_FAMILY_PROJECT_IDS
@@ -293,12 +373,11 @@ def _pair_conflict(project_spdx: str, dep_leaf: str) -> tuple[CompatibilityVerdi
             f"(no 'or later' upgrade clause)",
         )
     if project_spdx in _GPL_FAMILY_PROJECT_IDS:
-        if leaf in _GPL_INCOMPATIBLE_WEAK_DEP_IDS:
+        if leaf in _GPL_INCOMPATIBLE_DEP_IDS:
             return (
                 CompatibilityVerdict.INCOMPATIBLE,
-                f"the FSF documents {leaf} as GPL-incompatible weak copyleft "
-                f"(patent / choice-of-law clauses), so it cannot be combined into a "
-                f"{project_spdx} work",
+                f"the FSF documents {leaf} as GPL-incompatible, so it cannot be combined "
+                f"into a {project_spdx} work",
             )
         if leaf == "EPL-2.0":
             return (
@@ -307,6 +386,19 @@ def _pair_conflict(project_spdx: str, dep_leaf: str) -> tuple[CompatibilityVerdi
                 f"as a secondary license — verify that grant before combining it into "
                 f"your {project_spdx} project",
             )
+    family = _copyleft_family(leaf)
+    project_family = _copyleft_family(project_spdx)
+    if (
+        family
+        and project_family
+        and family not in project_families | {project_family}
+        and project_spdx not in _COMPATIBLE_COPYLEFT_PROJECT_IDS.get(leaf, frozenset())
+    ):
+        return (
+            CompatibilityVerdict.WARNING,
+            f"{leaf} and {project_spdx} are copyleft licenses of different families, so the "
+            f"terms of both would apply to the combined work; their compatibility needs review",
+        )
     return None
 
 
@@ -320,14 +412,17 @@ class _Outcome(NamedTuple):
     unresolved: list[str]
 
 
-def _elect(project_risk: RiskLevel, project_leaf: str, dep_expr: str) -> _Outcome:
+def _elect(
+    project_risk: RiskLevel, project_leaf: str, project_families: frozenset[str], dep_expr: str
+) -> _Outcome:
     """Outcome of ``dep_expr`` under the ``OR`` choices that suit the project best.
 
     Risk class, pair conflict and unresolved licenses are settled together
     for each operand, so one ``OR`` arm cannot supply the risk class while
     another supplies the clean pair check. ``project_leaf`` is one simple-ID
-    arm of the project license. The walk mirrors :func:`classify_risk`'s
-    parser with bind/elect semantics:
+    arm of the project license and ``project_families`` its copyleft families,
+    both as :func:`_pair_conflict` takes them. The walk mirrors
+    :func:`classify_risk`'s parser with bind/elect semantics:
 
     * **leaf** → its risk class, its pair override against ``project_leaf``,
       and the leaf itself when it classifies UNKNOWN, carries a ``WITH``
@@ -357,7 +452,7 @@ def _elect(project_risk: RiskLevel, project_leaf: str, dep_expr: str) -> _Outcom
     expr = dep_expr.strip()
     unwrapped = _strip_outer_parens(expr)
     if unwrapped != expr:
-        return _elect(project_risk, project_leaf, unwrapped)
+        return _elect(project_risk, project_leaf, project_families, unwrapped)
 
     # Split at the lowest-precedence operator first: AND binds tighter than OR.
     or_parts = _split_top_level(expr, " OR ")
@@ -370,9 +465,10 @@ def _elect(project_risk: RiskLevel, project_leaf: str, dep_expr: str) -> _Outcom
             or unrecognized_exception(expr)
             or not is_listed_license(split_exception(expr)[0])
         )
-        return _Outcome(risk, _pair_conflict(project_leaf, expr), [expr] if unread else [])
+        pair = _pair_conflict(project_leaf, project_families, expr)
+        return _Outcome(risk, pair, [expr] if unread else [])
 
-    arms = [_elect(project_risk, project_leaf, part) for part in parts]
+    arms = [_elect(project_risk, project_leaf, project_families, part) for part in parts]
     worst = _worst_pair_conflict([arm.pair for arm in arms if arm.pair is not None])
     unresolved = list(dict.fromkeys(tok for arm in arms for tok in arm.unresolved))
     risk = _aggregate([arm.risk for arm in arms], prefer_lower=is_or)
@@ -446,12 +542,15 @@ def _outcome_verdict(
 
     The matrix verdict for the outcome's risk class stands unless the pair
     conflict is stricter: an override only ever strengthens the matrix, so a
-    pair WARNING replaces COMPATIBLE alone and never softens INCOMPATIBLE or
-    UNKNOWN. The fragment is empty when the matrix verdict stands.
+    pair WARNING never softens INCOMPATIBLE or UNKNOWN. Where both are a
+    WARNING the pair gives the reason, which names what has to be settled
+    between the two licenses. The fragment is empty when the matrix verdict
+    stands.
     """
     verdict = _COMPAT_MATRIX.get((project_risk, outcome.risk), CompatibilityVerdict.UNKNOWN)
     if outcome.pair is not None and (
         _VERDICT_STRICTNESS[outcome.pair[0]] > _VERDICT_STRICTNESS[verdict]
+        or outcome.pair[0] == verdict == CompatibilityVerdict.WARNING
     ):
         return outcome.pair
     return verdict, ""
@@ -610,17 +709,21 @@ def _judge(
     # ``risk_level`` is a property of the dependency: its least restrictive
     # choice, whatever the project. The verdict comes from the choice the
     # project can actually take, which is settled per ``OR`` arm — matrix
-    # cell, pair-level override (GPL-family version conflicts, Apache-2.0
-    # under GPL-2.0-only, GPL-incompatible weak copyleft) and unresolved
+    # cell, pair-level override (GPL-family version conflicts, licenses that
+    # are GPL-incompatible, copyleft of another family) and unresolved
     # licenses together. A multi-licensed project distributes under every arm
     # it offers, so the dependency is settled against each simple-ID arm and
-    # the strictest outcome stands.
+    # the strictest outcome stands, one a pair-level override set before one
+    # the matrix did.
     dep_risk = classify_risk(dep_license)
-    outcome = max(
-        (_elect(project_risk, leaf, dep_license) for leaf in _project_pair_leaves(project_spdx)),
-        key=lambda candidate: _VERDICT_STRICTNESS[_outcome_verdict(project_risk, candidate)[0]],
+    families = _project_copyleft_families(project_spdx)
+    settled = []
+    for leaf in _project_pair_leaves(project_spdx):
+        candidate = _elect(project_risk, leaf, families, dep_license)
+        settled.append((candidate, *_outcome_verdict(project_risk, candidate)))
+    outcome, verdict, pair_fragment = max(
+        settled, key=lambda each: (_VERDICT_STRICTNESS[each[1]], bool(each[2]))
     )
-    verdict, pair_fragment = _outcome_verdict(project_risk, outcome)
 
     # Downgrade violations to warnings for dev dependencies. Under a project
     # license with no matrix row the violation can only come from a pair

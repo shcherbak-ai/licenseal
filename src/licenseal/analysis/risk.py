@@ -138,11 +138,10 @@ _RISK_PATTERNS: list[tuple[re.Pattern[str], RiskLevel]] = [
     (re.compile(r"^CDLA-Sharing"), RiskLevel.STRONG_COPYLEFT),
     # Weak copyleft — file-scope reciprocity: modifications to licensed files
     # must remain under the same license, but linking from other files is
-    # allowed. Note: EPL-1.0, CDDL-*, and MPL-1.1 are weak copyleft but
-    # GPL-incompatible by virtue of patent / choice-of-law / additional-
-    # restriction clauses; the coarse matrix can't express that, so
-    # ``compatibility._pair_conflict`` surfaces those pairs explicitly when
-    # the project license is GPL-family.
+    # allowed. Note: some of them (EPL-1.0, CDDL-*, MPL-1.1), and some
+    # permissive licenses below, are GPL-incompatible; the coarse matrix can't
+    # express that, so ``compatibility._pair_conflict`` surfaces those pairs
+    # explicitly when the project license is GPL-family.
     (re.compile(r"^LGPL-"), RiskLevel.WEAK_COPYLEFT),
     (re.compile(r"^MPL-"), RiskLevel.WEAK_COPYLEFT),
     (re.compile(r"^EPL-"), RiskLevel.WEAK_COPYLEFT),

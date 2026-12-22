@@ -47,12 +47,13 @@ Unknown holds three kinds of license:
 
 ## Pair-level overrides
 
-**Pair-level overrides** strengthen the matrix where two licenses are documented as legally incompatible:
+**Pair-level overrides** strengthen the matrix where two licenses are documented as legally incompatible, or where nothing settles whether they are compatible:
 
 - Violation: a GPLv3-family dependency (`GPL-3.0-*`, `LGPL-3.0-*`, `AGPL-3.0-*`) in a `GPL-2.0-only` project, a `GPL-2.0-only` dependency in a `GPL-3.0-*` / `AGPL-3.0-*` project, or a `GPL-1.0-only` dependency in any GPL-family project.
-- Violation: `Apache-2.0` in a `GPL-2.0-only` project.
-- Violation: `EPL-1.0`, `CDDL-*`, or `MPL-1.1` in any GPL-family project (`GPL-2.0-*`, `GPL-3.0-*`, `AGPL-3.0-*`).
+- Violation: `Apache-2.0`, `ECL-2.0`, or `FTL` in a `GPL-2.0-only` project.
+- Violation: a license that the [FSF's license list](https://www.gnu.org/licenses/license-list.html#GPLIncompatibleLicenses) names as GPL-incompatible in any GPL-family project (`GPL-2.0-*`, `GPL-3.0-*`, `AGPL-3.0-*`). These are `AFL-*`, `Apache-1.0`, `Apache-1.1`, `BSD-4-Clause`, `CDDL-*`, `EPL-1.0`, `IPL-1.0`, `LPPL-1.2`, `LPPL-1.3a`, `MPL-1.0`, `MPL-1.1`, `MPL-2.0-no-copyleft-exception`, `MS-PL`, `MS-RL`, `OLDAP-2.3`, `OpenSSL`, `PHP-3.01`, `Zend-2.0`, and `ZPL-1.1`.
 - Warning: `EPL-2.0` in a GPL-family project, because its GPL compatibility depends on a secondary-license designation that package metadata cannot reveal.
+- Warning: a strong or network copyleft dependency in a strong or network copyleft project of another license family, such as `OSL-3.0` in a `GPL-3.0-only` project or `GPL-3.0-only` in an `EUPL-1.2` project. The terms of both licenses would apply to the combined work, and a person has to decide whether they are compatible. GPL and `AGPL-3.0-*` are one family. Two pairs of different families stay compatible: `CC-BY-SA-4.0` in a `GPL-2.0-or-later` or `GPL-3.0-*` project, and `Sleepycat` in a GPL-family project.
 
 `-or-later` forms are exempt where the upgrade clause resolves the conflict. A deprecated GNU identifier is read by its SPDX meaning: a bare `GPL-2.0` is `GPL-2.0-only`, and `GPL-2.0+` is `GPL-2.0-or-later`. So is one with a shortened version: `GPL-2` is `GPL-2.0-only`.
 
