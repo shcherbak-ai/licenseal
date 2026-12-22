@@ -713,7 +713,8 @@ class TestSetupPyValues:
             ("", 'read("beta.txt") + ["alpha"]'),
             ("", '["alpha", *read("beta.txt")]'),
             ("", '["alpha", deps["beta"]]'),
-            ("deps = {'a': 'beta'}\ndeps.update(newer())", '["alpha", deps["a"]]'),
+            ("deps = {'a': 'alpha'}\ndeps.update(newer())", '[deps["a"]]'),
+            ("deps = {'a': ['alpha']}\ndeps.update(newer())", 'deps["a"]'),
             ("deps = {'a': 'beta'}", '["alpha", deps[["a"]]]'),
             ("from reqs import base", 'base + ["alpha"]'),
             ("reqs = ['alpha']\nreqs += read('beta.txt')", "reqs"),
@@ -723,7 +724,12 @@ class TestSetupPyValues:
             ("reqs = ['alpha']\nreqs[0:0] = ['beta']", "reqs"),
             ("reqs = ['alpha']\nfor line in open('x'):\n    reqs.append(line)", "reqs"),
             ("reqs = ['alpha']\nfor line in open('x'):\n    reqs += [line]", "reqs"),
-            ("reqs = ['alpha']\nwhile more():\n    reqs[0].x.append(1)", "reqs"),
+            ("reqs = ['alpha']\nwhile more():\n    reqs[0:0] = more()", "reqs"),
+            ("reqs = ['alpha']\nmatch old:\n    case True:\n        reqs = ['beta']", "reqs"),
+            (
+                "deps = {'all': ['alpha']}\nfor name in names:\n    deps['all'].append(name)",
+                "deps['all']",
+            ),
             ("reqs = ['alpha']\n[reqs.append(line) for line in open('x')]", "reqs"),
             ("reqs = ['alpha']\nother, reqs = 1, reqs", "reqs"),
             ("reqs = ['alpha']\nif old:\n    from legacy import reqs", "reqs"),
@@ -802,7 +808,26 @@ class TestSetupPyValues:
     def test_part_of_the_extras_is_a_gap(self, tmp_path, body, value):
         deps, reasons = _read_setup_py(tmp_path, body, f"extras_require={value}")
         assert deps == [("alpha", "", "dev")]
-        assert reasons == [_EXTRAS_REQUIRE]
+        assert set(reasons) == {_EXTRAS_REQUIRE}
+
+    def test_tests_require_is_for_development(self, tmp_path):
+        arguments = (
+            "install_requires=['alpha'], tests_require=['alpha', 'pytest>=8', 'app[fast]'], "
+            "extras_require={'fast': ['orjson']}"
+        )
+        deps, reasons = _read_setup_py(tmp_path, "", arguments)
+        assert sorted(deps) == [
+            ("alpha", "", "prod"),
+            ("orjson", "", "prod"),
+            ("pytest", ">=8", "dev"),
+        ]
+        assert reasons == []
+
+    def test_part_of_tests_require_is_a_gap(self, tmp_path):
+        assert _read_setup_py(tmp_path, "", "tests_require=['pytest', *read('test.txt')]") == (
+            [("pytest", "", "dev")],
+            [_unread("part of tests_require")],
+        )
 
     @pytest.mark.parametrize("value", ["others", "['alpha']", "read()"])
     def test_extras_that_are_no_dict_are_a_gap(self, tmp_path, value):
@@ -819,6 +844,14 @@ class TestSetupPyValues:
         assert (deps, reasons) == ([("alpha", "", "prod")], [_unread("an argument of setup()")])
         arguments = "install_requires=['alpha'], extras_require={}, **read()"
         assert _read_setup_py(tmp_path, "", arguments) == ([("alpha", "", "prod")], [])
+
+    def test_options_of_a_dict_that_is_partly_known_can_be_others(self, tmp_path):
+        options = "options = {'install_requires': ['alpha'], 'extras_require': {}}"
+        body = f"{options}\noptions.update(read())"
+        assert _read_setup_py(tmp_path, body, "**options") == (
+            [("alpha", "", "prod")],
+            [_unread("an argument of setup()")],
+        )
 
     def test_call_in_a_function_sees_its_names(self, tmp_path):
         _write(
@@ -840,6 +873,59 @@ class TestSetupPyValues:
             """,
         )
         assert [d.name for d in discover_setup_py_dependencies(tmp_path)] == ["alpha", "beta"]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "def main(reqs):\n    setup(install_requires=reqs)\nmain(['beta'])",
+            "def main(*reqs):\n    setup(install_requires=reqs)\nmain('beta')",
+            "def main():\n    for reqs in lists():\n        setup(install_requires=reqs)",
+            "def main():\n    from legacy import reqs\n    setup(install_requires=reqs)",
+            "main = lambda reqs: setup(install_requires=reqs)\nmain(['beta'])",
+            "[setup(install_requires=reqs) for reqs in (['beta'],)]",
+        ],
+    )
+    def test_name_of_a_function_is_not_the_one_of_the_module(self, tmp_path, body):
+        text = f"from setuptools import setup\nreqs = ['alpha']\n{body}\n"
+        _write(tmp_path / "setup.py", text)
+        with collect_read_diagnostics() as diags:
+            assert discover_setup_py_dependencies(tmp_path) == []
+        assert {d.reason for d in diags} == {_INSTALL_REQUIRES}
+        # What the function does to its own name is nothing to the module's list.
+        assert _read_setup_py(tmp_path, f"reqs = ['alpha']\n{body}", "install_requires=reqs")[
+            0
+        ] == [("alpha", "", "prod")]
+
+    @pytest.mark.parametrize(
+        ("declared", "expected"),
+        [("", {"beta", "gamma"}), ("global reqs", {"alpha", "beta", "gamma"})],
+    )
+    def test_name_a_function_assigns_in_two_branches(self, tmp_path, declared, expected):
+        _write(
+            tmp_path / "setup.py",
+            f"""\
+            from setuptools import setup
+
+            reqs = ["alpha"]
+
+            def main():
+                {declared}
+                if old:
+                    reqs = ["beta"]
+                else:
+                    reqs = ["gamma"]
+                setup(install_requires=reqs)
+            """,
+        )
+        with collect_read_diagnostics() as diags:
+            deps = discover_setup_py_dependencies(tmp_path)
+        assert {d.name for d in deps} == expected
+        assert diags == []
+
+    def test_call_is_read_where_it_stands(self, tmp_path):
+        text = "reqs = ['alpha']\nsetup(install_requires=reqs)\nreqs = []\n"
+        _write(tmp_path / "setup.py", f"from setuptools import setup\n{text}")
+        assert [d.name for d in discover_setup_py_dependencies(tmp_path)] == ["alpha"]
 
     @pytest.mark.parametrize(("requires", "group"), [("[]", "dev"), ("['App[all]']", "prod")])
     def test_requirement_on_its_own_extras(self, tmp_path, requires, group):
@@ -908,6 +994,167 @@ class TestSetupPyValues:
         assert reasons == []
 
 
+class TestSetupPyListChangedElsewhere:
+    """A list that code which is not followed can change is not reported as complete."""
+
+    @pytest.mark.parametrize("defined", ["before", "after"])
+    @pytest.mark.parametrize(
+        "function",
+        [
+            "def add():\n    reqs.append('beta')",
+            "def add():\n    reqs[1:] = ['beta']",
+            "def add():\n    global reqs\n    reqs = reqs + ['beta']",
+            "def add():\n    global reqs\n    reqs += ['beta']",
+            "def add():\n    more = reqs\n    more.append('beta')",
+            "def add():\n    fill(reqs)",
+            "def add():\n    return reqs",
+            "def add():\n    def really():\n        reqs.append('beta')\n    really()",
+            "class Add:\n    def run(self):\n        reqs.append('beta')",
+            "add = lambda: reqs.append('beta')",
+        ],
+    )
+    def test_function_that_names_it(self, tmp_path, function, defined):
+        parts = ["reqs = ['alpha']", function]
+        body = "\n".join(parts if defined == "after" else reversed(parts))
+        deps, reasons = _read_setup_py(tmp_path, body, "install_requires=reqs")
+        assert deps == [("alpha", "", "prod")]
+        assert set(reasons) == {_INSTALL_REQUIRES}
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "h.fill(reqs)",
+            "_ = h.fill(reqs)",
+            "h.fill(to=reqs)",
+            "if h.fill([reqs]):\n    pass",
+            "with h.filled({'to': reqs}):\n    pass",
+            "h.fill(reqs if old else None)",
+            "h.fill(**{'to': reqs})",
+            "deps = {'all': reqs}\nh.fill(deps)",
+            "deps = {'all': reqs}\nh.fill(deps['all'])",
+            "def add(to=reqs):\n    to.append('beta')\nadd()",
+            # Something else that holds the list.
+            "h.later.append(reqs)",
+            "h.reqs = reqs\nh.fill()",
+            "h.reqs['a'] = reqs\nh.fill()",
+            # Another name for it, or for one of its methods.
+            "same, other = reqs, 1\nsame.append('beta')",
+            "same = reqs if old else []\nsame.append('beta')",
+            "for same in [reqs]:\n    same.append('beta')",
+            "add = reqs.append\nadd('beta')",
+        ],
+    )
+    def test_code_that_is_given_it(self, tmp_path, code):
+        deps, reasons = _read_setup_py(
+            tmp_path, f"import h\nreqs = ['alpha']\n{code}", "install_requires=reqs"
+        )
+        assert deps == [("alpha", "", "prod")]
+        assert set(reasons) == {_INSTALL_REQUIRES}
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "first = ['alpha']\nadd()\nreqs = list(first)",
+            "deps = {'all': ['alpha']}\nadd()\nreqs = deps['all']",
+            "deps = {}\nreqs = ['alpha']\ndeps['all'] = reqs\nadd()",
+        ],
+    )
+    def test_list_that_it_is_made_of(self, tmp_path, body):
+        body = f"def add():\n    first.append('beta')\n    deps['all'].append('beta')\n{body}"
+        deps, reasons = _read_setup_py(tmp_path, body, "install_requires=reqs")
+        assert deps == [("alpha", "", "prod")]
+        assert set(reasons) == {_INSTALL_REQUIRES}
+
+    @pytest.mark.parametrize("body", ["reqs = 'alpha'", "if old:\n    reqs = 'alpha'"])
+    def test_string_that_a_function_replaces_is_a_gap(self, tmp_path, body):
+        body = f"def add():\n    global reqs\n    reqs += ' beta'\n{body}\nadd()"
+        assert _read_setup_py(tmp_path, body, "install_requires=reqs") == ([], [_INSTALL_REQUIRES])
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "def version():\n    return open('app.py').read().splitlines()[0]\nVERSION = version()",
+            "def version():\n    reqs = []\n    reqs.append('beta')\n    return reqs",
+            "def version(reqs):\n    reqs.append('beta')",
+            "def version():\n    from legacy import reqs\n    reqs.append('beta')",
+            "strip = lambda reqs: reqs.strip()",
+            "lines = [reqs.strip() for reqs in open('x')]",
+            "class Lint:\n    reqs = None\n    def run(self):\n        self.reqs = []",
+            "import h\nh.build(packages=['app'])",
+            "import h\nfirst = h.parse(reqs[0])",
+            "import h\nif 'beta' in reqs or not reqs:\n    h.build()",
+            "def show():\n    print(len(reqs), ', '.join(reqs), sorted(reqs))",
+            "def show():\n    if reqs:\n        return f'{reqs}'",
+            "def install():\n    run(['pip'] + reqs)\n    run(['pip', *reqs])",
+            "def install():\n    for req in reqs:\n        run(['pip', 'install', req])",
+            "def missing():\n    return [req for req in reqs if not found(req)]",
+            "command = []\ncommand.extend(reqs)",
+            "reqs.sort()\nreqs.remove('beta')",
+            "deps = {'a': 'beta'}\ndef pick(name):\n    return deps[name]\nreqs += [deps['a']]",
+            "deps = {'test': ['beta']}\ndeps.pop('test')\nprint(deps)\nreqs += []",
+        ],
+    )
+    def test_code_that_does_not_change_it_is_no_gap(self, tmp_path, body):
+        deps, reasons = _read_setup_py(
+            tmp_path, f"reqs = ['alpha']\n{body}", "install_requires=reqs"
+        )
+        assert ("alpha", "", "prod") in deps
+        assert reasons == []
+
+    def test_change_in_the_function_that_calls_setup_is_followed(self, tmp_path):
+        _write(
+            tmp_path / "setup.py",
+            """\
+            from setuptools import setup
+
+            reqs = ["alpha"]
+
+            def main():
+                metadata = dict(name="app", license="MIT", install_requires=reqs)
+                if old:
+                    reqs.append("beta")
+                metadata["install_requires"].append("gamma")
+                setup(**metadata)
+
+            main()
+            """,
+        )
+        with collect_read_diagnostics() as diags:
+            deps = discover_setup_py_dependencies(tmp_path)
+        assert [d.name for d in deps] == ["alpha", "beta", "gamma"]
+        assert diags == []
+        assert detect_project_license_setup_py(tmp_path / "setup.py") == "MIT"
+
+    def test_list_in_the_table_of_a_support_file(self, tmp_path):
+        table = "deps = {'a': 'alpha'}\ndef newer():\n    deps['a'] = 'alpha>=2'\nnewer()\n"
+        (tmp_path / "deps.py").write_text(table, encoding="utf-8")
+        assert _read_setup_py(tmp_path, "", "install_requires=[deps['a']]") == (
+            [("alpha", "", "prod")],
+            [_INSTALL_REQUIRES],
+        )
+
+    def test_long_value_given_away_many_times_is_given_up(self, tmp_path):
+        # The values it holds are looked through each time, up to a limit.
+        body = "inner = ['alpha']\nouter = [inner" + ", 'x'" * 4000 + "]\n" + "fill(outer)\n" * 4000
+        deps, reasons = _read_setup_py(tmp_path, body, "install_requires=inner")
+        assert deps == [("alpha", "", "prod")]
+        assert set(reasons) == {_INSTALL_REQUIRES, _unread("an argument of setup()")}
+
+    @pytest.mark.parametrize(
+        "nested",
+        [
+            "setup(a=" * 90 + "1" + ")" * 90,
+            "f(**g(b=" * 45 + "1" + "))" * 45,
+            "f(g(" * 45 + "1" + "))" * 45,
+            "[x for x in " * 90 + "y" + "]" * 90,
+        ],
+    )
+    def test_nested_code_is_gone_through_once(self, tmp_path, nested):
+        body = f"x = {nested}\n{nested}"
+        deps, reasons = _read_setup_py(tmp_path, body, "install_requires=['alpha']")
+        assert (deps, reasons) == ([("alpha", "", "prod")], [])
+
+
 class TestSetupPyCall:
     """Which call declares the project."""
 
@@ -921,15 +1168,96 @@ class TestSetupPyCall:
             ("import setuptools.command.build_py", "setuptools.setup"),
             ("import distutils.core", "distutils.core.setup"),
             ("from distutils import core", "core.setup"),
+            ("", "__import__('setuptools').setup"),
+            ("import importlib", "importlib.import_module('distutils.core').setup"),
+            ("st = __import__('setuptools')", "st.setup"),
+            ("import setuptools\nrun = setuptools.setup", "run"),
+            ("from setuptools import setup\nfirst = setup\nrun: object = first", "run"),
             # A build helper that wraps the function under its own name.
             ("from buildhelper import setup", "setup"),
+            ("from buildhelper import setup as declare", "declare"),
         ],
     )
     def test_setup_function_is_found(self, tmp_path, imports, call):
+        _write(tmp_path / "setup.py", f"{imports}\n{call}(name='app', license='MIT')\n")
+        with collect_read_diagnostics() as diags:
+            assert detect_project_license_setup_py(tmp_path / "setup.py") == "MIT"
+            assert discover_setup_py_dependencies(tmp_path) == []
+        assert diags == []
+
+    @pytest.mark.parametrize(
+        ("option", "expected"),
+        [
+            ("install_requires=['alpha']", ("alpha", "prod")),
+            ("extras_require={'test': ['alpha']}", ("alpha", "dev")),
+            ("**{'install_requires': ['alpha']}", ("alpha", "prod")),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "buildhelper.setup({})",
+            "sys.exit(buildhelper.setup({}))",
+            "helper().run({})",
+            "functools.partial(buildhelper.setup, {})()",
+            "[buildhelper.setup({}) for _ in (1,)]",
+            "for _ in (1,):\n    buildhelper.setup({})",
+            "def main():\n    return buildhelper.setup({})\nmain()",
+            "class App:\n    def run(self):\n        buildhelper.setup({})",
+            "main = lambda: buildhelper.setup({})",
+        ],
+    )
+    def test_call_that_passes_a_dependency_option(self, tmp_path, call, option, expected):
+        """Whatever the function is, nothing else has such an argument."""
         _write(
-            tmp_path / "setup.py", f"{imports}\n{call}(name='app', install_requires=['alpha'])\n"
+            tmp_path / "setup.py",
+            "import buildhelper, functools, sys\n"
+            + call.format(f"name='app', license='MIT', {option}")
+            + "\n",
         )
-        assert [d.name for d in discover_setup_py_dependencies(tmp_path)] == ["alpha"]
+        with collect_read_diagnostics() as diags:
+            deps = discover_setup_py_dependencies(tmp_path)
+        assert [(d.name, d.group.value) for d in deps] == [expected]
+        assert diags == []
+        assert detect_project_license_setup_py(tmp_path / "setup.py") == "MIT"
+
+    @pytest.mark.parametrize("call", ["buildhelper.setup", "run"])
+    def test_call_that_passes_a_dict_with_a_dependency_option(self, tmp_path, call):
+        _write(
+            tmp_path / "setup.py",
+            f"""\
+            options = dict(license="MIT")
+
+            def main():
+                options = {{"name": "app"}}
+                options["install_requires"] = ["alpha"]
+                {call}(**options)
+
+            {call}(**options)
+            options["extras_require"] = {{"test": ["beta"]}}
+            {call}(**options)
+            """,
+        )
+        with collect_read_diagnostics() as diags:
+            deps = discover_setup_py_dependencies(tmp_path)
+        assert [(d.name, d.group.value) for d in deps] == [("alpha", "prod"), ("beta", "dev")]
+        assert diags == []
+        assert detect_project_license_setup_py(tmp_path / "setup.py") == "MIT"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "from setuptools import setup\nrun(setup, 'app')",
+            "from buildhelper import setup as declare",
+            "import setuptools\nrun(setuptools.setup)",
+            "import buildhelper\nbuildhelper.setup(name='app', **read())",
+        ],
+    )
+    def test_setup_function_without_a_call_that_is_recognised_is_a_gap(self, tmp_path, text):
+        _write(tmp_path / "setup.py", f"{text}\n")
+        with collect_read_diagnostics() as diags:
+            assert discover_setup_py_dependencies(tmp_path) == []
+        assert [d.reason for d in diags] == [_unread("a call of setup()")]
 
     @pytest.mark.parametrize(
         "other", ["logconfig.setup()", "logconfig().setup()", "app.log.setup()"]
