@@ -8,13 +8,21 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
-from licenseal.discovery._read import load_toml, record_unexpected_type, typed_field
+from licenseal.discovery._read import (
+    load_toml,
+    record_unexpected_type,
+    record_unread_declaration,
+    typed_field,
+)
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.python import (
     DEV_GROUP_NAMES,
+    classifier_license,
+    group_for,
     requirement_dependency,
     source_table_origin,
     table_spec,
+    with_own_extras,
 )
 from licenseal.discovery.python.requirements import RequirementsFiles
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
@@ -28,10 +36,10 @@ def _project_table(filepath: Path, data: dict) -> dict:
     return typed_field(filepath, data, "project", dict) or {}
 
 
-def _poetry_table(filepath: Path, data: dict) -> dict:
-    """The ``[tool.poetry]`` table, empty when absent or not a table."""
+def _tool_table(filepath: Path, data: dict, name: str) -> dict:
+    """The ``[tool.<name>]`` table, empty when absent or not a table."""
     tool = typed_field(filepath, data, "tool", dict) or {}
-    return typed_field(filepath, tool, "poetry", dict, "tool.poetry") or {}
+    return typed_field(filepath, tool, name, dict, f"tool.{name}") or {}
 
 
 def _string_list(filepath: Path, value: object, section: str, *, entry: bool = False) -> list[str]:
@@ -84,34 +92,32 @@ def _dynamic_files(filepath: Path, table: dict, key: str, section: str) -> list[
     return _string_list(filepath, files, section, entry=True)
 
 
-def _setuptools_dynamic_deps(filepath: Path, data: dict, scan_root: Path) -> list[Dependency]:
+def _setuptools_dynamic_deps(
+    filepath: Path, data: dict, files: RequirementsFiles
+) -> tuple[list[list[Dependency]], dict[str, list[list[Dependency]]]]:
     """The dependencies ``[tool.setuptools.dynamic]`` reads from requirements files.
 
     ``dependencies = {file = …}`` names the files of the production
     requirements, and each entry of ``optional-dependencies`` those of one
     extra. A file is relative to the directory of the pyproject.toml and is
-    read like a ``-r`` include of a requirements file.
+    read like a ``-r`` include of a requirements file. Returns the production
+    dependencies and those of each extra, a list for each file.
     """
-    tool = typed_field(filepath, data, "tool", dict) or {}
-    setuptools = typed_field(filepath, tool, "setuptools", dict, "tool.setuptools") or {}
     section = "tool.setuptools.dynamic"
+    setuptools = _tool_table(filepath, data, "setuptools")
     dynamic = typed_field(filepath, setuptools, "dynamic", dict, section) or {}
-    named = [
-        (DependencyGroup.PROD, name)
-        for name in _dynamic_files(filepath, dynamic, "dependencies", f"{section}.dependencies")
-    ]
     optional_section = f"{section}.optional-dependencies"
     optional = typed_field(filepath, dynamic, "optional-dependencies", dict, optional_section) or {}
-    for extra in optional:
-        group = DependencyGroup.DEV if extra.lower() in DEV_GROUP_NAMES else DependencyGroup.PROD
-        named.extend(
-            (group, name) for name in _dynamic_files(filepath, optional, extra, optional_section)
-        )
-    files = RequirementsFiles(scan_root)
-    deps: list[Dependency] = []
-    for group, name in named:
-        deps.extend(files.referenced(filepath, name, group))
-    return deps
+
+    def read(names: list[str], group: DependencyGroup) -> list[list[Dependency]]:
+        """The dependencies of the files called ``names``."""
+        return [files.referenced(filepath, name, group) for name in names]
+
+    main = _dynamic_files(filepath, dynamic, "dependencies", f"{section}.dependencies")
+    return read(main, DependencyGroup.PROD), {
+        extra: read(_dynamic_files(filepath, optional, extra, optional_section), group_for(extra))
+        for extra in optional
+    }
 
 
 def _tables_origin(
@@ -122,17 +128,17 @@ def _tables_origin(
     ``spec`` is one table, or a list holding one table per environment. In
     a list, the first table that names a source outside the registry decides:
     the dependency does not come from the registry everywhere. Empty when no
-    table names one; ``None`` for the project's own code.
+    table names one; ``None`` for the project's own code, which it is only
+    when every table says so.
     """
-    for table in spec if isinstance(spec, list) else [spec]:
-        if not isinstance(table, dict):
-            continue
-        origin = source_table_origin(
-            filepath, cast("dict[str, Any]", table), what, base_dir, scan_root
-        )
-        if origin != "":
-            return origin
-    return ""
+    origins = [
+        source_table_origin(filepath, cast("dict[str, Any]", table), what, base_dir, scan_root)
+        for table in (spec if isinstance(spec, list) else [spec])
+        if isinstance(table, dict)
+    ]
+    if origins and all(origin is None for origin in origins):
+        return None
+    return next((origin for origin in origins if origin), "")
 
 
 def _poetry_deps(
@@ -142,30 +148,40 @@ def _poetry_deps(
     group: DependencyGroup,
     source: str,
     scan_root: Path,
+    declared: list[Dependency],
     own: list[str],
 ) -> list[Dependency]:
-    """Convert a Poetry dependency table (name → spec) to Dependency objects.
+    """``declared`` with the entries of a Poetry dependency table (name → spec) read into it.
+
+    ``declared`` are the requirements the standard table of the same
+    dependencies holds: ``[project]`` for the main ones, a dependency group
+    for the Poetry group of its name. Poetry reads an entry for one of them
+    as more about that dependency (its source, its extras), and so does this:
+    the requirement keeps its version constraint unless the entry takes it
+    off the registry. Any other entry is a dependency of its own.
 
     A spec with ``git``, ``url``, or ``path`` is a dependency with an origin
     and no version constraint. The name of one whose path is inside
     ``scan_root`` is appended to ``own`` instead: it is the project's own code.
     """
-    deps = []
+    names = {dep.identity for dep in declared}
+    about: dict[str, Dependency | None] = {}  # None for the project's own code
+    added: list[Dependency] = []
+    what = f"an entry of {section}"
     for name, spec in table.items():
-        what = f"an entry of {section}"
+        if _pep503_normalize(name) == "python":
+            continue  # the interpreter constraint, not a package
         origin = _tables_origin(filepath, spec, what, filepath.parent, scan_root)
+        entry = None
         if origin is None:
             own.append(name)
-            continue
-        # A list holds one constraint table per environment: a valid form
-        # with no single version, read as unconstrained.
-        version, extras = (
-            ("", frozenset())
-            if isinstance(spec, list)
-            else table_spec(filepath, spec, f"an entry of {section}")
-        )
-        deps.append(
-            Dependency(
+        else:
+            # A list holds one constraint table per environment: a valid form
+            # with no single version, read as unconstrained.
+            version, extras = (
+                ("", frozenset()) if isinstance(spec, list) else table_spec(filepath, spec, what)
+            )
+            entry = Dependency(
                 name=name,
                 version_constraint="" if origin else version,
                 ecosystem=Ecosystem.PYTHON,
@@ -174,16 +190,49 @@ def _poetry_deps(
                 origin=origin,
                 extras=extras,
             )
-        )
-    return deps
+        if _pep503_normalize(name) in names:
+            about[_pep503_normalize(name)] = entry
+        elif entry is not None:
+            added.append(entry)
+    deps: list[Dependency] = []
+    for dep in declared:
+        entry = about.get(dep.identity, dep)
+        if entry is not None:
+            constraint = dep.version_constraint or entry.version_constraint
+            deps.append(
+                replace(
+                    dep,
+                    origin=dep.origin or entry.origin,
+                    version_constraint="" if entry.origin else constraint,
+                    extras=dep.extras | entry.extras,
+                )
+            )
+    return deps + added
 
 
-def _uv_sources(filepath: Path, data: dict) -> dict[str, object]:
-    """The ``[tool.uv.sources]`` table, keyed by PEP 503 name; empty when absent."""
-    tool = typed_field(filepath, data, "tool", dict) or {}
-    uv = typed_field(filepath, tool, "uv", dict, "tool.uv") or {}
+# Where a uv source takes a dependency from, by the identity of its name: an
+# origin, ``""`` for an index, ``None`` for the project's own code.
+_UvSources = dict[str, str | None]
+
+
+def _uv_sources(filepath: Path, uv: dict, scan_root: Path) -> _UvSources:
+    """The ``[tool.uv.sources]`` table, empty when absent.
+
+    A path in it is taken from the directory of ``filepath``, the file that
+    holds the table, whichever project of the workspace the dependency is in.
+    """
     sources = typed_field(filepath, uv, "sources", dict, "tool.uv.sources") or {}
-    return {_pep503_normalize(name): spec for name, spec in sources.items()}
+    what = "an entry of tool.uv.sources"
+    origins: _UvSources = {}
+    for name, spec in sources.items():
+        if not all(
+            isinstance(table, dict) for table in (spec if isinstance(spec, list) else [spec])
+        ):
+            record_unexpected_type(filepath, what)
+        origins[_pep503_normalize(name)] = _tables_origin(
+            filepath, spec, what, filepath.parent, scan_root
+        )
+    return origins
 
 
 class _UvWorkspace(NamedTuple):
@@ -193,29 +242,40 @@ class _UvWorkspace(NamedTuple):
     # split into its path components.
     members: list[list[str]]
     exclude: list[list[str]]
-    # The root's ``[tool.uv.sources]`` table, keyed by PEP 503 name.
-    sources: dict[str, object]
+    # The root's ``[tool.uv.sources]`` table.
+    sources: _UvSources
+
+
+_LONGEST_FILE_NAME = 255
 
 
 def _glob_components(filepath: Path, value: object, section: str) -> list[list[str]]:
-    """The globs of a ``[tool.uv.workspace]`` array, each as path components."""
-    return [
-        [part for part in glob.replace("\\", "/").split("/") if part not in {"", "."}]
-        for glob in _string_list(filepath, value, section)
-    ]
+    """The globs of a ``[tool.uv.workspace]`` array, each as path components.
+
+    A glob with a component no file name is long enough to need is recorded
+    as a gap and left out: compiling one takes time that grows with the
+    square of its length.
+    """
+    globs = []
+    for glob in _string_list(filepath, value, section):
+        parts = [part for part in glob.replace("\\", "/").split("/") if part not in {"", "."}]
+        if any(len(part) > _LONGEST_FILE_NAME for part in parts):
+            record_unread_declaration(filepath, f"an entry of {section}")
+        else:
+            globs.append(parts)
+    return globs
 
 
-def _uv_workspace(filepath: Path, data: dict) -> _UvWorkspace | None:
+def _uv_workspace(filepath: Path, data: dict, scan_root: Path) -> _UvWorkspace | None:
     """The uv workspace this pyproject.toml is the root of; ``None`` when it declares none."""
-    tool = typed_field(filepath, data, "tool", dict) or {}
-    uv = typed_field(filepath, tool, "uv", dict, "tool.uv") or {}
+    uv = _tool_table(filepath, data, "uv")
     workspace = uv.get("workspace")
     if not isinstance(workspace, dict):
         return None
     return _UvWorkspace(
         members=_glob_components(filepath, workspace.get("members"), "tool.uv.workspace.members"),
         exclude=_glob_components(filepath, workspace.get("exclude"), "tool.uv.workspace.exclude"),
-        sources=_uv_sources(filepath, data),
+        sources=_uv_sources(filepath, uv, scan_root),
     )
 
 
@@ -226,16 +286,21 @@ def _matches_glob(parts: Sequence[str], glob: Sequence[str]) -> bool:
     expands a ``members`` glob. A ``**`` component stands for any number of
     directories, none included.
     """
-    if not glob:
-        return not parts
-    if glob[0] == "**":
-        return any(_matches_glob(parts[skip:], glob[1:]) for skip in range(len(parts) + 1))
-    return bool(parts) and fnmatchcase(parts[0], glob[0]) and _matches_glob(parts[1:], glob[1:])
+    # How many leading parts the components read so far can stand for.
+    matched = {0}
+    for component in glob:
+        if not matched:
+            return False
+        if component == "**":
+            matched = set(range(min(matched), len(parts) + 1))
+        else:
+            matched = {n + 1 for n in matched if parts[n:] and fnmatchcase(parts[n], component)}
+    return len(parts) in matched
 
 
 def _workspace_sources(
     project_dir: Path, workspaces: dict[Path, _UvWorkspace]
-) -> dict[str, object] | None:
+) -> _UvSources | None:
     """The ``[tool.uv.sources]`` a project inherits from its uv workspace root.
 
     The root is the nearest directory above ``project_dir`` that declares a
@@ -256,145 +321,190 @@ def _workspace_sources(
     return workspace.sources
 
 
+def _dependency_groups(
+    filepath: Path, data: dict, source: str, scan_root: Path
+) -> dict[str, list[Dependency]]:
+    """The dependencies of each PEP 735 ``[dependency-groups]`` group, by its identity.
+
+    A group is DEV when its name is a development one, or when a DEV group
+    includes it (``{ include-group = "<other>" }``): a group named ``dev``
+    can hold nothing but includes, and the included groups (``build-test``,
+    ``type-stubs``, …) say nothing by their own names. Every other group is
+    PROD. Names are compared under PEP 503, and two spellings of one name are
+    one group.
+    """
+    strings: dict[str, list[str]] = {}
+    includes: dict[str, set[str]] = {}
+    section = "dependency-groups"
+    for name, entries in (typed_field(filepath, data, section, dict) or {}).items():
+        if not isinstance(entries, list):
+            record_unexpected_type(filepath, f"an entry of {section}")
+            continue
+        listed = strings.setdefault(_pep503_normalize(name), [])
+        included = includes.setdefault(_pep503_normalize(name), set())
+        for entry in entries:
+            include = entry.get("include-group") if isinstance(entry, dict) else None
+            if isinstance(entry, str):
+                listed.append(entry)
+            elif isinstance(include, str):
+                included.add(_pep503_normalize(include))
+            else:
+                record_unexpected_type(filepath, f"an entry of {section}")
+    dev_reachable: set[str] = set()
+    queue = [name for name in strings if name in DEV_GROUP_NAMES]
+    while queue:
+        name = queue.pop()
+        if name not in dev_reachable:
+            dev_reachable.add(name)
+            queue.extend(includes.get(name, ()))
+    return {
+        name: _extract_deps(
+            requirements,
+            DependencyGroup.DEV if name in dev_reachable else DependencyGroup.PROD,
+            source,
+            filepath,
+            scan_root,
+        )
+        for name, requirements in strings.items()
+    }
+
+
+def _with_uv_sources(
+    deps: list[Dependency], sources: _UvSources, own: list[str], named: set[str]
+) -> list[Dependency]:
+    """``deps`` with the origins that ``[tool.uv.sources]`` gives them.
+
+    ``git`` / ``url`` / ``path`` take a requirement off the registry;
+    ``index`` leaves it a registry requirement, and its identity is added to
+    ``named``; ``workspace = true`` and a path that the scan reads make it
+    the project's own code, and its name is appended to ``own``.
+    """
+    out = []
+    for dep in deps:
+        if dep.origin or dep.identity not in sources:
+            out.append(dep)
+            continue
+        origin = sources[dep.identity]
+        if origin is None:
+            own.append(dep.name)
+        elif origin:
+            out.append(replace(dep, origin=origin, version_constraint=""))
+        else:
+            named.add(dep.identity)
+            out.append(dep)
+    return out
+
+
+class _Declared(NamedTuple):
+    """What one pyproject.toml declares."""
+
+    deps: list[Dependency]
+    # The names of dependencies that are the project's own code: a path that
+    # the scan reads, or a uv workspace member.
+    own: list[str]
+    # The identities of dependencies a uv source takes from an index: registry
+    # packages, whatever a project of the scanned tree is called.
+    from_index: set[str]
+
+
 def _parse_pyproject_deps(
     filepath: Path,
     data: dict,
     source: str,
     scan_root: Path,
-    inherited_sources: dict[str, object] | None = None,
-) -> tuple[list[Dependency], list[str]]:
+    files: RequirementsFiles,
+    inherited_sources: _UvSources | None = None,
+) -> _Declared:
     """Extract dependencies from a single parsed pyproject.toml data dict.
 
     A section or an entry that is not the type its format defines is
     recorded as a gap on ``filepath`` and read as absent; every other section
     is still read.
 
-    Returns ``(deps, own)``. ``own`` names the dependencies that are the
-    project's own code: a path that the scan reads, or a uv workspace
-    member. ``inherited_sources`` is the ``[tool.uv.sources]`` table of the
-    uv workspace root this file's project is a member of; this file's own
+    ``files`` reads the requirements files a setuptools table names.
+
+    ``inherited_sources`` is the ``[tool.uv.sources]`` table of the uv
+    workspace root this file's project is a member of; this file's own
     entries override it.
     """
-    deps: list[Dependency] = []
-    own: list[str] = []
-    base_dir = filepath.parent
-
-    # PEP 621: [project.dependencies]
+    # PEP 621: [project.dependencies] and [project.optional-dependencies],
+    # each with what setuptools reads from requirements files at build time.
     project = _project_table(filepath, data)
     prod_deps = _string_list(filepath, project.get("dependencies"), "project.dependencies")
-    deps.extend(_extract_deps(prod_deps, DependencyGroup.PROD, source, filepath, scan_root))
-
-    # PEP 621: [project.optional-dependencies]
+    lists = [_extract_deps(prod_deps, DependencyGroup.PROD, source, filepath, scan_root)]
+    dynamic, dynamic_extras = _setuptools_dynamic_deps(filepath, data, files)
+    lists.extend(dynamic)
     optional_section = "project.optional-dependencies"
     optional = typed_field(filepath, project, "optional-dependencies", dict, optional_section) or {}
-    for group_name, group_deps in optional.items():
-        group = (
-            DependencyGroup.DEV if group_name.lower() in DEV_GROUP_NAMES else DependencyGroup.PROD
+    extras: dict[str, list[list[Dependency]]] = {}
+    for extra, listed in optional.items():
+        strings = _string_list(filepath, listed, optional_section, entry=True)
+        extras.setdefault(_pep503_normalize(extra), []).append(
+            _extract_deps(strings, group_for(extra), source, filepath, scan_root)
         )
-        extra_deps = _string_list(filepath, group_deps, optional_section, entry=True)
-        deps.extend(_extract_deps(extra_deps, group, source, filepath, scan_root))
+    for extra, required in dynamic_extras.items():
+        extras.setdefault(_pep503_normalize(extra), []).extend(required)
+    for required in extras.values():
+        lists.extend(required)
 
-    # setuptools: dependencies it reads from requirements files at build time.
-    deps.extend(_setuptools_dynamic_deps(filepath, data, scan_root))
-
-    # PEP 735: [dependency-groups] (uv, pdm). Two-pass to resolve
-    # ``{ include-group = "<other>" }`` directives correctly:
-    #   1. Split each group's entries into plain PEP 508 strings vs include
-    #      references. Inline dev classification by group name alone is
-    #      unsafe — a group named ``dev`` whose entries are only
-    #      ``include-group`` refs (cf. uv's recommended layout) would
-    #      contribute zero deps, while the included groups (``build-test``,
-    #      ``type-stubs``, …) get misclassified as PROD because their own
-    #      names aren't in DEV_GROUP_NAMES.
-    #   2. BFS from every DEV_GROUP_NAMES-matched group through the
-    #      include edges, building the closure of dev-reachable groups.
-    #   3. Classify each group's plain entries as DEV iff its name is in
-    #      that closure; everything else stays PROD.
-    dep_groups = typed_field(filepath, data, "dependency-groups", dict)
-    if dep_groups:
-        group_strings: dict[str, list[str]] = {}
-        include_edges: dict[str, set[str]] = {}
-        for group_name, entries in dep_groups.items():
-            if not isinstance(entries, list):
-                record_unexpected_type(filepath, "an entry of dependency-groups")
-                continue
-            normalized = group_name.lower()
-            strings: list[str] = []
-            includes: set[str] = set()
-            for entry in entries:
-                inc = entry.get("include-group") if isinstance(entry, dict) else None
-                if isinstance(entry, str):
-                    strings.append(entry)
-                elif isinstance(inc, str):
-                    includes.add(inc.lower())
-                else:
-                    record_unexpected_type(filepath, "an entry of dependency-groups")
-            group_strings[normalized] = strings
-            include_edges[normalized] = includes
-        dev_reachable: set[str] = set()
-        queue = [g for g in group_strings if g in DEV_GROUP_NAMES]
-        while queue:
-            current = queue.pop()
-            if current in dev_reachable:
-                continue
-            dev_reachable.add(current)
-            queue.extend(include_edges.get(current, set()) - dev_reachable)
-        for normalized, strings in group_strings.items():
-            group = DependencyGroup.DEV if normalized in dev_reachable else DependencyGroup.PROD
-            deps.extend(_extract_deps(strings, group, source, filepath, scan_root))
-
-    # uv: [tool.uv.sources] says where a requirement declared above comes
-    # from. ``git`` / ``url`` / ``path`` take it off the registry; ``index``
-    # leaves it a registry requirement; ``workspace = true`` and a path
-    # that the scan reads make it the project's own code.
-    sources = (inherited_sources or {}) | _uv_sources(filepath, data)
-    if sources:
-        declared, deps = deps, []
-        for dep in declared:
-            spec = sources.get(_pep503_normalize(dep.name))
-            origin = (
-                dep.origin
-                if dep.origin or spec is None
-                else _tables_origin(
-                    filepath, spec, "an entry of tool.uv.sources", base_dir, scan_root
-                )
-            )
-            if origin is None:
-                own.append(dep.name)
-            elif origin and not dep.origin:
-                deps.append(replace(dep, origin=origin, version_constraint=""))
-            else:
-                deps.append(dep)
-
-    # Poetry: [tool.poetry.dependencies] and [tool.poetry.group.*.dependencies]
-    poetry = _poetry_table(filepath, data)
-    poetry_section = "tool.poetry.dependencies"
-    poetry_deps = typed_field(filepath, poetry, "dependencies", dict, poetry_section) or {}
-    # ``python`` is the interpreter constraint, not a package.
-    poetry_deps = {name: spec for name, spec in poetry_deps.items() if name.lower() != "python"}
-    deps.extend(
-        _poetry_deps(
-            filepath, poetry_deps, poetry_section, DependencyGroup.PROD, source, scan_root, own
-        )
+    # PEP 735: [dependency-groups] (uv, pdm), and uv's older list of the
+    # development dependencies.
+    groups = _dependency_groups(filepath, data, source, scan_root)
+    uv = _tool_table(filepath, data, "uv")
+    uv_section = "tool.uv.dev-dependencies"
+    uv_dev = _string_list(filepath, uv.get("dev-dependencies"), uv_section)
+    groups.setdefault("dev", []).extend(
+        _extract_deps(uv_dev, DependencyGroup.DEV, source, filepath, scan_root)
     )
 
-    # Poetry groups
-    groups_section = "tool.poetry.group"
-    poetry_groups = typed_field(filepath, poetry, "group", dict, groups_section) or {}
-    for group_name, group_data in poetry_groups.items():
-        group = (
-            DependencyGroup.DEV if group_name.lower() in DEV_GROUP_NAMES else DependencyGroup.PROD
-        )
-        entry_of = f"an entry of {groups_section}"
+    own: list[str] = []
+    from_index: set[str] = set()
+    owner = _pyproject_owner_name(filepath, data)
+    sources = (inherited_sources or {}) | _uv_sources(filepath, uv, scan_root)
+    expanded: set[tuple[str, DependencyGroup]] = set()
+
+    def settled(lists: list[list[Dependency]]) -> list[Dependency]:
+        """``lists`` as one, with the project's own extras and the uv sources read into it."""
+        required = with_own_extras(lists, {owner}, extras, filepath, expanded)
+        return _with_uv_sources(required, sources, own, from_index)
+
+    main = settled(lists)
+    groups = {name: settled([deps]) for name, deps in groups.items()}
+
+    # Poetry: [tool.poetry.dependencies], [tool.poetry.group.*.dependencies],
+    # and the older [tool.poetry.dev-dependencies].
+    poetry = _tool_table(filepath, data, "poetry")
+    section = "tool.poetry.dependencies"
+    table = typed_field(filepath, poetry, "dependencies", dict, section) or {}
+    main = _poetry_deps(
+        filepath, table, section, DependencyGroup.PROD, source, scan_root, main, own
+    )
+    section = "tool.poetry.dev-dependencies"
+    table = typed_field(filepath, poetry, "dev-dependencies", dict, section) or {}
+    groups["dev"] = _poetry_deps(
+        filepath, table, section, DependencyGroup.DEV, source, scan_root, groups["dev"], own
+    )
+    section = "tool.poetry.group"
+    entry_of = f"an entry of {section}"
+    for name, group_data in (typed_field(filepath, poetry, "group", dict, section) or {}).items():
         if not isinstance(group_data, dict):
             record_unexpected_type(filepath, entry_of)
             continue
-        group_deps_dict = typed_field(filepath, group_data, "dependencies", dict, entry_of) or {}
-        deps.extend(
-            _poetry_deps(filepath, group_deps_dict, groups_section, group, source, scan_root, own)
+        table = typed_field(filepath, group_data, "dependencies", dict, entry_of) or {}
+        identity = _pep503_normalize(name)
+        groups[identity] = _poetry_deps(
+            filepath,
+            table,
+            section,
+            group_for(name),
+            source,
+            scan_root,
+            groups.get(identity, []),
+            own,
         )
 
-    return deps, own
+    deps = main + [dep for group_deps in groups.values() for dep in group_deps]
+    return _Declared(deps, own, from_index)
 
 
 def discover_pyproject_dependencies(
@@ -409,10 +519,11 @@ def discover_pyproject_dependencies(
     files. Walk the tree, parse each, and filter out workspace-internal
     references (deps whose name matches another pyproject in the project).
 
-    Self-referential exception: a pyproject that lists its own ``name`` as a
-    dep targets the published-registry version of itself (e.g. doc builds
-    pulling the installed wheel), not a workspace alias — that dep is
-    preserved.
+    Self-referential exception: a pyproject that lists its own ``name``,
+    without extras, as a dep targets the published-registry version of itself
+    (e.g. doc builds pulling the installed wheel), not a workspace alias —
+    that dep is preserved. So is one that its own source declaration places
+    on an index or off the registry: it is not the package in the tree.
 
     A dependency declared from a path that the scan reads, or as
     a uv workspace member, is the project's own code and is not returned.
@@ -431,33 +542,30 @@ def discover_pyproject_dependencies(
     workspaces = {
         pj.parent: workspace
         for pj, data in parsed
-        if (workspace := _uv_workspace(pj, data)) is not None
+        if (workspace := _uv_workspace(pj, data, project_path)) is not None
     }
 
-    deps: list[Dependency] = []
-    owners: list[str] = []
-    own: list[str] = []
+    files = RequirementsFiles(project_path)
+    kept: list[Dependency] = []
+    filtered = 0
     for pj, data in parsed:
         # Paths come from the walker rooted at project_path, so relative_to
         # is safe. ``as_posix`` keeps the JSON output cross-platform.
         source = pj.relative_to(project_path).as_posix()
         inherited = _workspace_sources(pj.parent, workspaces)
-        pj_deps, pj_own = _parse_pyproject_deps(pj, data, source, project_path, inherited)
-        owner = _pyproject_owner_name(pj, data)
-        deps.extend(pj_deps)
-        owners.extend([owner] * len(pj_deps))
-        own.extend(pj_own)
-
-    if not local_names:
-        return deps, 0
-    kept = [
-        d
-        for d, owner in zip(deps, owners, strict=True)
-        if _pep503_normalize(d.name) not in local_names
-        or (owner and _pep503_normalize(d.name) == owner)
-    ]
-    own_local = sum(_pep503_normalize(name) in local_names for name in own)
-    return kept, len(deps) - len(kept) + own_local
+        declared = _parse_pyproject_deps(pj, data, source, project_path, files, inherited)
+        from_elsewhere = {_pyproject_owner_name(pj, data), *declared.from_index}
+        for dep in declared.deps:
+            if (
+                dep.identity in local_names
+                and not dep.origin
+                and dep.identity not in from_elsewhere
+            ):
+                filtered += 1
+            else:
+                kept.append(dep)
+        filtered += sum(_pep503_normalize(name) in local_names for name in declared.own)
+    return kept, filtered
 
 
 def _pyproject_owner_name(filepath: Path, data: dict) -> str:
@@ -466,7 +574,7 @@ def _pyproject_owner_name(filepath: Path, data: dict) -> str:
     PEP 621 ``[project].name`` takes precedence; Poetry's ``[tool.poetry].name``
     is the legacy form still seen on older packages.
     """
-    for table in (_project_table(filepath, data), _poetry_table(filepath, data)):
+    for table in (_project_table(filepath, data), _tool_table(filepath, data, "poetry")):
         name = table.get("name")
         if isinstance(name, str) and name:
             return _pep503_normalize(name)
@@ -511,12 +619,16 @@ def _detect_license_in_data(filepath: Path, data: dict) -> str:
 
     # Fallback: check classifiers
     classifiers = project.get("classifiers")
-    for classifier in classifiers if isinstance(classifiers, list) else []:
-        if isinstance(classifier, str) and classifier.startswith("License :: OSI Approved ::"):
-            return classifier.split("::")[-1].strip()
+    declared = classifier_license(
+        entry
+        for entry in (classifiers if isinstance(classifiers, list) else [])
+        if isinstance(entry, str)
+    )
+    if declared:
+        return declared
 
     # Legacy Poetry layout: license lives under [tool.poetry] with no PEP 621.
-    poetry_license = _poetry_table(filepath, data).get("license")
+    poetry_license = _tool_table(filepath, data, "poetry").get("license")
     if isinstance(poetry_license, str) and poetry_license:
         return poetry_license
 

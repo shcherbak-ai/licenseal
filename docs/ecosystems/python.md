@@ -15,7 +15,7 @@ What licenseal reads in a Python project. The rules that hold for every ecosyste
 
 - Requirements files are those named `requirements*.txt` or `*-requirements.txt`.
 - A `-r` include is followed inside the scanned directory, and a setuptools `file:` directive (`install_requires = file: reqs.in` in `setup.cfg`, `[tool.setuptools.dynamic]` in `pyproject.toml`) is followed like one.
-- Extras are followed, from the `uv.lock` edges when there is one.
+- Extras are followed, from the `uv.lock` edges when there is one. A requirement on the project's own extras (`all = ["app[test]"]` in `app`) adds what those extras require.
 - `setup.py` is never run. Strings, lists, and dicts written out in it are read, by name and through `+`, `append`, `extend`, and `update`; both branches of an `if` count.
 
 ## Dev dependencies
@@ -24,7 +24,7 @@ These count as dev dependencies:
 
 - an extra, a dependency group, a Poetry group, or a Pipenv package category named `dev`, `test`, `tests`, `testing`, `lint`, `ci`, or `docs`, and a dependency group one of those includes;
 - a requirements file whose name has one of those words set off by `-` or `_` (`requirements-dev.txt`);
-- `Pipfile` `dev-packages`.
+- `Pipfile` `dev-packages`, `[tool.poetry.dev-dependencies]`, and `[tool.uv]` `dev-dependencies`.
 
 Included requirements are dev or production by the file the chain starts from, and those of a `file:` directive by the option that names the file.
 

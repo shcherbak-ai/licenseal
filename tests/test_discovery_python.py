@@ -11,6 +11,7 @@ import pytest
 from licenseal.discovery import ProjectLicense, detect_project_license, discover_all_dependencies
 from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery.python import (
+    parse_requirement,
     requirement_dependency,
     requirement_lines,
 )
@@ -1785,6 +1786,451 @@ def _scan(root: Path, files: dict[str, str]) -> tuple[list[tuple[str, str, str]]
     )
 
 
+def _unread(what: str) -> str:
+    return f"{what} could not be read; the dependencies it declares may be missing"
+
+
+class TestPyprojectOlderSections:
+    """The lists of development dependencies that dependency groups replaced."""
+
+    def test_uv_dev_dependencies(self, tmp_path):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": """\
+                    [project]
+                    name = "app"
+                    dependencies = ["alpha"]
+                    [dependency-groups]
+                    dev = ["pytest"]
+                    [tool.uv]
+                    dev-dependencies = ["mypy>=1", "forked"]
+                    [tool.uv.sources]
+                    forked = { git = "https://example.org/team/forked" }
+                    """
+            },
+        )
+        assert rows == [
+            ("alpha", "", "prod"),
+            ("forked", "git+https://example.org/team/forked", "dev"),
+            ("mypy", ">=1", "dev"),
+            ("pytest", "", "dev"),
+        ]
+        assert gaps == []
+
+    def test_poetry_dev_dependencies(self, tmp_path):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": """\
+                    [tool.poetry]
+                    name = "app"
+                    [tool.poetry.dependencies]
+                    python = "^3.11"
+                    alpha = "^1"
+                    [tool.poetry.dev-dependencies]
+                    pytest = "^8"
+                    forked = { git = "https://example.org/team/forked", rev = "v1" }
+                    [tool.poetry.group.dev.dependencies]
+                    Python = "^3.11"
+                    mypy = "*"
+                    """
+            },
+        )
+        assert rows == [
+            ("alpha", "^1", "prod"),
+            ("forked", "git+https://example.org/team/forked@v1", "dev"),
+            ("mypy", "*", "dev"),
+            ("pytest", "^8", "dev"),
+        ]
+        assert gaps == []
+
+
+class TestPyprojectGroupNames:
+    def test_group_names_compare_under_pep_503(self, tmp_path):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": """\
+                    [project]
+                    name = "app"
+                    [dependency-groups]
+                    Dev = [{ include-group = "type_stubs" }]
+                    type-stubs = ["mypy", { include-group = "missing" }]
+                    Extra = ["alpha"]
+                    extra = ["beta"]
+                    """
+            },
+        )
+        assert rows == [("alpha", "", "prod"), ("beta", "", "prod"), ("mypy", "", "dev")]
+        assert gaps == []
+
+
+class TestOwnExtras:
+    """A requirement of a project on its own extras adds what those extras require."""
+
+    def test_reference_is_no_dependency(self, tmp_path):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": """\
+                    [project]
+                    name = "private_app"
+                    dependencies = ["alpha"]
+                    [project.optional-dependencies]
+                    test = ["pytest"]
+                    Fast_IO = ["speedups"]
+                    all = ["Private-App[fast-io]"]
+                    [dependency-groups]
+                    dev = ["private-app[all,test]"]
+                    lint = ["private.app[test]"]
+                    [tool.uv.sources]
+                    private-app = { workspace = true }
+                    """
+            },
+        )
+        # ``all`` is no development extra, so what it adds is production.
+        assert rows == [("alpha", "", "prod"), ("pytest", "", "dev"), ("speedups", "", "prod")]
+        assert gaps == []
+
+    def test_production_extra_makes_what_it_adds_production(self, tmp_path):
+        rows, _ = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": """\
+                    [project]
+                    name = "app"
+                    [project.optional-dependencies]
+                    test = ["pytest"]
+                    all = ["app[test]"]
+                    """
+            },
+        )
+        assert rows == [("pytest", "", "prod")]
+
+    def test_extras_that_refer_to_each_other_end(self, tmp_path):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": """\
+                    [project]
+                    name = "app"
+                    [project.optional-dependencies]
+                    a = ["app[b]", "alpha"]
+                    b = ["app[a]", "beta"]
+                    """
+            },
+        )
+        assert rows == [("alpha", "", "prod"), ("beta", "", "prod")]
+        assert gaps == []
+
+    def test_extra_setuptools_reads_from_a_file(self, tmp_path):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": """\
+                    [project]
+                    name = "app"
+                    dynamic = ["optional-dependencies"]
+                    [tool.setuptools.dynamic]
+                    optional-dependencies.fast = { file = "fast.in" }
+                    [dependency-groups]
+                    dev = ["app[fast]"]
+                    """,
+                "fast.in": "speedups\n",
+            },
+        )
+        assert rows == [("speedups", "", "prod")]
+        assert gaps == []
+
+    def test_extra_that_is_declared_nowhere_is_a_gap(self, tmp_path):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": """\
+                    [project]
+                    name = "app"
+                    dynamic = ["optional-dependencies"]
+                    [dependency-groups]
+                    dev = ["app[test]", "alpha"]
+                    """
+            },
+        )
+        assert rows == [("alpha", "", "dev")]
+        assert gaps == [_unread("an extra the project requires of itself")]
+
+    def test_own_name_from_another_source_is_a_dependency(self, tmp_path):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": """\
+                    [project]
+                    name = "app"
+                    [project.optional-dependencies]
+                    test = ["pytest"]
+                    [dependency-groups]
+                    bench = ["app[test] @ git+https://example.org/team/app@v1"]
+                    """
+            },
+        )
+        assert rows == [
+            ("app", "git+https://example.org/team/app@v1", "prod"),
+            ("pytest", "", "dev"),
+        ]
+        assert gaps == []
+
+    def test_setup_cfg(self, tmp_path):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "setup.cfg": """\
+                    [metadata]
+                    name = App
+                    [options.extras_require]
+                    test = pytest
+                    all =
+                        app[test]
+                        alpha
+                    """
+            },
+        )
+        assert rows == [("alpha", "", "prod"), ("pytest", "", "prod")]
+        assert gaps == []
+
+
+class TestPoetryEntryForADeclaredDependency:
+    """Poetry 2 reads its own tables as more about what the standard ones declare."""
+
+    @pytest.mark.parametrize(
+        ("requirement", "entry", "expected"),
+        [
+            (
+                "Internal_Lib[a] (>=1.0)",
+                '{ git = "https://example.org/team/lib.git", tag = "v1.0", extras = ["b"] }',
+                [("Internal_Lib", "git+https://example.org/team/lib.git@v1.0", {"a", "b"})],
+            ),
+            (
+                "internal-lib>=1.0",
+                '{ version = "^1.5", source = "mirror", extras = ["b"] }',
+                [("internal-lib", ">=1.0", {"b"})],
+            ),
+            ("internal-lib", '">=1.5"', [("internal-lib", ">=1.5", set())]),
+            ("internal-lib>=1.0", '{ path = "libs/internal" }', []),
+            (
+                "internal-lib>=1.0",
+                '{ path = "../internal" }',
+                [("internal-lib", "../internal", set())],
+            ),
+            (
+                "internal-lib @ git+https://example.org/a",
+                '{ git = "https://example.org/b" }',
+                [("internal-lib", "git+https://example.org/a", set())],
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("table", ["main", "optional", "group"])
+    def test_entry_is_no_second_dependency(self, tmp_path, table, requirement, entry, expected):
+        (tmp_path / "libs" / "internal").mkdir(parents=True)
+        standard, poetry = {
+            "main": (f'dependencies = ["{requirement}", "alpha"]', "dependencies"),
+            "optional": (
+                f'[project.optional-dependencies]\nx = ["{requirement}", "alpha"]',
+                "dependencies",
+            ),
+            "group": (
+                f'[dependency-groups]\nmy_tools = ["{requirement}", "alpha"]',
+                "group.my-tools.dependencies",
+            ),
+        }[table]
+        _write_tree(
+            tmp_path,
+            {
+                "pyproject.toml": f'[project]\nname = "app"\n{standard}\n'
+                f"[tool.poetry.{poetry}]\ninternal-lib = {entry}\n"
+            },
+        )
+        deps, _ = discover_pyproject_dependencies(tmp_path)
+        assert [(d.name, d.origin or d.version_constraint, d.extras) for d in deps] == [
+            *expected,
+            ("alpha", "", frozenset()),
+        ]
+
+    def test_entry_for_another_list_is_a_dependency_of_its_own(self, tmp_path):
+        rows, _ = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": """\
+                    [project]
+                    name = "app"
+                    dependencies = ["shared>=1"]
+                    [tool.poetry.dependencies]
+                    other = "^2"
+                    [tool.poetry.group.dev.dependencies]
+                    shared = { git = "https://example.org/team/shared" }
+                    """
+            },
+        )
+        assert rows == [
+            ("other", "^2", "prod"),
+            ("shared", ">=1", "prod"),
+            ("shared", "git+https://example.org/team/shared", "dev"),
+        ]
+
+
+class TestUvSourceTables:
+    def _workspace(self, sources: str, dependency: str) -> dict[str, str]:
+        return {
+            "repo/pyproject.toml": '[project]\nname = "root"\n'
+            f'[tool.uv.workspace]\nmembers = ["packages/*"]\n[tool.uv.sources]\n{sources}\n',
+            "repo/packages/app/pyproject.toml": f'[project]\nname = "app"\n'
+            f'dependencies = ["{dependency}"]\n',
+        }
+
+    def test_inherited_path_is_taken_from_the_workspace_root(self, tmp_path):
+        files = self._workspace('helper = { path = "libs/helper" }', "helper")
+        _write_tree(tmp_path, {**files, "repo/libs/helper/README.md": ""})
+        assert discover_pyproject_dependencies(tmp_path / "repo") == ([], 0)
+
+    def test_inherited_path_out_of_the_scan_is_not_one_beside_the_member(self, tmp_path):
+        files = self._workspace('shared = { path = "../shared" }', "shared")
+        _write_tree(tmp_path, {**files, "repo/packages/shared/README.md": ""})
+        deps, _ = discover_pyproject_dependencies(tmp_path / "repo")
+        assert [(d.name, d.origin, d.source) for d in deps] == [
+            ("shared", "../shared", "packages/app/pyproject.toml")
+        ]
+
+    def test_gap_in_an_inherited_entry_is_on_the_file_that_holds_it(self, tmp_path):
+        _write_tree(tmp_path, self._workspace("helper = { path = 1 }", "helper"))
+        with collect_read_diagnostics() as diags:
+            deps, _ = discover_pyproject_dependencies(tmp_path / "repo")
+        assert [(d.name, d.origin) for d in deps] == [("helper", "unrecorded source")]
+        assert {d.path for d in diags} == {tmp_path / "repo" / "pyproject.toml"}
+
+    @pytest.mark.parametrize("source", ["1", '[1, { index = "pypi" }]'])
+    def test_source_that_is_no_table_is_a_gap(self, tmp_path, source):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": f"""\
+                    [project]
+                    dependencies = ["alpha>=1"]
+                    [tool.uv.sources]
+                    alpha = {source}
+                    """
+            },
+        )
+        assert rows == [("alpha", ">=1", "prod")]
+        assert gaps == ["an entry of tool.uv.sources has an unexpected type; ignored"]
+
+    _OWN = '{ path = "libs/helper", marker = "sys_platform == \'win32\'" }'
+    _INDEX = '{ index = "pypi", marker = "sys_platform != \'win32\'" }'
+    _GIT = '{ git = "https://example.org/team/helper" }'
+
+    @pytest.mark.parametrize(
+        ("tables", "rows"),
+        [
+            ([_OWN], []),
+            ([_OWN, "{ workspace = true }"], []),
+            ([_OWN, _INDEX], [("helper", ">=1", "prod")]),
+            ([_INDEX, _OWN], [("helper", ">=1", "prod")]),
+            ([_OWN, _GIT], [("helper", "git+https://example.org/team/helper", "prod")]),
+            ([_INDEX, _GIT], [("helper", "git+https://example.org/team/helper", "prod")]),
+            ([_INDEX], [("helper", ">=1", "prod")]),
+        ],
+    )
+    @pytest.mark.parametrize("manifest", ["setup.py", "pyproject.toml"])
+    def test_dependency_is_own_code_only_when_every_source_is(
+        self, tmp_path, tables, rows, manifest
+    ):
+        # With a pyproject.toml of its own the package in the tree has a name
+        # the scan knows, which is not to take the released package out.
+        _write_tree(
+            tmp_path / "libs" / "helper",
+            {manifest: "" if manifest == "setup.py" else '[project]\nname = "helper"\n'},
+        )
+        found, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": '[project]\nname = "app"\ndependencies = ["helper>=1"]\n'
+                f"[tool.uv.sources]\nhelper = [{', '.join(tables)}]\n"
+            },
+        )
+        assert found == rows
+        assert gaps == []
+
+
+class TestUvWorkspaceGlobCost:
+    def _members(self, tmp_path: Path, glob: str, member: str) -> tuple[list[str], list[str]]:
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": f'[tool.uv.workspace]\nmembers = ["{glob}"]\n'
+                '[tool.uv.sources]\nshared = { git = "https://example.org/shared" }\n',
+                f"{member}/pyproject.toml": '[project]\nname = "m"\ndependencies = ["shared"]\n',
+            },
+        )
+        return [where for _, where, _ in rows], gaps
+
+    def test_many_double_stars(self, tmp_path):
+        # Trying every way to share the directories out among the stars takes
+        # longer than anyone waits, and one call for each star more frames
+        # than Python has.
+        member = "/".join("d" * 24)
+        assert self._members(tmp_path, "**/" * 2000 + "nomatch", member) == ([""], [])
+        assert self._members(tmp_path, "**/" * 2000 + "d", member) == (
+            ["git+https://example.org/shared"],
+            [],
+        )
+
+    def test_component_longer_than_a_file_name_is_a_gap(self, tmp_path):
+        assert self._members(tmp_path, "[" * 100_000, "d") == (
+            [""],
+            [_unread("an entry of tool.uv.workspace.members")],
+        )
+
+
+class TestLicenseClassifiers:
+    """The classifiers of a project that has no license field."""
+
+    _MIT = "License :: OSI Approved :: MIT License"
+    _GPL = "License :: OSI Approved :: GNU General Public License v3 (GPLv3)"
+    _OTHER = "License :: Other/Proprietary License"
+
+    @pytest.mark.parametrize(
+        ("classifiers", "expected"),
+        [
+            ([_MIT], "MIT"),
+            (["License :: OSI Approved", _MIT, "Topic :: Software", _MIT], "MIT"),
+            ([_OTHER], "Proprietary"),
+            (["License :: OSI Approved"], None),
+            # Several are a choice, judged by its strictest arm, in either order.
+            ([_MIT, _GPL], "GPL-3.0-only OR MIT"),
+            ([_GPL, _MIT], "GPL-3.0-only OR MIT"),
+            ([_MIT, _OTHER], "MIT OR Proprietary"),
+        ],
+    )
+    @pytest.mark.parametrize("manifest", ["pyproject.toml", "setup.cfg", "setup.py"])
+    def test_every_one_counts(self, tmp_path, manifest, classifiers, expected):
+        content = {
+            "pyproject.toml": f'[project]\nname = "app"\nclassifiers = {classifiers}\n',
+            "setup.cfg": "[metadata]\nclassifiers =\n"
+            + "".join(f"    {classifier}\n" for classifier in classifiers),
+            "setup.py": f"from setuptools import setup\nsetup(classifiers={classifiers})\n",
+        }[manifest]
+        (tmp_path / manifest).write_text(content, encoding="utf-8")
+        detected = detect_project_license(tmp_path)
+        assert (detected.license, detected.source) == (
+            (expected, manifest) if expected else ("Proprietary", "")
+        )
+
+    def test_classifiers_on_one_line_of_a_setup_cfg(self, tmp_path):
+        (tmp_path / "setup.cfg").write_text(
+            f"[metadata]\nclassifiers = Topic :: Software, {self._MIT}, Typing :: Typed\n",
+            encoding="utf-8",
+        )
+        assert detect_project_license_setup_cfg(tmp_path / "setup.cfg") == "MIT License"
+
+
 class TestSetupCfgValues:
     """The forms of a requirement list setuptools reads."""
 
@@ -1878,3 +2324,101 @@ class TestPipfileCategories:
             ("sphinx", "git+https://example.org/sphinx", "dev"),
         ]
         assert gaps == []
+
+
+_MANY = [f"p{n}" for n in range(200)]
+_MANY_LINES = "".join(f"{name}\n" for name in _MANY)
+_REFERENCES = [f"e{n}" for n in range(200)]
+
+
+class TestListReferredToManyTimes:
+    """A few characters are enough to refer to a list, however long it is.
+
+    Reading it again for each reference makes the work grow with the square
+    of the file, so a list is read once.
+    """
+
+    @pytest.mark.parametrize(
+        "files",
+        [
+            pytest.param(
+                {
+                    "pyproject.toml": f"[dependency-groups]\nbig = {_MANY}\n"
+                    + "".join(f'{e} = [{{ include-group = "big" }}]\n' for e in _REFERENCES)
+                },
+                id="dependency group",
+            ),
+            pytest.param(
+                {
+                    "pyproject.toml": '[project]\nname = "app"\n[project.optional-dependencies]\n'
+                    f"big = {_MANY}\n"
+                    + "".join(f'{e} = ["app[big]"]\n' for e in _REFERENCES)
+                    + "[dependency-groups]\n"
+                    + "".join(f'{e} = ["app[big]", "app[e1]"]\n' for e in _REFERENCES)
+                },
+                id="own extra",
+            ),
+            pytest.param(
+                {
+                    "pyproject.toml": "[tool.setuptools.dynamic.optional-dependencies]\n"
+                    + "".join(f'{e} = {{ file = ["big.in", "./big.in"] }}\n' for e in _REFERENCES),
+                    "big.in": _MANY_LINES,
+                },
+                id="setuptools dynamic files",
+            ),
+            pytest.param(
+                {
+                    "setup.cfg": "[options.extras_require]\n"
+                    + "".join(f"{e} = file: big.in, ./big.in\n" for e in _REFERENCES),
+                    "big.in": _MANY_LINES,
+                },
+                id="setup.cfg file directive",
+            ),
+            pytest.param(
+                {
+                    "setup.cfg": "[options.extras_require]\n"
+                    + "".join(f"{e} = file: {e}.in\n" for e in _REFERENCES),
+                    **{f"{e}.in": "-r big.in\n" for e in _REFERENCES},
+                    "big.in": _MANY_LINES,
+                },
+                id="setup.cfg files that include one",
+            ),
+            pytest.param(
+                {
+                    "setup.cfg": "[options.extras_require]\nbig =\n"
+                    + "".join(f"    {name}\n" for name in _MANY)
+                    + "".join(f"{e} = %(big)s\n" for e in _REFERENCES)
+                },
+                id="setup.cfg reference",
+            ),
+            pytest.param(
+                {
+                    "setup.py": f"from setuptools import setup\nbig = {_MANY}\n"
+                    + "setup(name='app', extras_require={"
+                    + "".join(f"{e!r}: big, " for e in _REFERENCES)
+                    + "})\n"
+                    + "setup(name='app', install_requires=big)\n" * 200
+                },
+                id="setup.py name",
+            ),
+            pytest.param(
+                {
+                    **{f"{e}-requirements.txt": "-r big.in\n" * 2 for e in _REFERENCES},
+                    "big.in": _MANY_LINES,
+                },
+                id="requirements include",
+            ),
+        ],
+    )
+    def test_is_read_once(self, tmp_path, monkeypatch, files):
+        read = []
+
+        def counted(text):
+            read.append(text)
+            return parse_requirement(text)
+
+        monkeypatch.setattr("licenseal.discovery.python.parse_requirement", counted)
+        rows, gaps = _scan(tmp_path, files)
+        assert rows == sorted((name, "", "prod") for name in _MANY)
+        assert gaps == []
+        assert len(read) <= len(_MANY) + 4 * len(_REFERENCES)
