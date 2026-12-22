@@ -4864,11 +4864,9 @@ class TestJavaTransitiveResolution:
         assert deps == []
         assert called == []
 
-    def test_gradle_lockfile_workspace_local_entry_filtered(self, tmp_path):
-        # If gradle.lockfile happens to contain a coord that matches a
-        # workspace-local artifact (e.g. a published-sibling rebuild in
-        # a monorepo lockfile), the workspace-local filter still drops
-        # it — same posture as the deps.dev path.
+    def test_gradle_lockfile_entry_with_the_coordinate_of_an_own_module_is_a_row(self, tmp_path):
+        # Gradle locks no project dependency: the entry is the published
+        # module, which another build of the repository uses.
         (tmp_path / "pom.xml").write_text(
             """<?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0">
@@ -4894,10 +4892,7 @@ class TestJavaTransitiveResolution:
                 fetcher=lambda u, c: None,
                 deps_fetcher=self._stub_deps_fetcher({}),
             )
-        names = {d.name for d in deps}
-        # Workspace-local filtered out, the other survives.
-        assert "com.example:core" not in names
-        assert "org.real:lib" in names
+        assert {d.name for d in deps} == {"com.example:core", "org.real:lib"}
 
     def test_deps_dev_node_matching_direct_not_double_emitted(self, tmp_path):
         # deps.dev's :dependencies response includes the SELF root by
@@ -7299,7 +7294,7 @@ class TestResolveDotnetTransitive:
         assert "Local.Module" not in names
         assert "RealDep" in names
 
-    def test_paket_lockfile_dedup_with_workspace_local(self, tmp_path):
+    def test_paket_lockfile_entry_with_the_name_of_an_own_project_is_a_row(self, tmp_path):
         from licenseal.transitive import _resolve_dotnet_transitive
 
         _write(
@@ -7324,9 +7319,8 @@ class TestResolveDotnetTransitive:
                 fetcher=lambda url, c: None,
                 deps_fetcher=lambda *a, **kw: ([], [], []),
             )
-        names = {d.name for d in out}
-        assert "Local.Lib" not in names
-        assert "Real.Lib" in names
+        # Paket locks packages only.
+        assert {d.name for d in out} == {"Local.Lib", "Real.Lib"}
 
     def test_lockfile_transitive_emitted_as_depth_one_prod(self, tmp_path):
         from licenseal.transitive import _resolve_dotnet_transitive
@@ -7371,13 +7365,12 @@ def _unreachable():
 class TestResolveDotnetTransitiveEdgeBranches:
     """Targeted tests for less-traveled branches in ``_resolve_dotnet_transitive``."""
 
-    def test_nuget_lockfile_entry_with_workspace_local_name_filtered(self, tmp_path):
+    def test_nuget_lockfile_entry_with_the_name_of_an_own_project(self, tmp_path):
         from licenseal.transitive import _resolve_dotnet_transitive
 
-        _write(
-            tmp_path / "Shared.Lib" / "Shared.Lib.csproj",
-            """<Project Sdk="Microsoft.NET.Sdk" />""",
-        )
+        # The lockfile says which entry is a project and which a package.
+        for name in ("Shared.Lib", "Own.Lib"):
+            _write(tmp_path / name / f"{name}.csproj", """<Project Sdk="Microsoft.NET.Sdk" />""")
         _write(
             tmp_path / "packages.lock.json",
             json.dumps(
@@ -7386,6 +7379,7 @@ class TestResolveDotnetTransitiveEdgeBranches:
                     "dependencies": {
                         "net8.0": {
                             "Shared.Lib": {"type": "Direct", "resolved": "1.0"},
+                            "Own.Lib": {"type": "Project"},
                             "RealDep": {"type": "Transitive", "resolved": "2.0"},
                         }
                     },
@@ -7404,9 +7398,7 @@ class TestResolveDotnetTransitiveEdgeBranches:
                 fetcher=lambda url, c: None,
                 deps_fetcher=lambda *a, **kw: ([], [], []),
             )
-        names = {d.name for d in out}
-        assert "Shared.Lib" not in names
-        assert "RealDep" in names
+        assert {d.name for d in out} == {"Shared.Lib", "RealDep"}
 
     def test_paket_entry_at_another_version_than_a_nuget_lockfile_entry(self, tmp_path):
         from licenseal.transitive import _resolve_dotnet_transitive
@@ -7723,9 +7715,8 @@ class TestNugetLockfileGraph:
         }
 
     def test_workspace_project_in_lockfile_is_traversed_but_not_reported(self, tmp_path):
-        # A lockfile entry named like an in-tree project is not a published
-        # package, so it is not reported; its children are still reached
-        # through it.
+        # The entry of an in-tree project is not a published package, so it is
+        # not reported; its children are still reached through it.
         _write(tmp_path / "App.csproj", _csproj(("ProdLib", "1.0.0", False)))
         _write(tmp_path / "Sibling" / "Sibling.csproj", '<Project Sdk="Microsoft.NET.Sdk" />')
         _write(
@@ -7733,7 +7724,7 @@ class TestNugetLockfileGraph:
             _nuget_lock(
                 {
                     "ProdLib": ("Direct", "1.0.0", ["Sibling"]),
-                    "Sibling": ("Transitive", "1.0.0", ["SiblingChild"]),
+                    "Sibling": ("Project", "", ["SiblingChild"]),
                     "SiblingChild": ("Transitive", "1.1.0", []),
                 }
             ),
@@ -9483,6 +9474,33 @@ class TestOwnPackageNameInTheRegistryWalk:
             }
         for url, answer in answers.items():
             respx.get(url).mock(return_value=httpx.Response(200, json=answer))
+
+    @respx.mock
+    @pytest.mark.parametrize("ecosystem", ["ruby", "hex"])
+    @pytest.mark.parametrize("stated", [False, True], ids=["only-required", "from-the-registry"])
+    def test_own_package_that_a_published_one_requires(self, tmp_path, ecosystem, stated):
+        if ecosystem == "ruby":
+            _write(tmp_path / "own.gemspec", 'Gem::Specification.new { |s| s.name = "own" }\n')
+            gems = ["host"] + ["own"] * stated
+            _write(
+                tmp_path / "Gemfile",
+                'source "https://rubygems.org"\n' + "".join(f'gem "{gem}"\n' for gem in gems),
+            )
+        else:
+            _write(tmp_path / "own" / "mix.exs", "def project, do: [app: :own]\n")
+            deps = '{:host, "~> 1.0"}' + ', {:own, "~> 1.0"}' * stated
+            _write(
+                tmp_path / "mix.exs",
+                f"def project, do: [app: :app, deps: deps()]\ndefp deps, do: [{deps}]\n",
+            )
+        self._publish(ecosystem, "host", ["own"])
+        self._publish(ecosystem, "own", ["below"])
+        self._publish(ecosystem, "below", [])
+
+        rows = {(d.name, d.depth) for d in _resolve_tree(tmp_path, include_dev=False)}
+
+        assert rows == {("host", 0)} | ({("own", 0), ("below", 1)} if stated else set())
+        assert any("/own" in str(call.request.url) for call in respx.calls) is stated
 
 
 class TestMavenModules:

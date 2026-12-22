@@ -612,12 +612,17 @@ def resolve_transitive(
         """Split ``seeds`` by the ``origins`` that :func:`_walk_registry` is to apply to them."""
         if ecosystem == Ecosystem.RUST:
             return cargo.scopes(seeds)
-        if ecosystem != Ecosystem.R:
+        if ecosystem == Ecosystem.RUBY:
+            own = workspace_gemspec_names(project_path, exclude_paths=exclude_paths)
+        elif ecosystem == Ecosystem.HEX:
+            own = workspace_hex_names(project_path, exclude_paths=exclude_paths)
+        elif ecosystem == Ecosystem.R:
+            own = workspace_r_names(project_path, exclude_paths=exclude_paths)
+        else:
             return [(seeds, {})]
-        # An edge of the CRAN index is a name that states no source: the
-        # project's own package of that name, unless a manifest takes the name
-        # from CRAN.
-        own = workspace_r_names(project_path, exclude_paths=exclude_paths)
+        # What a published package requires is a name that states no source:
+        # the project's own package of that name, unless a manifest takes the
+        # name from the registry.
         stated = {d.identity for d in direct_deps if d.ecosystem == ecosystem and not d.origin}
         origins: dict[str, str | None] = dict.fromkeys(own - stated)
         return [(seeds, origins)]
@@ -1342,9 +1347,10 @@ def _resolve_dotnet_transitive(
     scan without them.
 
     Workspace-local filter: in-tree ``.csproj`` files declare their own
-    project IDs via ``<PackageId>`` or fall back to the file stem. Those
-    IDs aren't published packages, so any ``<PackageReference>`` and any
-    walker-resolved node matching one is filtered.
+    project IDs via ``<PackageId>`` or fall back to the file stem. Any
+    ``<PackageReference>`` and any walker-resolved node matching one is
+    filtered. A lockfile's entry is not: NuGet marks the projects among its
+    entries and Paket lists none, so any other entry is a published package.
 
     NuGet package IDs are case-insensitive per spec; every comparison is on
     ``Ecosystem.identity`` keys. A lockfile package no root reaches → PROD
@@ -1366,8 +1372,7 @@ def _resolve_dotnet_transitive(
 
     # ---- NuGet lockfile path ----
     # Each lockfile is attributed on its own edges, against the direct deps of
-    # the whole scan. A workspace-local entry stays in the graph the parser
-    # walks (its children are reached through it) but is not emitted.
+    # the whole scan.
     direct_prod_names = {d.identity for d in direct_dotnet_deps if d.group == DependencyGroup.PROD}
     direct_dev_names = {d.identity for d in direct_dotnet_deps if d.group == DependencyGroup.DEV}
     # A packages.lock.json writes the names of referenced projects in lower
@@ -1382,8 +1387,6 @@ def _resolve_dotnet_transitive(
             dev_root_names=direct_dev_names,
             include_dev=include_dev,
         ):
-            if dep.identity in workspace_local_lower:
-                continue
             ancestors = (project_names.get(_dotnet_key(a), a) for a in dep.direct_ancestors)
             dep = replace(dep, direct_ancestors=tuple(sorted(ancestors)))
             listed.append(_as_locked(dep))
@@ -1402,8 +1405,6 @@ def _resolve_dotnet_transitive(
     listed = []
     for paket_lock in find_paket_lockfiles(project_path, exclude_paths=exclude_paths):
         for dep in parse_paket_lock(paket_lock, project_path=project_path):
-            if dep.identity in workspace_local_lower:
-                continue
             if not include_dev and dep.group == DependencyGroup.DEV:
                 continue
             listed.append(_as_locked(dep))
@@ -2021,7 +2022,9 @@ def _resolve_java_transitive(
     Workspace-local filter: multi-module Maven projects link parent →
     submodule via ``<modules>``; sibling artifact coordinates aren't
     published on Maven Central, so any in-tree ``groupId:artifactId``
-    is filtered from both lockfile output and the deps.dev walk's nodes.
+    is filtered from the directs and the deps.dev walk's nodes. It is not
+    from the lockfile, which lists published modules only: Gradle locks no
+    project dependency.
 
     Direct deps whose ``version_constraint`` doesn't parse to a concrete
     Maven pin (range syntax, unresolved ``${…}``, …) are emitted as-is
@@ -2057,7 +2060,6 @@ def _resolve_java_transitive(
         dep
         for lockfile in find_gradle_lockfiles(project_path, exclude_paths=exclude_paths)
         for dep in parse_gradle_lockfile(lockfile, include_dev=include_dev)
-        if dep.name not in workspace_local
     ]
     out = [
         _stamped(row, _declaration_for(row, declarations))
