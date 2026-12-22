@@ -244,12 +244,11 @@ def parse_gemfile_lock(
                     edges[current_spec].add(_key(child_name))
             continue
 
-        # ``DEPENDENCIES`` section: 2-space indent for each line, ``name``
-        # or ``name (constraint)``, optional trailing ``!``.
+        # ``DEPENDENCIES`` section: each line is ``name`` or
+        # ``name (constraint)``, optional trailing ``!``.
         if section == "DEPENDENCIES":
             entries += 1
-            if _indent_level(line) == 2:
-                listed.add(_key(_parse_dep_line(line)))
+            listed.add(_key(_parse_dep_line(line)))
 
         # Other sections (PLATFORMS / RUBY VERSION / BUNDLED WITH / CHECKSUMS)
         # are informational — no per-line action needed.
