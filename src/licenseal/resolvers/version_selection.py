@@ -1110,11 +1110,9 @@ def concrete_maven_version(version: str) -> str | None:
     version. The literal text of one is not a version a registry has, so a
     caller requests nothing for it.
     """
-    spec = version.strip().removeprefix("==").strip()
+    spec = version.strip().removeprefix("==").strip().removesuffix("!!").strip()
     if spec.startswith("[") and spec.endswith("]"):
         spec = spec[1:-1].strip()
-    elif spec.endswith("!!"):
-        spec = spec[:-2].strip()
     if not _MAVEN_CONCRETE_VERSION_RE.fullmatch(spec):
         return None
     if spec in _MAVEN_VERSION_MARKERS or is_gradle_dynamic_version(spec):

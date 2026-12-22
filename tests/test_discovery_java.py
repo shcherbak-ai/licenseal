@@ -1827,6 +1827,8 @@ class TestBuildGradleDeclarationForms:
             ("version { strictly '[1.0,2.0)'; prefer '1.5' }", "[1.0,2.0)"),
             ("version {\n  prefer('1.5')\n  require('1.2')\n}", "1.2"),
             ("version { prefer '1.5' }", "1.5"),
+            ("version { strictly '1.0' }", "1.0!!"),
+            ("version { strictly '1.+' }", "1.+"),
             ("version { strictly() }", ""),
             ("transitive = false", ""),
         ],
@@ -1836,6 +1838,14 @@ class TestBuildGradleDeclarationForms:
             [("g", "a", version)],
             True,
         )
+
+    @pytest.mark.parametrize(
+        ("closure", "version"),
+        [("strictly '1.0'", "1.0!!"), ("require '1.0'", "1.0"), ("prefer '1.0'", "2.0")],
+    )
+    def test_closure_beside_the_version_of_a_coordinate(self, closure: str, version: str):
+        declaration = f"implementation('g:a:2.0') {{ version {{ {closure} }} }}"
+        assert _read_block(declaration) == ([("g", "a", version)], True)
 
     @pytest.mark.parametrize(
         "declaration",

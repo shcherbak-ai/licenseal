@@ -74,6 +74,7 @@ from licenseal.discovery._walk import walk_project_files_matching
 from licenseal.discovery.java._code import read_gradle, static_values
 from licenseal.discovery.java.gradle_lockfile import find_gradle_lockfiles, locked_groups
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
+from licenseal.resolvers.version_selection import concrete_maven_version
 
 # Gradle build files come in two DSLs; both share the dependency-declaration
 # syntax we care about.
@@ -177,7 +178,7 @@ _RECEIVERS = frozenset({"project", "rootProject", "parent", "layout", "dependenc
 _PLAIN_CONFIGURATION_RE = re.compile(r"\w*[iI]mplementation|\w+Only")
 # The names that can stand before a declaration in the same statement.
 _BEFORE_STATEMENT = frozenset({"else", "return", "do"})
-# Where a ``version { … }`` block states the version, by precedence.
+# Where a ``version { … }`` block states the version.
 _RICH_VERSION_KEYS = ("strictly", "require", "prefer")
 
 _UNREAD = "a dependency whose coordinate or version is known only when the build runs"
@@ -280,12 +281,12 @@ class _BuildFileReader:
         """
         code = self.code
         closures = [part for part in arguments if code.text(part[0]) == "{"]
-        rich_version = self._rich_version(*closures[-1]) if closures else ""
+        required, preferred = self._rich_version(*closures[-1]) if closures else ("", "")
         complete, has_coordinate = True, False
         for module in self._modules([part for part in arguments if code.text(part[0]) != "{"]):
             group_id, name, version = module or ("", "", "")
             if _COORDINATE_NAME_RE.fullmatch(group_id) and _COORDINATE_NAME_RE.fullmatch(name):
-                version = version or rich_version
+                version = required or version or preferred
                 self.declared.append((group_id, name, version, group))
                 complete = complete and "$" not in version and "\\" not in version
             else:
@@ -379,18 +380,26 @@ class _BuildFileReader:
             return None
         return code.text(start), code.split(start + 2, close)
 
-    def _rich_version(self, start: int, end: int) -> str:
-        """The version that the closure of a declaration states: ``version { strictly '1.0' }``."""
-        stated: dict[str, str] = {}
+    def _rich_version(self, start: int, end: int) -> tuple[str, str]:
+        """The version that the closure of a declaration requires, and the one it prefers.
+
+        ``version { strictly '1.0' }`` requires that version alone, which a
+        coordinate says with ``1.0!!``. A required version takes the place of
+        the coordinate's, and a preferred one does not.
+        """
+        stated = dict.fromkeys(_RICH_VERSION_KEYS, "")
         at = start
         while at < end:
             name = self.code.text(at)
             at += 1
-            if name in _RICH_VERSION_KEYS:
+            if name in stated:
                 arguments, at = self._arguments(at)
                 if arguments:
                     stated[name] = self._text(*arguments[0])
-        return next((stated[key] for key in _RICH_VERSION_KEYS if key in stated), "")
+        strict = stated["strictly"]
+        if strict and strict == concrete_maven_version(strict):
+            strict += "!!"
+        return strict or stated["require"], stated["prefer"]
 
     def _text(self, start: int, end: int) -> str:
         """The string an expression gives, with a ``$`` for what only the build knows."""

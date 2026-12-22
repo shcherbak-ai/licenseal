@@ -720,6 +720,85 @@ class TestManagedEntriesInMavensOrder:
         assert (path, "com.example:missing:1.0.0" in reason) == ("pom.xml", True)
 
 
+class TestBesideAGradleLockfile:
+    """The lockfile of a Gradle build says nothing of the version that Maven builds."""
+
+    @staticmethod
+    def _project(
+        tmp_path: Path, declared: str, locked: str, managed: str = _dependency("lib", "1.0.0")
+    ) -> None:
+        _reactor(
+            tmp_path,
+            root_body=_property("lib.version", "1.0.0") + _managed(managed),
+            module_dependencies=declared,
+        )
+        coordinate = f"com.example:lib:{locked}"
+        _write(tmp_path / "tool" / "build.gradle", f"dependencies {{ api '{coordinate}' }}\n")
+        _write(tmp_path / "tool" / "gradle.lockfile", f"{coordinate}=runtimeClasspath\nempty=\n")
+
+    @_MODES
+    @pytest.mark.parametrize("stated", ["", "${lib.version}", "1.0.0", "[1.0.0]"])
+    # Gradle takes 1.0.0 for a minimum, and can take a prerelease of its own accord.
+    @pytest.mark.parametrize("locked", ["2.0.0", "2.0.0-rc1", "1.0.0-rc1", "1.0"])
+    @respx.mock
+    def test_version_of_a_pom_is_a_row_beside_the_locked_one(
+        self, tmp_path: Path, mode: str, stated: str, locked: str
+    ):
+        self._project(tmp_path, _dependency("lib", stated), locked)
+        _serve_artifact("lib", "1.0.0", "GPL-3.0-only")
+        _serve_artifact("lib", locked, "MIT")
+        _serve_artifact("child", "3.0.0", "ISC")
+        if mode == "--transitive":
+            _serve_graph("lib", "1.0.0", ("child", "3.0.0"))
+        result, report = _check_json(tmp_path, mode)
+        rows = [
+            ("lib", "1.0.0", "prod", "app/pom.xml"),
+            ("lib", locked, "prod", "tool/build.gradle"),
+        ]
+        if mode == "--transitive":
+            rows.append(("child", "3.0.0", "prod", ""))
+        assert _found(report) == sorted(rows)
+        assert result.exit_code == 1
+
+    @respx.mock
+    def test_locked_version_that_the_pom_names_covers_it(self, tmp_path: Path):
+        self._project(tmp_path, _dependency("lib"), "1.0.0")
+        _serve_artifact("lib", "1.0.0", "MIT")
+        report = _scan(tmp_path, "--transitive")
+        assert _found(report) == [("lib", "1.0.0", "prod", "app/pom.xml")]
+        assert not [url for url in _requested() if url.endswith(":dependencies")]
+
+    @_MODES
+    @pytest.mark.parametrize("stated", ["", "${undefined}", "[1.0.0,3.0.0)", "LATEST"])
+    @respx.mock
+    def test_pom_that_names_no_version_is_an_unknown_row(
+        self, tmp_path: Path, mode: str, stated: str
+    ):
+        self._project(tmp_path, _dependency("lib", stated), "2.0.0", managed="")
+        _serve_artifact("lib", "2.0.0", "MIT")
+        assert _found(_scan(tmp_path, mode)) == [
+            ("lib", "", "prod", "app/pom.xml"),
+            ("lib", "2.0.0", "prod", "tool/build.gradle"),
+        ]
+
+    @respx.mock
+    def test_local_jar_of_a_pom_leaves_the_locked_package_on_the_registry(self, tmp_path: Path):
+        jar = _dependency("lib", "1.0.0", "system").replace(
+            "</dependency>", "<systemPath>${basedir}/lib.jar</systemPath></dependency>"
+        )
+        self._project(tmp_path, jar, "2.0.0")
+        _write(tmp_path / "tool" / "build.gradle", "")
+        _write(tmp_path / "tool" / "gradle.lockfile", "com.example:lib:2.0.0=checkstyle\n")
+        _serve_artifact("lib", "2.0.0", "MIT")
+        report = _scan(tmp_path, "--transitive", "--dev")
+        assert {
+            (d["origin"], d["resolved_version"], d["license"]) for d in report["dependencies"]
+        } == {
+            ("", "2.0.0", "MIT"),
+            ("${basedir}/lib.jar", "", "UNKNOWN"),
+        }
+
+
 class TestInheritedDependencies:
     """What a parent declares in ``<dependencies>`` is a dependency of the project."""
 

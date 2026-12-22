@@ -336,8 +336,15 @@ def _meets(row: Dependency, declared: Dependency) -> bool | None:
     a resolver takes one depends on settings the constraint does not show (a
     minimum stability, a prerelease flag), and a lockfile that holds it is
     the evidence that the resolver did.
+
+    A ``pom.xml`` declaration is met by the version it names, and by no other.
+    Maven builds that one, where Gradle takes a bare version for a minimum,
+    and it writes no lockfile that says what a range or an unresolved property
+    came to: the ``gradle.lockfile`` beside it is of another build.
     """
     version = row.version_constraint.removeprefix("==").strip()
+    if declared.source.endswith("pom.xml"):
+        return version == concrete_maven_version(declared.version_constraint)
     verdict = satisfies(row.ecosystem, version, declared.version_constraint)
     if verdict is False and is_prerelease(row.ecosystem, version):
         return None
@@ -460,26 +467,6 @@ def _stamped(row: Dependency, declared: Dependency | None) -> Dependency:
     if declared is None or not declared.source:
         return row
     return replace(row, source=declared.source)
-
-
-def _with_declared_origins(
-    rows: Iterable[Dependency], declarations: _Declarations
-) -> list[Dependency]:
-    """Give a ``gradle.lockfile`` row the origin that the build files declare for its module.
-
-    Gradle locks published modules only. A module that every declaration of
-    the row's group takes from a file is taken for that file all the same.
-    The rows of every other lockfile keep the source the lockfile records.
-    """
-
-    def _origin(row: Dependency) -> str:
-        key = (row.ecosystem, row.registry_identity)
-        declared = [d for d in declarations.get(key, ()) if _serves(row, d)]
-        if any(d.origin in ("", UNRECORDED) for d in declared):
-            return ""
-        return next((d.origin for d in declared if d.group == row.group), "")
-
-    return [replace(row, origin=_origin(row)) for row in rows]
 
 
 def _with_declared_source(row: Dependency, declarations: _Declarations) -> Dependency:
@@ -1803,12 +1790,7 @@ def _resolve_java_transitive(
     for d in (*in_poms, *others):
         declared_by.setdefault((d.identity, d.version_constraint), []).append(d)
     directs = sorted(
-        (
-            d
-            for d in (*_one_of_each(in_poms), *others)
-            if include_dev or d.group != DependencyGroup.DEV
-        ),
-        key=lambda d: d.group == DependencyGroup.DEV,
+        (*_one_of_each(in_poms), *others), key=lambda d: d.group == DependencyGroup.DEV
     )
 
     # ---- Gradle lockfile path ----
@@ -1816,19 +1798,18 @@ def _resolve_java_transitive(
     # a row stays as listed unless a declaration admits its version, and
     # then takes that declaration's build file as its source.
     declarations = _declarations(directs)
-    listed = [
-        dep
-        for lockfile in find_gradle_lockfiles(project_path, exclude_paths=exclude_paths)
-        for dep in parse_gradle_lockfile(lockfile, include_dev=include_dev)
-    ]
     out = [
         _stamped(row, _declaration_for(row, declarations))
-        for row in _with_declared_origins(listed, declarations)
+        for lockfile in find_gradle_lockfiles(project_path, exclude_paths=exclude_paths)
+        for row in parse_gradle_lockfile(lockfile, include_dev=include_dev)
     ]
 
     # ---- deps.dev :dependencies path for uncovered directs ----
     direct_uncovered = [
-        d for d in _uncovered_by(out, directs) if d.origin or d.name not in workspace_local
+        d
+        for d in _uncovered_by(out, directs)
+        if (include_dev or d.group != DependencyGroup.DEV)
+        and (d.origin or d.name not in workspace_local)
     ]
     # A dependency with an origin is a local file: it is a row as it stands,
     # with no subgraph to walk.

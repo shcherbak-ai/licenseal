@@ -656,6 +656,65 @@ class TestEveryLockfileFormat:
         assert respx.calls.call_count > 0
 
 
+class TestGradleLockfileOfAnotherBuild:
+    @staticmethod
+    def _project(root: Path, declaration: str) -> None:
+        _write_files(
+            root,
+            {
+                "app/build.gradle": f"dependencies {{ {declaration} }}\n",
+                "tool/gradle.lockfile": "org.example:shared:2.0.0=runtimeClasspath\n",
+            },
+        )
+        _refuse_everything_else()
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        "declaration",
+        [
+            "implementation 'org.example:shared:1.0.0!!'",
+            "implementation 'org.example:shared:[1.0.0]'",
+            "implementation('org.example:shared') { version { strictly '1.0.0' } }",
+            "implementation('org.example:shared') { version { strictly '[1.0.0]' } }",
+            "implementation('org.example:shared:1.0.0') { version { strictly '1.0.0' } }",
+            "implementation('org.example:shared:3.0.0') { version { strictly '1.0.0' } }",
+        ],
+    )
+    def test_strict_version_is_covered_by_no_other(self, tmp_path, declaration):
+        self._project(tmp_path, declaration)
+        rows, missing = _scan(tmp_path)
+        assert _shape(rows) == {
+            ("org.example:shared", "==1.0.0"): (0, "app/build.gradle", False, ()),
+            ("org.example:shared", "==2.0.0"): (0, "", False, ()),
+        }
+        assert missing == ["app/build.gradle"]
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        "declaration",
+        [
+            "implementation 'org.example:shared:1.0.0'",
+            "implementation('org.example:shared') { version { strictly '[1.0,3.0[' } }",
+            "implementation('org.example:shared') { version { require '1.0.0' } }",
+        ],
+    )
+    def test_version_that_the_build_can_raise_is_covered(self, tmp_path, declaration):
+        self._project(tmp_path, declaration)
+        rows, missing = _scan(tmp_path)
+        assert _shape(rows) == {
+            ("org.example:shared", "==2.0.0"): (0, "app/build.gradle", False, ()),
+        }
+        assert missing == []
+
+    @respx.mock
+    @pytest.mark.parametrize("include_dev", [False, True])
+    def test_shipped_package_that_only_tests_declare_has_one_source(self, tmp_path, include_dev):
+        self._project(tmp_path, "testImplementation 'org.example:shared:2.0.0'")
+        rows, _ = _scan(tmp_path, include_dev=include_dev)
+        ((name, _, source),) = {(d.name, d.group, d.source) for d in rows.values()}
+        assert (name, source) == ("org.example:shared", "app/build.gradle")
+
+
 class TestDotnetLockedAndWalkedRows:
     """A NuGet lockfile row and a ``.nuspec`` walk row of one package, in one scan.
 
@@ -1097,6 +1156,22 @@ class TestCoverageRule:
     def test_meets(self, ecosystem, locked, constraint, expected):
         row = self._locked(locked, ecosystem)
         assert _meets(row, self._declared(constraint, ecosystem)) is expected
+
+    @pytest.mark.parametrize(
+        ("locked", "constraint", "expected"),
+        [
+            ("==1.0", "1.0", True),
+            ("==1.0", "[1.0]", True),
+            ("==2.0", "1.0", False),
+            ("==1.0-rc1", "1.0", False),
+            ("==1.0", "[1.0,2.0)", False),
+            ("==1.0", "${undefined}", False),
+            ("==1.0", "", False),
+        ],
+    )
+    def test_meets_what_a_pom_declares(self, locked, constraint, expected):
+        declared = replace(self._declared(constraint, Ecosystem.JAVA), source="app/pom.xml")
+        assert _meets(self._locked(locked, Ecosystem.JAVA), declared) is expected
 
     def test_is_prerelease(self):
         assert is_prerelease(Ecosystem.PYTHON, "2.0.0rc1") is True
