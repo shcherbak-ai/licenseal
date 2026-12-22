@@ -8,13 +8,14 @@ description: "Java and the JVM: the files licenseal reads, what counts as a dev 
 What licenseal reads in a Maven or Gradle build. The rules that hold for every ecosystem are under [How a scan works](../concepts/index.md).
 
 - **Registry:** Maven Central and [deps.dev](../security/license-sources.md); `dl.google.com` and `repo.jenkins-ci.org` as fallbacks
-- **Manifests:** Maven `pom.xml`; Gradle `build.gradle`, `build.gradle.kts` (read as text)
+- **Manifests:** Maven `pom.xml`; Gradle `build.gradle`, `build.gradle.kts` (read, never run)
 - **Lockfiles:** `gradle.lockfile`
 
 ## What is read
 
 - In a `pom.xml`: BOM imports and the `<dependencyManagement>` parent chain, including `${revision}`-style property inheritance, with and without `--no-transitive`, and the dependencies of every profile in `<profiles>`.
-- In a Gradle build file, which is read as text: the static-string declarations of a `dependencies { … }` block.
+- In a Gradle build file, which is read and never run: the declarations of a `dependencies { … }` block whose coordinates are written out, in string, map, or list form, or through a name that the same file sets once to a string.
+- A declaration that only the running build can resolve (a version catalog accessor, a variable set elsewhere) is an [analysis gap](../concepts/check-failures.md#analysis-gaps), unless the project's `gradle.lockfile` lists what it resolved to.
 - A Gradle coordinate declared without a version (a BOM or a plugin supplies it) is reported at the artifact's latest release, as an [estimate](../concepts/version-resolution.md#estimates), when no `gradle.lockfile` [covers](../concepts/dependency-resolution.md) it.
 - An artifact that another module of the scanned build defines is not reported.
 
@@ -25,6 +26,8 @@ Maven scopes `test`, `provided`, and `system` are dev; `compile` and `runtime` a
 - production: `implementation`, `api`, `compile`, `runtime`, `runtimeOnly`, `compileOnly`, `compileOnlyApi`, `compileClasspath`, `runtimeClasspath`, `providedCompile`, `providedRuntime`, `annotationProcessor`, `kapt`, `ksp`, `kaptTest`, `releaseImplementation`, `releaseApi`, `releaseRuntimeOnly`, `shadow`;
 - dev: `testImplementation`, `testApi`, `testCompileOnly`, `testRuntimeOnly`, `testCompileClasspath`, `testRuntimeClasspath`, `androidTestImplementation`, `androidTestApi`, `androidTestCompileOnly`, `androidTestRuntimeOnly`, `testFixturesApi`, `testFixturesImplementation`, `debugImplementation`, `debugApi`, `debugRuntimeOnly`, `developmentOnly`, `checkstyle`, `spotbugs`, `pmd`, `detekt`, `jacocoAgent`, `jacocoAnt`.
 
+In a `gradle.lockfile`, an entry is dev when every classpath it is listed for belongs to tests, test fixtures, the debug variant, `developmentOnly`, or one of the tools above. The debug variant counts as production when the file locks no other one.
+
 ## Off-registry dependencies
 
 A Maven `system`-scoped dependency, which is a local JAR, is reported as an [off-registry dependency](../concepts/off-registry.md).
@@ -33,7 +36,7 @@ A Maven `system`-scoped dependency, which is a local JAR, is reported as an [off
 
 - Profile activation conditions.
 - A parent chain or BOM nesting deeper than 5 levels.
-- In a Gradle build file: version catalogs, variable interpolation, `platform(...)` references, and dynamic blocks.
+- In a Gradle build file: version catalogs, `platform(...)` references, and dynamic blocks.
 - A Maven `system` scope that a `<dependencyManagement>` entry supplies is not read: see [What is not read](../concepts/off-registry.md#what-is-not-read).
 
 ## See also

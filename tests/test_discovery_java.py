@@ -8,8 +8,8 @@ import pytest
 
 from licenseal.discovery import ProjectLicense, detect_project_license, discover_all_dependencies
 from licenseal.discovery._read import collect_read_diagnostics
+from licenseal.discovery._tokens import UNENDED, UNPAIRED
 from licenseal.discovery.java.build_gradle import (
-    _extract_coord_from_rest,
     _parse_build_gradle,
     discover_build_gradle_dependencies,
 )
@@ -1411,6 +1411,47 @@ class TestGradleLockfile:
         names = {d.name for d in deps}
         assert names == {"p:p"}
 
+    @pytest.mark.parametrize(
+        "classpaths",
+        [
+            "developmentOnly",
+            "debugCompileClasspath,debugRuntimeClasspath",
+            "freeDebugRuntimeClasspath",
+            "testFixturesCompileClasspath,testFixturesRuntimeClasspath",
+            "testRuntimeClasspath,androidTestRuntimeClasspath,detekt",
+            "debugUnitTestRuntimeClasspath,releaseUnitTestRuntimeClasspath",
+            "debugAndroidTestCompileClasspath",
+        ],
+    )
+    def test_configurations_that_never_ship_are_dev(self, tmp_path, classpaths):
+        lock = tmp_path / "gradle.lockfile"
+        lock.write_text(
+            f"g:dev:1.0={classpaths}\n"
+            f"g:both:1.0={classpaths},releaseRuntimeClasspath\n"
+            "g:prod:1.0=runtimeClasspath\n",
+            encoding="utf-8",
+        )
+        assert {d.name: d.group for d in parse_gradle_lockfile(lock)} == {
+            "g:dev": DependencyGroup.DEV,
+            "g:both": DependencyGroup.PROD,
+            "g:prod": DependencyGroup.PROD,
+        }
+
+    def test_debug_variant_is_production_when_no_other_one_is_locked(self, tmp_path):
+        # Its classpath holds what the release ships, and nothing else in the
+        # file lists that.
+        lock = tmp_path / "gradle.lockfile"
+        lock.write_text(
+            "g:a:1.0=debugRuntimeClasspath,debugUnitTestRuntimeClasspath\n"
+            "g:t:1.0=debugUnitTestRuntimeClasspath\n"
+            "empty=annotationProcessor\n",
+            encoding="utf-8",
+        )
+        assert {d.name: d.group for d in parse_gradle_lockfile(lock)} == {
+            "g:a": DependencyGroup.PROD,
+            "g:t": DependencyGroup.DEV,
+        }
+
     def test_unreadable_lockfile_returns_empty(self, tmp_path, monkeypatch):
         lock = tmp_path / "gradle.lockfile"
         lock.write_text("g:a:1=compileClasspath\n", encoding="utf-8")
@@ -1475,146 +1516,255 @@ class TestConfigToGroup:
         assert cg("compileOnlyApi") == cg("compileOnly")
 
 
-class TestExtractCoordFromRest:
-    def test_groovy_single_quoted(self):
-        assert _extract_coord_from_rest("'g:a:1.0'") == ("g", "a", "1.0")
+def _declared(text: str, *, kotlin: bool = False) -> list[tuple[str, str, str, DependencyGroup]]:
+    return _parse_build_gradle(text, kotlin=kotlin).declared
 
-    def test_kotlin_double_quoted(self):
-        assert _extract_coord_from_rest('"g:a:1.0"') == ("g", "a", "1.0")
 
-    def test_with_classifier_takes_first_three(self):
-        # `g:a:1.0:sources` — extra colon for classifier, we keep the version
-        # truncated to the first non-colon stretch.
-        result = _extract_coord_from_rest("'g:a:1.0:sources'")
-        assert result == ("g", "a", "1.0")
+def _read_block(declarations: str, *, kotlin: bool = False) -> tuple[list[tuple[str, ...]], bool]:
+    """The coordinates in a ``dependencies`` block, and whether all of it was read."""
+    build = _parse_build_gradle(f"dependencies {{\n{declarations}\n}}\n", kotlin=kotlin)
+    assert build.code.ended and build.code.paired
+    return [declared[:3] for declared in build.declared], not build.unread
 
-    def test_groovy_map_form(self):
-        assert _extract_coord_from_rest("group: 'g', name: 'a', version: 'v'") == ("g", "a", "v")
 
-    def test_kotlin_map_form(self):
-        assert _extract_coord_from_rest('group = "g", name = "a", version = "v"') == ("g", "a", "v")
-
-    def test_map_form_missing_version(self):
-        # Allowed — bare group+name with no version produces a coord with
-        # empty version (the downstream resolver will UNKNOWN it).
-        assert _extract_coord_from_rest("group: 'g', name: 'a'") == ("g", "a", "")
-
-    def test_map_form_missing_name_returns_none(self):
-        # Without name, can't form an artifact coordinate.
-        assert _extract_coord_from_rest("group: 'g', version: '1'") is None
-
-    def test_variable_interpolation_returns_none(self):
-        # ``"...:$ver"`` is variable interpolation — heuristic skips.
-        # Our regex requires ASCII-only chars in version, so $ breaks it.
-        result = _extract_coord_from_rest('"g:a:$ver"')
-        assert result is None
-
-    def test_project_dep_returns_none(self):
-        assert _extract_coord_from_rest("project(':core')") is None
-
-    def test_platform_dep_returns_none(self):
-        assert _extract_coord_from_rest("platform('g:a:1.0')") is None
-
-    def test_enforced_platform_returns_none(self):
-        assert _extract_coord_from_rest("enforcedPlatform('g:a:1.0')") is None
-
-    def test_files_returns_none(self):
-        assert _extract_coord_from_rest("files('libs/x.jar')") is None
-
-    def test_filetree_returns_none(self):
-        assert _extract_coord_from_rest("fileTree(dir: 'libs')") is None
-
-    def test_no_match_returns_none(self):
-        assert _extract_coord_from_rest("some random text") is None
-
+class TestBuildGradleDeclarationForms:
     @pytest.mark.parametrize(
-        "rest",
+        ("declaration", "coordinates"),
         [
-            "'g:a'",  # Groovy
-            '"g:a"',  # Kotlin, or a Groovy double-quoted string
-            "'g:a') {",  # opens a configuration closure
-            '"g:a") { exclude(group = "x", module = "y") }',
+            ("implementation 'g:a:1.0'", ["g:a:1.0"]),
+            ('implementation "g:a:1.0"', ["g:a:1.0"]),
+            ("implementation('g:a:1.0')", ["g:a:1.0"]),
+            # The classifier is no part of the version.
+            ("implementation 'g:a:1.0:sources'", ["g:a:1.0"]),
+            ("implementation 'g:a'", ["g:a:"]),
+            ("implementation(\n    'g:a:1.0'\n)", ["g:a:1.0"]),
+            ("implementation 'g:a:1.0', 'g:b:2.0'", ["g:a:1.0", "g:b:2.0"]),
+            ("implementation 'g:a:1.0',\n    'g:b:2.0'", ["g:a:1.0", "g:b:2.0"]),
+            ("implementation(['g:a:1.0', 'g:b:2.0'])", ["g:a:1.0", "g:b:2.0"]),
+            ("implementation 'g:a:1.0'; api 'g:b:2.0'", ["g:a:1.0", "g:b:2.0"]),
+            ("implementation group: 'g', name: 'a', version: '1.0'", ["g:a:1.0"]),
+            ("implementation group: 'g', name: 'a'", ["g:a:"]),
+            ("implementation group: 'g',\n    name: 'a',\n    version: '1.0'", ["g:a:1.0"]),
+            ("implementation 'group': 'g', 'name': 'a', 'version': 1.0", ["g:a:1.0"]),
+            (
+                "implementation([group: 'g', name: 'a', version: '1.0'], [group: 'g', name: 'b'])",
+                ["g:a:1.0", "g:b:"],
+            ),
+            (
+                "implementation group: 'g', name: 'a', version: '1.0', classifier: 'x:y'",
+                ["g:a:1.0"],
+            ),
+            ("implementation '''g:a:1.0'''", ["g:a:1.0"]),
+            ('implementation """g:a:1.0"""', ["g:a:1.0"]),
+            ("add('implementation', 'g:a:1.0')", ["g:a:1.0"]),
+            ("implementation testFixtures('g:a:1.0')", ["g:a:1.0"]),
+            ("implementation project.dependencies.create('g:a:1.0') { }", ["g:a:1.0"]),
+            ("if (modern) implementation 'g:a:1.0'", ["g:a:1.0"]),
+            ("if (a) { api 'g:a:1.0' } else api 'g:b:2.0'", ["g:a:1.0", "g:b:2.0"]),
+            # A closure and a comment say nothing about the coordinate.
+            ("implementation('g:a:1.0') { because 'replaces files(x.jar)' }", ["g:a:1.0"]),
+            ("implementation 'g:a:1.0', { because('see:tracker') }", ["g:a:1.0"]),
+            ("implementation('g:a') { exclude group: 'x', module: 'y' }", ["g:a:"]),
+            ("implementation /* note */ 'g:a:1.0' // 'g:b:2.0'", ["g:a:1.0"]),
         ],
     )
-    def test_versionless_string_form_has_empty_version(self, rest):
-        # Same result as the map form without a version.
-        assert _extract_coord_from_rest(rest) == ("g", "a", "")
-        assert _extract_coord_from_rest(rest) == _extract_coord_from_rest("group: 'g', name: 'a'")
+    def test_groovy(self, declaration: str, coordinates: list[str]):
+        read, complete = _read_block(declaration)
+        assert [":".join(coordinate) for coordinate in read] == coordinates
+        assert complete
 
     @pytest.mark.parametrize(
-        "rest",
+        ("declaration", "coordinates"),
         [
-            "platform('g:a')",
-            'platform("g:a")',
-            "enforcedPlatform('g:a')",
-            "project(':core')",
-            'project(":libs:core")',
-            "project(path: ':core', configuration: 'shadow')",
-            "files('libs:x.jar')",
+            ('implementation("g:a:1.0")', ["g:a:1.0"]),
+            ('implementation(\n    "g:a:1.0",\n)', ["g:a:1.0"]),
+            ('implementation("g", "a", "1.0")', ["g:a:1.0"]),
+            ('implementation("g", "a")', ["g:a:"]),
+            ('implementation("g", "a", version = "1.0")', ["g:a:1.0"]),
+            ('implementation(group = "g", name = "a", version = "1.0")', ["g:a:1.0"]),
+            ('"implementation"("g:a:1.0")', ["g:a:1.0"]),
+            ('`implementation`("g:a:1.0")', ["g:a:1.0"]),
+            ('add("implementation", "g:a:1.0")', ["g:a:1.0"]),
+            ('implementation("""g:a:1.0""")', ["g:a:1.0"]),
+            ('implementation(kotlin("stdlib"))', ["org.jetbrains.kotlin:kotlin-stdlib:"]),
+            (
+                'implementation(kotlin("reflect", "1.0"))',
+                ["org.jetbrains.kotlin:kotlin-reflect:1.0"],
+            ),
+            ('implementation("g:a:1.0") { isTransitive = false }', ["g:a:1.0"]),
+            ('/* a /* nested */ comment */ implementation("g:a:1.0")', ["g:a:1.0"]),
+            ('val quote = \'"\'\nimplementation("g:a:1.0")', ["g:a:1.0"]),
         ],
     )
-    def test_versionless_shape_inside_a_call_is_not_a_coordinate(self, rest):
-        assert _extract_coord_from_rest(rest) is None
+    def test_kotlin(self, declaration: str, coordinates: list[str]):
+        read, complete = _read_block(declaration, kotlin=True)
+        assert [":".join(coordinate) for coordinate in read] == coordinates
+        assert complete
 
     @pytest.mark.parametrize(
-        "rest",
+        ("closure", "version"),
         [
-            '"g:$artifact"',
-            '"$group:a"',
-            '"g:a$suffix"',
-            '"g:${artifact}"',
-            "'g:a:'",
-            "':a'",
-            "'g:'",
-            "'https://example.invalid/x'",
+            ("version { strictly '[1.0,2.0)'; prefer '1.5' }", "[1.0,2.0)"),
+            ("version {\n  prefer('1.5')\n  require('1.2')\n}", "1.2"),
+            ("version { prefer '1.5' }", "1.5"),
+            ("version { strictly() }", ""),
+            ("transitive = false", ""),
         ],
     )
-    def test_interpolated_or_malformed_two_segment_string_returns_none(self, rest):
-        assert _extract_coord_from_rest(rest) is None
-
-    @pytest.mark.parametrize(
-        "rest",
-        [
-            # A two-segment string that is not the first argument is not a
-            # coordinate: a closure argument, a version-catalog reference
-            # followed by a string, a bare word.
-            "libs.some.lib) { because('see:tracker') }",
-            "someVariable, 'g:a'",
-            "name 'g:a'",
-        ],
-    )
-    def test_two_segment_string_past_the_first_argument_is_ignored(self, rest):
-        assert _extract_coord_from_rest(rest) is None
-
-    def test_map_form_not_shadowed_by_a_two_segment_map_value(self):
-        rest = "group: 'g', name: 'a', version: '1.0', classifier: 'x:y'"
-        assert _extract_coord_from_rest(rest) == ("g", "a", "1.0")
-
-    def test_three_segment_string_still_wins(self):
-        assert _extract_coord_from_rest("'g:a:1.0') { because('see:tracker') }") == (
-            "g",
-            "a",
-            "1.0",
+    def test_version_stated_in_the_closure(self, closure: str, version: str):
+        assert _read_block(f"implementation('g:a') {{ {closure} }}") == (
+            [("g", "a", version)],
+            True,
         )
+
+    @pytest.mark.parametrize(
+        "declaration",
+        [
+            "implementation project(':core')",
+            "implementation(project(path: ':core', configuration: 'shadow'))",
+            "implementation rootProject.project(':core')",
+            "implementation projects.core",
+            "implementation files('libs/a.jar', 'libs:b.jar')",
+            "implementation fileTree(dir: 'libs', include: ['*.jar'])",
+            "implementation layout.files('a.jar')",
+            "testImplementation sourceSets.main.output",
+            "testImplementation testFixtures(project(':core'))",
+            "implementation gradleApi()",
+            "implementation platform('g:a:1.0')",
+            "implementation enforcedPlatform('g:a')",
+            "implementation platform(libs.some.bom)",
+            # A file of a directory of JARs, which has no group.
+            "implementation name: 'a', version: '1.0'",
+            "implementation ':a:1.0'",
+            # Not a declaration.
+            "configurations.implementation.exclude(group: 'g')",
+            "def implementation = 'g:a:1.0'",
+            "add(implementation)",
+            "add('custom', 'g:a:1.0')",
+            "implementation()",
+            "constraints { implementation(libs.some.lib) }",
+        ],
+    )
+    def test_what_is_no_dependency_is_neither_a_row_nor_a_gap(self, declaration: str):
+        assert _read_block(declaration) == ([], True)
+
+    @pytest.mark.parametrize(
+        ("declaration", "coordinates"),
+        [
+            ("implementation libs.some.lib", []),
+            ("implementation(libs.some.lib) { because('see:tracker') }", []),
+            ("implementation libs.some.lib, 'g:a:1.0'", ["g:a:1.0"]),
+            ("implementation someVariable", []),
+            ("implementation someFunction()", []),
+            ("implementation someFunction().value", []),
+            ("implementation npm('g', '1.0')", []),
+            ("implementation provider { 'g:a:1.0' }", []),
+            ("implementation modern ? 'g:a:1.0' : 'g:b:2.0'", []),
+            ("implementation name 'g:a'", []),
+            ("implementation group: 'g', version: '1.0'", []),
+            ("implementation group: groupName, name: 'a', version: '1.0'", []),
+            ('implementation "$groupName:a:1.0"', []),
+            ('implementation "g:$artifact"', []),
+            ('implementation "g:a$suffix"', []),
+            ("implementation 'g:a:'", []),
+            ("implementation 'g:'", []),
+            ("implementation 'https://example.invalid/x'", []),
+            # What is known of the version is not a version: no request.
+            ('implementation "g:a:$libVersion"', ["g:a:${libVersion}"]),
+            ('implementation "g:a:${lib.version}@aar"', ["g:a:${lib.version}"]),
+            ("implementation \"g:a:${modern ? 'x:1' : '2'}\"", ["g:a:${...}"]),
+            ("implementation 'g:a:' + libVersion", ["g:a:${libVersion}"]),
+            ("implementation 'g:a:' + lib.version", ["g:a:${lib.version}"]),
+            ("implementation 'g:a:1.0\\n'", ["g:a:1.0\\n"]),
+            ("implementation group: 'g', name: 'a', version: libVersion", ["g:a:${libVersion}"]),
+            ("implementation('g:a') { version { strictly libs.a } }", ["g:a:${libs.a}"]),
+        ],
+    )
+    def test_what_only_the_build_knows_is_a_gap(self, declaration: str, coordinates: list[str]):
+        read, complete = _read_block(declaration)
+        assert [":".join(coordinate) for coordinate in read] == coordinates
+        assert not complete
+
+    def test_a_configuration_name_outside_a_dependencies_block_is_no_gap(self):
+        build = _parse_build_gradle("publications { shadow(MavenPublication) { artifact jar } }\n")
+        assert (build.declared, build.unread) == ([], set())
+
+
+class TestBuildGradleNamedValues:
+    @pytest.mark.parametrize(
+        "assignment",
+        [
+            "def v = '1.0'",
+            "String v = '1.0'",
+            "ext.v = '1.0'",
+            "ext { v = '1.0' }",
+            "project.ext.v = '1.0'",
+            "buildscript { ext.v = '1.0' }",
+            "def v = '1.0' // def v = '2.0'",
+            # Arguments and the properties of other objects are other names.
+            "def v = '1.0'\nregister(v = '2.0')\nplugin.v = '3.0'",
+        ],
+    )
+    def test_name_with_one_string_is_read(self, assignment: str):
+        build = _parse_build_gradle(
+            f"{assignment}\ndependencies {{\n"
+            '  implementation "g:a:$v"\n'
+            '  implementation "g:b:${v}.RELEASE"\n'
+            "  implementation 'g:c:' + v\n"
+            "  implementation group: 'g', name: 'd', version: v\n"
+            "}\n"
+        )
+        assert [declared[2] for declared in build.declared] == ["1.0", "1.0.RELEASE", "1.0", "1.0"]
+        assert not build.unread
+
+    def test_kotlin(self):
+        build = _parse_build_gradle(
+            'val v: String = "1.0"\nval lib = "g:b:2.0"\n'
+            'dependencies { implementation("g:a:$v"); implementation(lib) }\n',
+            kotlin=True,
+        )
+        assert [declared[:3] for declared in build.declared] == [
+            ("g", "a", "1.0"),
+            ("g", "b", "2.0"),
+        ]
+        assert not build.unread
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "def v = '1.0'\nv = '2.0'",
+            "def v = '1.0'\nv += '.1'",
+            "def v = modern ? '1.0' : '2.0'",
+            "def v = '1.0'.trim()",
+            'def v = "$major.0"',
+            "def v = 1.0",
+            "def v =",
+            "if (modern) { ext.v = '1.0' }",
+            "android { v = '1.0' }",
+            "def v = '1.0'\n['2.0'].each { v -> }",
+            f"def v = '{'1' * 2000}'",
+        ],
+    )
+    def test_any_other_value_is_unknown(self, code: str):
+        build = _parse_build_gradle(f'dependencies {{ implementation "g:a:$v" }}\n{code}\n')
+        assert [declared[:3] for declared in build.declared] == [("g", "a", "${v}")]
+        assert build.unread
 
 
 class TestParseBuildGradle:
-    def test_basic_groovy_implementation(self):
-        text = "dependencies {\n  implementation 'g:a:1.0'\n}\n"
-        result = _parse_build_gradle(text)
-        assert ("g", "a", "1.0", DependencyGroup.PROD) in result
+    def test_dependency_groups(self):
+        text = "dependencies {\n  implementation 'g:a:1.0'\n  testImplementation 'g:b:1.0'\n}\n"
+        assert _declared(text) == [
+            ("g", "a", "1.0", DependencyGroup.PROD),
+            ("g", "b", "1.0", DependencyGroup.DEV),
+        ]
 
-    def test_kotlin_implementation(self):
-        text = 'dependencies {\n  implementation("g:a:1.0")\n}\n'
-        result = _parse_build_gradle(text)
-        assert ("g", "a", "1.0", DependencyGroup.PROD) in result
+    def test_dependencies_receiver(self):
+        assert _declared("project.dependencies.implementation('g:a:1.0')") == [
+            ("g", "a", "1.0", DependencyGroup.PROD)
+        ]
 
-    def test_test_implementation_to_dev(self):
-        text = "dependencies {\n  testImplementation 'g:a:1.0'\n}\n"
-        result = _parse_build_gradle(text)
-        assert ("g", "a", "1.0", DependencyGroup.DEV) in result
-
-    def test_block_comment_stripped(self):
+    def test_block_comment_is_not_code(self):
         text = (
             "dependencies {\n"
             "  /* commented out\n"
@@ -1623,58 +1773,82 @@ class TestParseBuildGradle:
             "  implementation 'real:dep:1.0'\n"
             "}\n"
         )
-        result = _parse_build_gradle(text)
-        names = {(g, a) for g, a, v, _ in result}
-        assert ("real", "dep") in names
-        assert ("commented", "out") not in names
+        assert _declared(text) == [("real", "dep", "1.0", DependencyGroup.PROD)]
 
-    def test_inline_block_comment(self):
-        text = "implementation /* note */ 'g:a:1.0'\n"
-        result = _parse_build_gradle(text)
-        # The inline `/* */` becomes whitespace; the regex should still
-        # match the coordinate.
-        assert ("g", "a", "1.0", DependencyGroup.PROD) in result
+    @pytest.mark.parametrize(
+        ("line", "kotlin"),
+        [
+            ("exclude '**/*.kt'", False),
+            ('exclude("**/*.kt")', True),
+            ('def url = "https://example.invalid/*"', False),
+            ("def pattern = ~/.*\\/*it's/", False),
+            ("matching ~/don't/", False),
+            ("rename(/a'b/, 'c')", False),
+            ('def half = "${sum / 2}/*"', False),
+            ("def half = sum / 2 // it's", False),
+            ("def half = (sum) /2", False),
+            ("def half = sum \\\n  / 2", False),
+            ('val text = """a "quoted" /* word"""', True),
+            ('val text = """ends in a quote""""', True),
+            ("def text = '''it's /* not a comment'''", False),
+            ("val half = sum / 2 / 3", True),
+        ],
+    )
+    def test_comment_marker_and_quote_in_a_literal(self, line: str, kotlin: bool):
+        build = _parse_build_gradle(
+            f'{line}\ndependencies {{\n  implementation("g:a:1.0")\n}}\n', kotlin=kotlin
+        )
+        assert build.code.ended and build.code.paired
+        assert build.declared == [("g", "a", "1.0", DependencyGroup.PROD)]
 
-    def test_line_comment_stripped(self):
-        text = "implementation 'g:a:1.0' // a comment\n"
-        result = _parse_build_gradle(text)
-        assert ("g", "a", "1.0", DependencyGroup.PROD) in result
+    def test_a_bracket_that_closes_nothing(self):
+        build = _parse_build_gradle("}\ndependencies { implementation 'g:a:1.0' }")
+        assert not build.code.paired
+        assert build.declared == [("g", "a", "1.0", DependencyGroup.PROD)]
+
+    def test_groovy_comments_do_not_nest(self):
+        assert _declared("/* a /* b */ implementation 'g:a:1.0'") == [
+            ("g", "a", "1.0", DependencyGroup.PROD)
+        ]
+
+    def test_statement_goes_on_after_a_line_break(self):
+        text = "def v = findProperty('v')\n    ?: '1.0'\nimplementation 'g:a:1.0'\n"
+        assert _declared(text) == [("g", "a", "1.0", DependencyGroup.PROD)]
 
     def test_unknown_configuration_skipped(self):
-        text = "shadowImplementation 'g:a:1.0'\n"  # not in known set
-        result = _parse_build_gradle(text)
-        assert result == []
+        assert _declared("shadowImplementation 'g:a:1.0'\n") == []
 
-    def test_version_catalog_reference_skipped(self):
-        # `libs.x.y` is a Gradle version catalog reference — we don't
-        # resolve those.
-        text = "implementation libs.spring.core\n"
-        result = _parse_build_gradle(text)
-        assert result == []
+    @pytest.mark.parametrize("text", ["", "plugins { id 'java' }\n", "// comment"])
+    def test_no_declarations(self, text: str):
+        build = _parse_build_gradle(text)
+        assert (build.declared, build.unread) == ([], set())
 
-    def test_no_match_lines_skipped(self):
-        text = "plugins { id 'java' }\n"
-        result = _parse_build_gradle(text)
-        assert result == []
-
-    def test_empty_text(self):
-        assert _parse_build_gradle("") == []
-
-    def test_block_comment_across_lines_with_end(self):
-        # A block comment that opens AND closes mid-line in the same line:
-        # already covered by inline test. Now: opens on one line, closes
-        # on a later line.
-        text = (
-            "dependencies {\n"
-            "  /* multi\n"
-            "  line implementation 'fake:fake:1.0' end */\n"
-            "  implementation 'real:real:1.0'\n"
-            "}\n"
-        )
-        result = _parse_build_gradle(text)
-        names = {(g, a) for g, a, _, _ in result}
-        assert ("real", "real") in names
-        assert ("fake", "fake") not in names
+    @pytest.mark.parametrize("kotlin", [False, True])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "implementation" + " " * 200_000 + "x",
+            "implementation " + "[" * 100_000,
+            "implementation(" * 50_000,
+            "implementation(" + "f(" * 50_000 + ")" * 50_001,
+            "implementation('g:a') { " + "strictly " * 50_000 + "}",
+            'implementation "' + "${" * 50_000 + '"',
+            "def a = '" + "x" * 900 + "'\nimplementation \"" + "$a" * 50_000 + '"',
+            "def a = '" + "x" * 900 + "'\nimplementation " + "a+" * 50_000,
+            "add(" * 50_000,
+            "'" * 100_001,
+            '"""' * 50_001 + "x",
+            "'''a" * 50_001,
+            "/*" * 100_000,
+            "=/ " + "\\/ " * 50_000,
+            "dependencies {" * 50_000,
+        ],
+        ids=lambda text: text[:20],
+    )
+    def test_cost_does_not_depend_on_the_text(self, text: str, kotlin: bool):
+        # Read in time proportional to its length, whatever is in it: a
+        # pattern that backtracks does not come to an end on these.
+        assert len(_declared(text, kotlin=kotlin)) <= 1
 
 
 class TestDiscoverBuildGradleDependencies:
@@ -1744,8 +1918,8 @@ class TestDiscoverBuildGradleDependencies:
 
     # A build whose versions come from a BOM or a dependency-management
     # plugin declares bare ``group:artifact`` coordinates. Each is reported
-    # with an empty version in both DSLs; the BOM reference itself, project
-    # references and interpolated strings stay unread.
+    # with an empty version in both DSLs; the BOM reference itself and project
+    # references are no dependencies.
     _VERSIONLESS_EXPECTED = {
         "org.example:web": DependencyGroup.PROD,
         "org.example:parens": DependencyGroup.PROD,
@@ -1770,8 +1944,6 @@ class TestDiscoverBuildGradleDependencies:
             "    }\n"
             "    testImplementation 'org.example:testing'\n"
             "    implementation project(':core')\n"
-            '    implementation "org.example:interpolated:$libVersion"\n'
-            '    implementation "org.example:$artifactName"\n'
             "}\n",
             encoding="utf-8",
         )
@@ -1795,8 +1967,6 @@ class TestDiscoverBuildGradleDependencies:
             "    }\n"
             '    testImplementation("org.example:testing")\n'
             '    implementation(project(":core"))\n'
-            '    implementation("org.example:interpolated:$libVersion")\n'
-            '    implementation("org.example:${artifactName}")\n'
             "}\n",
             encoding="utf-8",
         )
@@ -1804,6 +1974,58 @@ class TestDiscoverBuildGradleDependencies:
         assert {d.name: d.group for d in deps} == self._VERSIONLESS_EXPECTED
         assert {d.version_constraint for d in deps} == {""}
         assert {d.source for d in deps} == {"build.gradle.kts"}
+
+    @pytest.mark.parametrize(
+        ("files", "lockfiles_read", "gaps"),
+        [
+            ({}, True, ["build.gradle"]),
+            # The lockfile of the same project lists what the build resolved.
+            ({"gradle.lockfile": "empty=compileClasspath,runtimeClasspath\n"}, True, []),
+            ({"gradle.lockfile": "empty=compileClasspath\n"}, False, ["build.gradle"]),
+            # One that locks the tests only, or another project, does not.
+            ({"gradle.lockfile": "empty=testRuntimeClasspath\n"}, True, ["build.gradle"]),
+            ({"sub/gradle.lockfile": "empty=runtimeClasspath\n"}, True, ["build.gradle"]),
+        ],
+    )
+    def test_unread_declaration_is_a_gap_without_a_lockfile(
+        self, tmp_path, files, lockfiles_read, gaps
+    ):
+        (tmp_path / "sub").mkdir()
+        for name, text in files.items():
+            (tmp_path / name).write_text(text, encoding="utf-8")
+        (tmp_path / "build.gradle").write_text(
+            "dependencies {\n"
+            "    implementation libs.some.lib\n"
+            '    implementation "org.example:interpolated:$libVersion"\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        with collect_read_diagnostics() as diagnostics:
+            deps, _ = discover_all_dependencies(tmp_path, lockfiles_read=lockfiles_read)
+        assert [(d.name, d.version_constraint) for d in deps] == [
+            ("org.example:interpolated", "${libVersion}")
+        ]
+        assert [d.path.name for d in diagnostics if d.is_gap] == gaps
+
+    def test_declaration_for_the_subprojects_is_in_their_lockfiles(self, tmp_path):
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "build.gradle").write_text(
+            "subprojects { dependencies { implementation libs.some.lib } }\n", encoding="utf-8"
+        )
+        for locked, gaps in (("testRuntimeClasspath", 1), ("runtimeClasspath", 0)):
+            (tmp_path / "sub" / "gradle.lockfile").write_text(f"empty={locked}\n", "utf-8")
+            with collect_read_diagnostics() as diagnostics:
+                discover_all_dependencies(tmp_path)
+            assert len(diagnostics) == gaps
+
+    def test_code_that_does_not_end_is_a_gap(self, tmp_path):
+        (tmp_path / "build.gradle").write_text(
+            "dependencies {\n    implementation 'g:a:1.0'\n    api 'g:b\n", encoding="utf-8"
+        )
+        with collect_read_diagnostics() as diagnostics:
+            deps, _ = discover_build_gradle_dependencies(tmp_path)
+        assert [d.name for d in deps] == ["g:a"]
+        assert [UNENDED in d.reason or UNPAIRED in d.reason for d in diagnostics] == [True, True]
 
     def test_versioned_and_versionless_declarations_coexist(self, tmp_path):
         (tmp_path / "build.gradle").write_text(

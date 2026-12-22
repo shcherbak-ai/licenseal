@@ -1,7 +1,7 @@
-"""Tokens of the manifests that are program code: Ruby, Elixir, Erlang, and Make.
+"""Tokens of the manifests that are program code: Ruby, Elixir, Erlang, Make, and Gradle.
 
-A Gemfile, a ``mix.exs``, a ``rebar.config``, or a Makefile is source code,
-which licenseal reads and never runs. A pattern applied to the text takes a comment
+A Gemfile, a ``mix.exs``, a ``rebar.config``, a Makefile, or a ``build.gradle``
+is source code, which licenseal reads and never runs. A pattern applied to the text takes a comment
 for code, a bracket inside a string for a bracket, and a line break for the
 end of a call. So each format has a scanner that turns the text into tokens
 first, by its own rules for comments and literals, and the parsers look at
@@ -190,6 +190,10 @@ _QUOTE_ESCAPE_RE = re.compile(r"\\(['\\])")
 class Scanner:
     """The state of one pass over a source text, and what all scanners do alike."""
 
+    # What opens code in a literal, and what a body without any matches.
+    interpolation = "#{"
+    plain_body = _PLAIN_BODY_RE
+
     def __init__(self, text: str) -> None:
         self.source = text
         self.at = 0
@@ -216,6 +220,7 @@ class Scanner:
         *,
         interpolates: bool,
         escapes: bool = False,
+        one_line: bool = False,
     ) -> None:
         """Add the literal whose body starts at ``start`` and ends before ``closer``.
 
@@ -223,9 +228,10 @@ class Scanner:
         ``closer``, empty when none can. ``interpolates`` says whether the
         body can hold code. Such a body has escapes (``\\n``) too; ``escapes``
         is for one that has escapes alone. In any other body a backslash is a
-        character, except before a quote or another backslash.
+        character, except before a quote or another backslash. ``one_line``
+        is for a literal that has to end on the line it starts on.
         """
-        limit = len(self.source) if self.ended else self.line_end()
+        limit = self.line_end() if one_line or not self.ended else len(self.source)
         end = self._body_end(start, limit, opener, closer, interpolates)
         if end < 0:
             self.skip_unended()
@@ -233,7 +239,7 @@ class Scanner:
         body = self.source[start:end]
         readable = True
         if interpolates:
-            readable = _PLAIN_BODY_RE.fullmatch(body) is not None
+            readable = self.plain_body.fullmatch(body) is not None
         elif escapes:
             readable = _CODED_ESCAPE_RE.search(body) is None
         value = (_ESCAPE_RE if interpolates or escapes else _QUOTE_ESCAPE_RE).sub(r"\1", body)
@@ -278,7 +284,7 @@ class Scanner:
             elif interpolates is None and character in "\"'`":
                 outer.append((opener, closer, interpolates))
                 opener, closer, interpolates = "", character, character != "'"
-            elif interpolates and self.source.startswith("#{", at):
+            elif interpolates and self.source.startswith(self.interpolation, at):
                 outer.append((opener, closer, interpolates))
                 opener, closer, interpolates = "{", "}", None
                 at += 1

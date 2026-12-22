@@ -34,7 +34,7 @@ _LIB = ("com.example", "lib")
 
 
 def _coordinates(text: str) -> list[tuple[str, str, str]]:
-    return [(group, artifact, version) for group, artifact, version, _ in _parse_build_gradle(text)]
+    return [declared[:3] for declared in _parse_build_gradle(text).declared]
 
 
 class TestDeclarationForms:
@@ -81,6 +81,8 @@ class TestDeclarationForms:
             ("implementation 'com.example:lib:1.0@aar@zip'", "1.0@aar"),
             ("implementation 'com.example:lib:1.0@a:b'", "1.0@a"),
             ("implementation 'com.example:lib:1.0@'", "1.0@"),
+            # A variable without a value in the file, with a type.
+            ('implementation "com.example:lib:$libVersion@aar"', "${libVersion}"),
         ],
     )
     def test_what_remains_is_the_version_as_written(self, declaration: str, version: str):
@@ -89,8 +91,6 @@ class TestDeclarationForms:
     @pytest.mark.parametrize(
         "declaration",
         [
-            # A variable is not resolved, with a type or without one.
-            "implementation 'com.example:lib:$libVersion@aar'",
             # Not a coordinate.
             "implementation 'someone@example.com:lib:1.0'",
             "implementation name: 'lib', ext: 'aar'",

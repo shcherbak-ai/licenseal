@@ -273,7 +273,9 @@ def _discover_all_dependencies(
         project_path, exclude_paths=exclude_paths
     )
     deps.extend(maven_deps)
-    gradle_deps, _ = discover_build_gradle_dependencies(project_path, exclude_paths=exclude_paths)
+    gradle_deps, _ = discover_build_gradle_dependencies(
+        project_path, exclude_paths=exclude_paths, lockfiles_read=lockfiles_read
+    )
     deps.extend(gradle_deps)
 
     # .NET sources (NuGet + Paket). The csproj parser emits deps with

@@ -6883,7 +6883,11 @@ class TestJavaTransitiveResolution:
             ("org.example:managed", "", "build.gradle"),
             ("org.example:templated", "${libVersion}", "build.gradle"),
         ]
-        assert [(d.path, d.missing_lockfile) for d in diags] == [(tmp_path / "build.gradle", True)]
+        # The version with a placeholder is a gap as well.
+        assert [(d.path, d.missing_lockfile) for d in diags] == [
+            (tmp_path / "build.gradle", False),
+            (tmp_path / "build.gradle", True),
+        ]
 
     @respx.mock
     def test_versionless_gradle_dependency_pinned_by_lockfile(self, tmp_path):

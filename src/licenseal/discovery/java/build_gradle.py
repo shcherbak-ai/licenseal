@@ -1,40 +1,42 @@
 """Parse Gradle ``build.gradle`` / ``build.gradle.kts`` files for direct deps.
 
-Gradle's manifest is *code* (Groovy or Kotlin), not data. A general parser
-would need to evaluate the script — which is exactly the
-arbitrary-code-execution surface licenseal refuses to incur. Instead we
-text-parse the static-string dependency-declaration forms heuristically,
-the manifest-only approach taken by several lightweight scanners.
+Gradle's manifest is *code* (Groovy or Kotlin), not data. Evaluating it is
+the arbitrary-code-execution surface licenseal refuses to incur, so we read
+its tokens (``_code.py``): the declarations whose coordinates are written out.
 
-Recognized declaration forms:
+Recognized declaration forms, in Groovy and in Kotlin alike:
 
 .. code-block:: gradle
 
-    implementation 'com.example:some-lib:1.2.3'
+    implementation 'com.example:some-lib:1.2.3', 'com.example:other-lib:1.0'
     implementation("com.example:some-lib:1.2.3")
+    "implementation"("com.example:some-lib:1.2.3")
+    add("implementation", "com.example:some-lib:1.2.3")
     implementation group: 'com.example', name: 'some-lib', version: '1.2.3'
-    testImplementation 'com.example:test-lib:4.13.2'
+    implementation([group: 'com.example', name: 'some-lib'], [group: …])
+    implementation("com.example", "some-lib", "1.2.3")
+    implementation(kotlin("stdlib"))
     implementation 'com.example:managed-lib'          // version-less — emitted, empty version
     implementation 'com.example:some-lib:1.2.3@aar'   // artifact type — not part of the version
-    api libs.someLib                                  // version-catalog ref — NOT resolved
-    implementation("com.example:some-lib:$libVersion")  // variable — NOT resolved
-    implementation platform('com.example:some-bom:1.0')  // BOM reference — NOT resolved
 
-The first four forms are extracted faithfully. A version-less coordinate
-(string or map form) is emitted with an empty version: the version comes
-from a BOM or a dependency-management plugin, so the dependency is
-reported but its license stays UNKNOWN unless a lockfile pins it. An
-``@type`` that ends a string coordinate (``@aar``, ``@jar``), and the
-``ext`` key of the map form, name the artifact type: which file of the
-module the build uses. It is not part of the version, so a coordinate is
-the same dependency with and without it. The
-last three are skipped: version catalogs (``libs.…``), variable
-interpolation (``$var``), and ``platform(...)`` / ``enforcedPlatform(...)``
-would require evaluating Gradle's full configuration phase, which is out
-of scope. Projects that use these patterns should ship a
-``gradle.lockfile`` — when present, the lockfile parser
-(:mod:`.gradle_lockfile`) supersedes the heuristic and gives full
-coverage.
+A version-less coordinate is emitted with an empty version: the version comes
+from a BOM or a dependency-management plugin, so the dependency is reported
+at an estimated version unless a lockfile pins it. An ``@type`` that ends a
+string coordinate (``@aar``, ``@jar``), and the ``ext`` key of the map form,
+name the artifact type: which file of the module the build uses. It is not
+part of the version, so a coordinate is the same dependency with and without
+it. A name in a coordinate (``$libVersion``) is read when the same file gives
+it one string and no other (:func:`~._code.static_values`).
+
+What only the running build knows is recorded as an analysis gap, with
+whatever part is written out: a coordinate with an unknown version is emitted
+with the version as written, which names none, and a version catalog accessor
+(``libs.someLib``) or another expression gives no dependency. A
+``gradle.lockfile`` of the same project lists what such a declaration resolved
+to, so there is no gap with one.
+
+Not dependencies, and skipped: ``project(…)``, the files of ``files(…)`` and
+``fileTree(…)``, and the constraints of a ``platform(…)``.
 
 Configuration → ``DependencyGroup`` mapping (mirrors Maven scopes):
 
@@ -61,10 +63,15 @@ report, which is the right signal for a heuristic discovery path.
 from __future__ import annotations
 
 import re
+from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
 
-from licenseal.discovery._read import decode_text
+from licenseal.discovery._read import decode_text, record_unread_declaration
+from licenseal.discovery._tokens import LONGEST_NAMED_VALUE, UNENDED, UNPAIRED, Kind, Range
 from licenseal.discovery._walk import walk_project_files_matching
+from licenseal.discovery.java._code import read_gradle, static_values
+from licenseal.discovery.java.gradle_lockfile import find_gradle_lockfiles, locked_groups
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Gradle build files come in two DSLs; both share the dependency-declaration
@@ -127,90 +134,6 @@ _PROD_CONFIGURATIONS = frozenset(
 
 _KNOWN_CONFIGURATIONS = _DEV_CONFIGURATIONS | _PROD_CONFIGURATIONS
 
-# Capture the four declaration shapes. The configuration name is the
-# leading word; the dep coordinate(s) follow as either a single
-# colon-separated string or as a Groovy-map argument list.
-#
-# Form 1 — single-string Groovy: ``configuration 'group:artifact:version'``
-# Form 2 — single-string Kotlin: ``configuration("group:artifact:version")``
-# Form 3 — Groovy map: ``configuration group: 'g', name: 'a', version: 'v'``
-# Form 4 — Kotlin map: ``configuration(group = "g", name = "a", version = "v")``
-#
-# We use a single line-anchored regex that allows the configuration name
-# to be followed by either an open-paren or whitespace then a string.
-# Skip lines that obviously reference variables (``$``, ``libs.``,
-# ``project(``, ``files(``, ``fileTree(``) — those aren't static strings.
-_DEP_LINE_RE = re.compile(
-    r"""
-    ^[ \t]*
-    (?P<config>[A-Za-z][A-Za-z0-9_]*)        # configuration name
-    [ \t]*
-    \(?                                      # optional opening paren (Kotlin)
-    [ \t]*
-    (?P<rest>.+?)                            # the rest of the line
-    [ \t]*\)?                                # optional closing paren
-    [ \t]*$
-    """,
-    re.VERBOSE,
-)
-
-# The artifact type that ends a single-string coordinate: ``@aar``, ``@jar``.
-# Gradle reads what follows the last ``@`` as the type when it holds no
-# ``:``. It selects which file of the module is used and is no part of the
-# version, so it is matched and left out.
-_ARTIFACT_TYPE = r"""(?:@[^:@'"]+)?"""
-
-# Single-string coordinate: ``"group:artifact:version"`` or ``'group:artifact:version'``.
-# Allows colons inside the version (Maven classifier-style ``g:a:v:classifier``)
-# — we still take the first three components. The version pattern excludes
-# ``$`` so ``"g:a:$springVersion"`` is correctly skipped as a variable
-# interpolation (the heuristic refuses to resolve those). The version is
-# matched lazily, so that an ``@type`` after it is taken as the type.
-_COORD_STRING_RE = re.compile(
-    rf"""['"]
-    (?P<group>[A-Za-z0-9_.\-]+)
-    :
-    (?P<artifact>[A-Za-z0-9_.\-]+)
-    :
-    (?P<version>[^:'"$]+?)
-    (?::[^'"]*)?           # optional classifier suffix, with its own type
-    {_ARTIFACT_TYPE}
-    ['"]
-    """,
-    re.VERBOSE,
-)
-
-# Version-less single-string coordinate: ``'group:artifact'``, or
-# ``'group:artifact@aar'`` with an artifact type. The version is
-# supplied by a BOM or a dependency-management plugin, which the heuristic
-# does not evaluate, so the coordinate is emitted with an empty version (as
-# the map form without ``version`` is). Applied with ``match`` — only as the
-# declaration's first argument — so a two-segment string further along the
-# line (a closure argument, a map value) is not read as a coordinate.
-_VERSIONLESS_COORD_RE = re.compile(
-    rf"""['"]
-    (?P<group>[A-Za-z0-9_.\-]+)
-    :
-    (?P<artifact>[A-Za-z0-9_.\-]+)
-    {_ARTIFACT_TYPE}
-    ['"]
-    """,
-    re.VERBOSE,
-)
-
-# Groovy / Kotlin map form: ``group: 'g', name: 'a', version: 'v'``
-# or ``group = "g", name = "a", version = "v"``. We extract each piece
-# by name to tolerate any argument order. The artifact type and the
-# classifier are keys of their own there (``ext``, ``classifier``) and are
-# not read.
-_MAP_KEY_RE = re.compile(
-    r"""(?P<key>group|name|version)
-        \s*[:=]\s*
-        ['"](?P<value>[^'"]+)['"]
-    """,
-    re.VERBOSE,
-)
-
 
 def _config_to_group(config: str) -> DependencyGroup | None:
     """Map a Gradle configuration name to a DependencyGroup, or None if unknown.
@@ -226,114 +149,291 @@ def _config_to_group(config: str) -> DependencyGroup | None:
     return None
 
 
-def _extract_coord_from_rest(rest: str) -> tuple[str, str, str] | None:
-    """Pull ``(groupId, artifactId, version)`` out of the rhs of a dep line.
+# What a group and an artifact name are made of. Text that holds a ``$``, a
+# colon, or a space is neither.
+_COORDINATE_NAME_RE = re.compile(r"[A-Za-z0-9_.\-]+")
+# ``$name`` and ``${name}`` in a string.
+_INTERPOLATION_RE = re.compile(r"\$(?:\{([^{}]*+)\}|([^\W\d]\w*+))")
 
-    Recognizes a single-string ``'g:a:v'`` form, a version-less ``'g:a'``
-    first argument, or a Groovy/Kotlin map form. The version is ``""``
-    when the declaration carries none. Returns None when the rhs
-    references a variable or method call instead of a literal coordinate
-    (the heuristic's known blind spot).
-    """
-    # Reject obvious non-static patterns up front.
-    if any(
-        marker in rest
-        for marker in ("project(", "files(", "fileTree(", "platform(", "enforcedPlatform(")
-    ):
-        return None
-    # Variable interpolation or version-catalog reference — skip.
-    # (We deliberately don't try to detect every variable shape; if
-    # the regex below doesn't match a literal string, we return None
-    # naturally.)
+# The keys of a module, in the order of Kotlin's positional arguments.
+_MODULE_KEYS = ("group", "name", "version")
+# What a configuration can be given that is no published module: the files and
+# the projects of the build itself, the parts of Gradle, and a platform, whose
+# constraints are not evaluated.
+_NOT_MODULES = frozenset(
+    {
+        *("files", "fileTree", "zipTree", "project", "projects", "rootProject", "sourceSets"),
+        *("gradleApi", "localGroovy", "gradleTestKit", "gradleKotlinDsl"),
+        *("platform", "enforcedPlatform"),
+    }
+)
+# The objects of a build script whose methods are called by name alone as well.
+_RECEIVERS = frozenset({"project", "rootProject", "parent", "layout", "dependencies"})
+# The names that can stand before a declaration in the same statement.
+_BEFORE_STATEMENT = frozenset({"else", "return", "do"})
+# Where a ``version { … }`` block states the version, by precedence.
+_RICH_VERSION_KEYS = ("strictly", "require", "prefer")
 
-    coord_match = _COORD_STRING_RE.search(rest)
-    if coord_match is not None:
-        return (
-            coord_match.group("group"),
-            coord_match.group("artifact"),
-            coord_match.group("version"),
-        )
-
-    versionless_match = _VERSIONLESS_COORD_RE.match(rest)
-    if versionless_match is not None:
-        return (versionless_match.group("group"), versionless_match.group("artifact"), "")
-
-    map_matches = list(_MAP_KEY_RE.finditer(rest))
-    if not map_matches:
-        return None
-    fields: dict[str, str] = {}
-    for m in map_matches:
-        fields[m.group("key")] = m.group("value")
-    group = fields.get("group", "")
-    artifact = fields.get("name", "")
-    version = fields.get("version", "")
-    if group and artifact:
-        return (group, artifact, version)
-    return None
+_UNREAD = "a dependency whose coordinate or version is known only when the build runs"
 
 
-def _parse_build_gradle(text: str) -> list[tuple[str, str, str, DependencyGroup]]:
-    """Return ``(group, artifact, version, group_enum)`` tuples extracted from text.
+class _BuildFileReader:
+    """One pass over the tokens of a build file."""
 
-    Heuristic line-based parse. Skips comments, ignores variable
-    interpolation, and stops at lines that look like method calls into
-    unsupported APIs (``project(...)``, ``platform(...)``, etc.).
-    Duplicate-line tolerance: a single coord may be declared in multiple
-    configurations; we emit one tuple per (config, coord) pair and let the
-    caller dedupe by ``(name, version)`` with PROD-wins semantics.
-    """
-    out: list[tuple[str, str, str, DependencyGroup]] = []
-    in_block_comment = False
-    for raw_line in text.splitlines():
-        line = raw_line
-        # Strip block comments (``/* … */``) — naive single-line and
-        # multi-line state machine. Doesn't handle nested or string-
-        # embedded comment markers; heuristic, not authoritative.
-        if in_block_comment:
-            end_idx = line.find("*/")
-            if end_idx < 0:
+    def __init__(self, text: str, *, kotlin: bool) -> None:
+        self.code = read_gradle(text, kotlin=kotlin)
+        self.values = static_values(self.code)
+        # Group, artifact, version, and dependency group of each declaration.
+        self.declared: list[tuple[str, str, str, DependencyGroup]] = []
+        # The dependency groups of the declarations not read in full, each
+        # with whether it is made for the subprojects of the build.
+        self.unread: set[tuple[DependencyGroup, bool]] = set()
+
+    def read(self) -> None:
+        """Read every declaration of the file."""
+        code = self.code
+        # Where the last block of each kind so far ends.
+        ends = dict.fromkeys(("dependencies", "constraints", "subprojects", "allprojects"), -1)
+        at = 0
+        while at < len(code.tokens):
+            if code.text(at) == "{" and code.text(at - 1) in ends:
+                block = code.text(at - 1)
+                ends[block] = max(ends[block], code.closes[at])
+            declaration = self._declaration(at)
+            if declaration is None:
+                at += 1
                 continue
-            line = line[end_idx + 2 :]
-            in_block_comment = False
-        start_idx = line.find("/*")
-        if start_idx >= 0:
-            end_idx = line.find("*/", start_idx + 2)
-            if end_idx < 0:
-                # Block comment open without close on this line — discard
-                # everything from the marker onward and flag the state.
-                line = line[:start_idx]
-                in_block_comment = True
+            group, arguments, end = declaration
+            complete = self._read_arguments(arguments, group)
+            # Outside a ``dependencies`` block a configuration's name can mean
+            # something else, and a constraint adds no dependency.
+            if not complete and ends["constraints"] < at < ends["dependencies"]:
+                self.unread.add((group, at < max(ends["subprojects"], ends["allprojects"])))
+            at = end
+
+    def _declaration(self, at: int) -> tuple[DependencyGroup, list[Range], int] | None:
+        """The call of a configuration at ``at``: its group, its arguments, and what follows it."""
+        code = self.code
+        before = code.text(at - 1)
+        if before in (".", "?."):
+            if code.text(at - 2) != "dependencies":
+                return None
+        elif code.kind(at - 1) is Kind.NAME and before not in _BEFORE_STATEMENT:
+            return None
+        token = code.tokens[at]
+        in_parentheses = code.text(at + 1) == "("
+        if token.kind is Kind.NAME:
+            is_call = (
+                in_parentheses
+                or code.text(at + 1) == "["
+                or code.kind(at + 1) in (Kind.STRING, Kind.LABEL, Kind.NAME)
+            )
+        else:
+            is_call = token.kind is Kind.STRING and in_parentheses
+        if is_call and token.text == "add" and in_parentheses:
+            # ``add("implementation", …)``.
+            arguments, end = self._arguments(at + 1)
+            configuration = code.tokens[arguments[0][0]] if arguments else token
+            group = _config_to_group(configuration.text)
+            arguments = arguments[1:]
+        elif is_call and (group := _config_to_group(token.text)):
+            arguments, end = self._arguments(at + 1)
+        else:
+            return None
+        return (group, arguments, end) if group and arguments else None
+
+    def _arguments(self, start: int) -> tuple[list[Range], int]:
+        """The arguments of a call, which start at ``start``, and the position after them."""
+        code = self.code
+        if code.text(start) == "(":
+            close = code.closes[start]
+            arguments, end = code.split(start + 1, close), close + 1
+            if code.text(end) == "{":
+                arguments.append((end, code.closes[end] + 1))
+                end = code.closes[end] + 1
+            return arguments, end
+        at = start
+        while at < len(code.tokens) and code.tokens[at].kind not in (Kind.BREAK, Kind.CLOSE):
+            at = code.closes[at] + 1
+        return code.split(start, at), at
+
+    def _read_arguments(self, arguments: list[Range], group: DependencyGroup) -> bool:
+        """Read the modules a configuration is given. False when something in them is unknown."""
+        code = self.code
+        closures = [part for part in arguments if code.text(part[0]) == "{"]
+        rich_version = self._rich_version(*closures[-1]) if closures else ""
+        complete = True
+        for module in self._modules([part for part in arguments if code.text(part[0]) != "{"]):
+            group_id, name, version = module or ("", "", "")
+            if _COORDINATE_NAME_RE.fullmatch(group_id) and _COORDINATE_NAME_RE.fullmatch(name):
+                version = version or rich_version
+                self.declared.append((group_id, name, version, group))
+                complete = complete and "$" not in version and "\\" not in version
             else:
-                line = line[:start_idx] + line[end_idx + 2 :]
-        # Strip line comments (``// …``). Done after block-comment handling
-        # so a ``//`` inside a `/* */` doesn't false-trigger.
-        line_comment_idx = line.find("//")
-        if line_comment_idx >= 0:
-            line = line[:line_comment_idx]
-        if not line.strip():
-            continue
-        match = _DEP_LINE_RE.match(line)
-        if match is None:
-            continue
-        config = match.group("config")
-        rest = match.group("rest")
-        if config not in _KNOWN_CONFIGURATIONS:
-            continue
-        # _KNOWN_CONFIGURATIONS is the union of _PROD ∪ _DEV, so
-        # ``_config_to_group`` is guaranteed non-None here.
-        group = _config_to_group(config)
-        assert group is not None
-        coord = _extract_coord_from_rest(rest)
-        if coord is None:
-            continue
-        out.append((coord[0], coord[1], coord[2], group))
-    return out
+                complete = False
+        return complete
+
+    def _modules(self, arguments: list[Range]) -> Iterator[tuple[str, str, str] | None]:
+        """Group, name, and version of each module in ``arguments``, ``None`` for one not read."""
+        code = self.code
+        # The arguments of the configuration, and of the lists and the calls
+        # in them, each with whether it is those of a call.
+        pending = deque([(arguments, False)])
+        while pending:
+            arguments, of_call = pending.popleft()
+            parts, positional = self._named_parts(arguments, of_call=of_call)
+            if "name" in parts:
+                # Without a group it names a file of a local directory.
+                if "group" in parts or of_call:
+                    group_id, name, version = (
+                        self._text(*parts[key]) if key in parts else "" for key in _MODULE_KEYS
+                    )
+                    yield group_id, name, version
+                continue
+            if not positional:
+                yield None
+            for start, end in positional:
+                if code.enclosed(start, end, "["):
+                    pending.append((code.split(start + 1, end - 1), of_call))
+                elif self._is_own(start):
+                    continue
+                elif call := self._call(start, end):
+                    function, inner = call
+                    if function == "kotlin" and inner:
+                        version = self._text(*inner[1]) if len(inner) > 1 else ""
+                        yield "org.jetbrains.kotlin", f"kotlin-{self._text(*inner[0])}", version
+                    else:
+                        pending.append((inner, True))
+                else:
+                    coordinate = self._text(start, end)
+                    if of_call or not coordinate.startswith(":"):
+                        yield _split_coordinate(coordinate)
+
+    def _named_parts(
+        self, arguments: list[Range], *, of_call: bool
+    ) -> tuple[dict[str, Range], list[Range]]:
+        """The parts of a module given one by one, and the arguments that are not such parts.
+
+        ``group: 'g', name: 'a'``, ``group = "g", name = "a"``, and Kotlin's
+        ``"g", "a", "1.0"``, where the first string holds no colon.
+        """
+        code = self.code
+        named: dict[str, Range] = {}
+        positional: list[Range] = []
+        for start, end in arguments:
+            token = code.tokens[start]
+            if token.kind is Kind.LABEL:
+                named[token.text] = (start + 1, end)
+            elif token.kind is Kind.NAME and code.text(start + 1) == "=":
+                named[token.text] = (start + 2, end)
+            else:
+                positional.append((start, end))
+        if (
+            len(positional) > 1
+            and not of_call
+            and code.kind(positional[0][0]) is Kind.STRING
+            and ":" not in self._text(*positional[0])
+        ):
+            return dict(zip(_MODULE_KEYS, positional, strict=False)) | named, []
+        return named, positional
+
+    def _is_own(self, at: int) -> bool:
+        """Whether an expression that starts at ``at`` gives the build's own files or projects."""
+        while self.code.text(at) in _RECEIVERS and self.code.text(at + 1) == ".":
+            at += 2
+        return self.code.text(at) in _NOT_MODULES
+
+    def _call(self, start: int, end: int) -> tuple[str, list[Range]] | None:
+        """The name and the arguments of the call that ``tokens[start:end]`` is.
+
+        Most functions that a declaration wraps a coordinate in return the
+        same module: ``testFixtures("g:a:1.0")``, ``dependencies.create(…)``.
+        """
+        code = self.code
+        while code.kind(start) is Kind.NAME and code.text(start + 1) == ".":
+            start += 2
+        if code.kind(start) is not Kind.NAME or code.text(start + 1) != "(":
+            return None
+        close = code.closes[start + 1]
+        if close + 1 < end and not code.enclosed(close + 1, end, "{"):
+            return None
+        return code.text(start), code.split(start + 2, close)
+
+    def _rich_version(self, start: int, end: int) -> str:
+        """The version that the closure of a declaration states: ``version { strictly '1.0' }``."""
+        stated: dict[str, str] = {}
+        at = start
+        while at < end:
+            name = self.code.text(at)
+            at += 1
+            if name in _RICH_VERSION_KEYS:
+                arguments, at = self._arguments(at)
+                if arguments:
+                    stated[name] = self._text(*arguments[0])
+        return next((stated[key] for key in _RICH_VERSION_KEYS if key in stated), "")
+
+    def _text(self, start: int, end: int) -> str:
+        """The string an expression gives, with a ``$`` for what only the build knows."""
+        text = ""
+        for piece in self._pieces(start, end):
+            text += piece
+            if len(text) > LONGEST_NAMED_VALUE:
+                return _UNKNOWN
+        return text
+
+    def _pieces(self, start: int, end: int) -> Iterator[str]:
+        code = self.code
+        for first, last in code.split(start, end, "+"):
+            token = code.tokens[first]
+            if last - first > 1:
+                yield _unknown("".join(token.text for token in code.tokens[first:last]))
+            elif token.kind is Kind.NAME:
+                yield self.values.get(token.text) or _unknown(token.text)
+            elif token.kind is Kind.STRING and not token.readable:
+                at = 0
+                for found in _INTERPOLATION_RE.finditer(token.text):
+                    name = (found[1] or found[2] or "").strip()
+                    yield token.text[at : found.start()]
+                    yield self.values.get(name) or _unknown(name)
+                    at = found.end()
+                yield token.text[at:]
+            else:
+                yield token.text
+
+
+# Text that names no version, and no module.
+_UNKNOWN = "${...}"
+
+
+def _unknown(expression: str) -> str:
+    """An expression as it stands in a version. One with a colon would read as two parts."""
+    return _UNKNOWN if ":" in expression else f"${{{expression}}}"
+
+
+def _split_coordinate(text: str) -> tuple[str, str, str] | None:
+    """Group, artifact, and version of ``group:artifact[:version[:classifier]][@type]``."""
+    # What follows the last ``@`` is the artifact type when it holds no colon.
+    without_type, separator, artifact_type = text.rpartition("@")
+    if separator and artifact_type and ":" not in artifact_type:
+        text = without_type
+    fields = text.split(":")
+    if len(fields) == 2:
+        return fields[0], fields[1], ""
+    return (fields[0], fields[1], fields[2]) if len(fields) > 2 and fields[2] else None
+
+
+def _parse_build_gradle(text: str, *, kotlin: bool = False) -> _BuildFileReader:
+    """Read the dependency declarations of a build file's text."""
+    reader = _BuildFileReader(text, kotlin=kotlin)
+    reader.read()
+    return reader
 
 
 def discover_build_gradle_dependencies(
     project_path: Path,
     *,
     exclude_paths: frozenset[Path] = frozenset(),
+    lockfiles_read: bool = True,
 ) -> tuple[list[Dependency], int]:
     """Discover direct Gradle dependencies from every ``build.gradle[.kts]`` in the tree.
 
@@ -346,7 +446,16 @@ def discover_build_gradle_dependencies(
     multiple configurations (e.g. once as ``api`` and once as
     ``testImplementation``), the PROD attribution wins. Same posture as the
     Gradle lockfile parser's multi-classpath dedup.
+
+    ``lockfiles_read`` says whether the scan reads gradle.lockfile files. A
+    direct-only scan does not, and a declaration that is not read is then a
+    gap whatever lockfile there is.
     """
+    locked = {
+        lockfile.parent: locked_groups(lockfile)
+        for lockfile in find_gradle_lockfiles(project_path, exclude_paths=exclude_paths)
+        if lockfiles_read
+    }
     seen: dict[tuple[str, str], tuple[DependencyGroup, str]] = {}
     for build_path in walk_project_files_matching(
         project_path, _BUILD_GRADLE_NAMES.__contains__, exclude_paths=exclude_paths
@@ -355,7 +464,17 @@ def discover_build_gradle_dependencies(
         if text is None:
             continue
         source = build_path.relative_to(project_path).as_posix()
-        for group_id, artifact_id, version, group_enum in _parse_build_gradle(text):
+        build_file = _parse_build_gradle(text, kotlin=build_path.suffix == ".kts")
+        if not build_file.code.ended:
+            record_unread_declaration(build_path, UNENDED)
+        if not build_file.code.paired:
+            record_unread_declaration(build_path, UNPAIRED)
+        if not all(
+            _is_locked(group, build_path.parent, locked, for_subprojects=for_subprojects)
+            for group, for_subprojects in build_file.unread
+        ):
+            record_unread_declaration(build_path, _UNREAD)
+        for group_id, artifact_id, version, group_enum in build_file.declared:
             name = f"{group_id}:{artifact_id}"
             key = (name, version)
             existing = seen.get(key)
@@ -376,3 +495,21 @@ def discover_build_gradle_dependencies(
             )
         )
     return out, 0
+
+
+def _is_locked(
+    group: DependencyGroup,
+    directory: Path,
+    locked: dict[Path, set[DependencyGroup]],
+    *,
+    for_subprojects: bool,
+) -> bool:
+    """Whether a lockfile lists what the project in ``directory`` uses in ``group``.
+
+    ``locked`` holds the groups of each lockfile, by its directory. What a
+    build file declares for its subprojects is in their lockfiles.
+    """
+    return group in locked.get(directory, ()) or (
+        for_subprojects
+        and any(group in groups for below, groups in locked.items() if directory in below.parents)
+    )

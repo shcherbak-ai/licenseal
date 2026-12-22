@@ -18,8 +18,9 @@ Format is line-based:
 The ``=<classpath-list>`` suffix tells us which classpaths the dep belongs
 to. Mapping rule:
 
-* Any non-test classpath in the list → PROD (the dep ships)
-* Only test/check classpaths → DEV (test-only, doesn't ship)
+* Any classpath in the list that ships → PROD
+* Only those of tests, checks, test fixtures, the debug build variant, or
+  development alone → DEV
 
 The ``empty=<classpath>`` form appears when Gradle records that a
 classpath was resolved but contained no deps — informational, no deps to
@@ -37,23 +38,20 @@ walks for any of them.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from licenseal.discovery._read import decode_lockfile_text, record_unread_entries
 from licenseal.discovery._walk import walk_project_files
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
-# Classpath suffixes that indicate test/check scope. A dep that appears
-# ONLY in these classpaths is DEV; any classpath outside this set (i.e.
-# any production classpath) flips it to PROD. Conservative:
-# ``annotationProcessor`` and ``kapt`` are PROD (they ship code-generated
-# output into the main artifact).
-_TEST_CLASSPATHS = frozenset(
+# The configurations that never ship: the dev configurations of a build file
+# (``build_gradle.py``) and the classpaths they are resolved in. Any other
+# name is production, ``annotationProcessor`` and ``kapt`` among them: what
+# they generate is part of the artifact.
+_DEV_CLASSPATHS = frozenset(
     {
-        "testCompileClasspath",
-        "testRuntimeClasspath",
-        "androidTestCompileClasspath",
-        "androidTestRuntimeClasspath",
+        "developmentOnly",
         "checkstyle",
         "spotbugs",
         "pmd",
@@ -62,6 +60,13 @@ _TEST_CLASSPATHS = frozenset(
         "detekt",
     }
 )
+# ``releaseUnitTestRuntimeClasspath`` is the unit tests of an Android build
+# variant.
+_TEST_CLASSPATH_RE = re.compile(
+    r"(?:test|androidTest|testFixtures|\w+UnitTest|\w+AndroidTest)(?:Compile|Runtime)Classpath"
+)
+_CLASSPATH_RE = re.compile(r"\w*(?:[cC]ompile|[rR]untime)Classpath")
+_DEBUG_CLASSPATH_RE = re.compile(r"(?:debug|\w+Debug)(?:Compile|Runtime)Classpath")
 
 
 def find_gradle_lockfiles(
@@ -71,6 +76,47 @@ def find_gradle_lockfiles(
 ) -> list[Path]:
     """Return paths to every ``gradle.lockfile`` in the project tree."""
     return list(walk_project_files(project_path, "gradle.lockfile", exclude_paths=exclude_paths))
+
+
+def _read_lines(path: Path) -> list[tuple[str, set[str]]]:
+    """The lines of a lockfile: what each one locks, and the classpaths it is in.
+
+    ``empty=annotationProcessor`` names the classpaths that hold nothing.
+    """
+    lines: list[tuple[str, set[str]]] = []
+    for raw in (decode_lockfile_text(path) or "").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            locked, _, classpaths = line.partition("=")
+            names = {name.strip() for name in classpaths.split(",")} - {""}
+            lines.append((locked.strip(), names))
+    return lines
+
+
+def _dev_classpaths(lines: list[tuple[str, set[str]]]) -> set[str]:
+    """The classpaths of a lockfile that never ship.
+
+    That of the debug build variant holds the production dependencies too.
+    A lockfile that locks no other variant is the only list of them, so it
+    counts as production there.
+    """
+    names = {name for _, classpaths in lines for name in classpaths}
+    debug = {name for name in names if _DEBUG_CLASSPATH_RE.fullmatch(name)}
+    dev = {name for name in names if name in _DEV_CLASSPATHS or _TEST_CLASSPATH_RE.fullmatch(name)}
+    others = names - dev - debug
+    return dev | debug if any(map(_CLASSPATH_RE.fullmatch, others)) else dev
+
+
+def locked_groups(path: Path) -> set[DependencyGroup]:
+    """The groups whose compile or runtime classpath a lockfile lists, an empty one included."""
+    lines = _read_lines(path)
+    dev = _dev_classpaths(lines)
+    return {
+        DependencyGroup.DEV if name in dev else DependencyGroup.PROD
+        for _, classpaths in lines
+        for name in classpaths
+        if _CLASSPATH_RE.fullmatch(name)
+    }
 
 
 def parse_gradle_lockfile(
@@ -93,29 +139,17 @@ def parse_gradle_lockfile(
     parameters are unused here. ``include_dev`` is honored: when False,
     pure-DEV deps are dropped from the output.
     """
-    text = decode_lockfile_text(path)
-    if text is None:
-        return []
-
+    lines = _read_lines(path)
+    dev = _dev_classpaths(lines)
     seen: dict[tuple[str, str], DependencyGroup] = {}
     entries = 0
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
+    for coord, classpaths in lines:
         # Gradle records empty classpaths as ``empty=<classpath>`` — no dep.
-        if line.startswith("empty="):
+        if coord == "empty":
             continue
         entries += 1
-        if "=" not in line:
-            continue
-        coord, _, classpath_list = line.partition("=")
-        coord = coord.strip()
-        classpaths = {c.strip() for c in classpath_list.split(",") if c.strip()}
-        if not classpaths:
-            continue
         parts = coord.split(":")
-        if len(parts) != 3:
+        if not classpaths or len(parts) != 3:
             # Malformed line (lockfile vandalism, lockfile from a future
             # Gradle version with a different schema, etc.). Skip without
             # crashing — same defensive posture as the other lockfile
@@ -123,13 +157,9 @@ def parse_gradle_lockfile(
             continue
         group_id, artifact_id, version = parts
         name = f"{group_id}:{artifact_id}"
-        # If *every* classpath this dep appears in is a test/check
-        # classpath, it's DEV. Otherwise PROD (any production classpath
-        # promotes the dep to shipped).
-        if classpaths.issubset(_TEST_CLASSPATHS):
-            group = DependencyGroup.DEV
-        else:
-            group = DependencyGroup.PROD
+        # DEV when *every* classpath this dep appears in is one. Any
+        # production classpath promotes the dep to shipped.
+        group = DependencyGroup.DEV if classpaths <= dev else DependencyGroup.PROD
         key = (name, version)
         # If the same dep appears multiple times (e.g. once per subproject
         # in a multi-project lockfile), promote to PROD if any sighting is

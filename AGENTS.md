@@ -55,7 +55,8 @@ src/licenseal/
       lockfile.py             go.sum; the edge graph and group attribution live in transitive.py
     java/
       pom_xml.py              pom.xml (multi-module reactor, parent chain, `<dependencyManagement>`, BOM imports, `${…}` properties)
-      build_gradle.py         build.gradle[.kts], a text parser for static-string declarations; docs/ecosystems/java.md lists what it skips
+      _code.py                Tokens of a Groovy or Kotlin build file, and its names with one static value
+      build_gradle.py         build.gradle[.kts], a static parser for the declarations written out; docs/ecosystems/java.md lists what it skips
       gradle_lockfile.py      gradle.lockfile (PROD/DEV split by classpath)
     dotnet/
       csproj.py               .csproj / .fsproj / .vbproj (SDK-style and legacy); CPM versions and `$(Property)` tokens are stitched in discovery/__init__.py
@@ -219,7 +220,7 @@ A direct dependency must resolve to one version in both modes: the registry walk
 **Analysis gaps.** An analysis gap is something the scan could not read: a manifest or lockfile that could not be read, decoded, or parsed, a directory that could not be traversed, a reference to another file that was not followed, a value of a type its format does not allow, a requirement or a computed dependency list that could not be read, or a lockfile that cannot be used.
 
 - Every read and parse goes through `discovery/_read.py`, which records the gap on a context-scoped sink that the CLI drains to stderr after the scan.
-- A manifest that is program code (a `Gemfile`, a gemspec, a `mix.exs`, a `rebar.config`, an erlang.mk `Makefile`) must be read through the scanner of its language, never with a pattern over its text or lines: a comment, a string, and a line break are told apart nowhere else. A declaration, or code that produces some, that the parser recognises and cannot read in full is recorded with `record_unread_declaration`, and what can be read of it is still reported.
+- A manifest that is program code (a `Gemfile`, a gemspec, a `mix.exs`, a `rebar.config`, an erlang.mk `Makefile`, a `build.gradle`) must be read through the scanner of its language, never with a pattern over its text or lines: a comment, a string, and a line break are told apart nowhere else. A declaration, or code that produces some, that the parser recognises and cannot read in full is recorded with `record_unread_declaration`, and what can be read of it is still reported.
 - Not gaps: a non-UTF-8 text, JSON, or YAML file recovered through the latin-1 fallback, which warns (a TOML file gets no such fallback), and a lockfile in a version its parser was not written for that is read on a best-effort basis.
 - A manifest whose direct deps were resolved through a registry walk because no lockfile covers them is a gap (`record_missing_lockfile`). So is one that declares an off-registry dependency no lockfile holds a row for: nothing is fetched for it, so only a lockfile lists what it requires. This is the one gap a flag accepts: `check --no-require-lockfile` reports it with severity `"estimate"`, outside `summary.gaps` and the strict failure.
 - A package whose dependency list a registry walk could not read is a gap whatever `--require-lockfile` says (`record_unread_dependencies`). Every edge fetcher returns completeness beside the children it found, and an empty list must never stand for "could not be determined".
