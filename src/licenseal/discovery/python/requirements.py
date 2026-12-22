@@ -8,17 +8,17 @@ from pathlib import Path
 
 from licenseal.discovery._read import (
     decode_text,
+    followed_inside,
     record_unfollowed_reference,
     rejected_path_reference,
 )
 from licenseal.discovery._walk import walk_project_files_matching
-from licenseal.discovery.python import DEV_GROUP_NAMES, requirement_dependency
+from licenseal.discovery.python import (
+    DEV_GROUP_NAMES,
+    requirement_dependency,
+    requirement_lines,
+)
 from licenseal.models import Dependency, DependencyGroup
-
-# pip's comment rule: ``#`` starts a comment at the start of a line or after
-# whitespace. A ``#fragment`` glued to a URL (``...repo.git#egg=name``) is not
-# a comment and survives.
-_COMMENT_RE = re.compile(r"(^|\s+)#.*$")
 
 # ``-r <file>`` / ``--requirement <file>``: the named file's requirements are
 # part of this one. The short option takes its value with or without a space,
@@ -30,10 +30,11 @@ _INCLUDE_RE = re.compile(r"^(?:-r\s*|--requirement(?:\s+|=))(?P<target>\S.*)$")
 # a VCS URL. The target is read like any other requirement.
 _EDITABLE_RE = re.compile(r"^(?:-e\s*|--editable(?:\s+|=))(?P<target>\S.*)$")
 
-# Per-requirement options that follow the requirement on its line
-# (``--hash=sha256:…``, ``--config-settings …``).
-_LINE_OPTIONS_RE = re.compile(r"\s+--\S.*$")
-_HASH_OPTION_RE = re.compile(r"\s--hash[=\s]\s*(?P<hash>\S+)")
+# Where the options of a requirement start on its line (``--hash=sha256:…``,
+# ``--config-settings …``): pip ends the requirement at the first word that
+# begins with a hyphen.
+_LINE_OPTIONS_RE = re.compile(r"(?<!\S)-")
+_HASH_OPTION_RE = re.compile(r"(?<!\S)--hash[=\s]\s*(?P<hash>\S+)")
 
 
 def _is_dev_file(filename: str) -> bool:
@@ -49,18 +50,6 @@ def _is_requirements_file(filename: str) -> bool:
     return (filename.startswith("requirements") and filename.endswith(".txt")) or filename.endswith(
         "-requirements.txt"
     )
-
-
-def _resolved(path: Path) -> Path | None:
-    """``path.resolve()``, or ``None`` when the filesystem cannot resolve it.
-
-    A symlink loop in the scanned tree makes ``resolve()`` raise on some
-    Python versions; that must not end the scan.
-    """
-    try:
-        return path.resolve()
-    except (OSError, ValueError, RuntimeError):
-        return None
 
 
 def _included_file(including: Path, value: str, scan_root: Path) -> Path | None:
@@ -81,95 +70,121 @@ def _included_file(including: Path, value: str, scan_root: Path) -> Path | None:
         return None
     if rejected_path_reference(including, value):
         return None
-    target = _resolved(including.parent / value)
-    if target is not None and not target.is_relative_to(scan_root):
-        record_unfollowed_reference(including, value, "is outside the scanned directory")
-        return None
-    if target is None or not target.is_file():
-        record_unfollowed_reference(including, value, "is not a file")
-        return None
-    return target
+    why = "is not a file"
+    try:
+        target = followed_inside(including.parent.resolve() / value, scan_root)
+        if target is None:
+            why = "is outside the scanned directory"
+        elif target.is_file():
+            return target
+    except (OSError, ValueError):
+        pass  # Nothing there, or a name the filesystem rejects.
+    record_unfollowed_reference(including, value, why)
+    return None
 
 
-def _parse_requirements_file(
-    root: Path, group: DependencyGroup, project_path: Path
-) -> list[Dependency]:
-    """Parse a requirements file and every file it includes with ``-r``.
+class RequirementsFiles:
+    """The requirements files of one scan, each read once for either group.
 
-    Each requirement takes ``group``, the classification of ``root``, however
-    many includes lie between them; ``source`` names the file that declares
-    it. Includes are read breadth-first and each file once, so a cycle ends.
-
-    Decoding is handled by :func:`licenseal.discovery._read.decode_text`: a
-    leading BOM picks the codec (so a UTF-16/UTF-32 ``requirements.txt`` — e.g.
-    a Windows ``pip freeze > requirements.txt`` — parses instead of being
-    dropped), then strict UTF-8, then a latin-1 fallback so a stray non-UTF-8
-    byte in a comment can't take the whole file's ASCII dependency lines down
-    with it. An unreadable file is skipped (returns no deps) without crashing
-    the scan; the skip / fallback is surfaced as a read diagnostic.
+    Any number of manifests can name one file, and one manifest can name it
+    any number of times; every reading gives the same rows.
     """
-    deps = []
-    scan_root = _resolved(project_path) or project_path
-    seen = {_resolved(root)}
-    # Paths come from os.walk rooted at project_path, so relative_to is safe.
-    pending = deque([(root, root.relative_to(project_path).as_posix())])
-    while pending:
-        filepath, source = pending.popleft()
-        text = decode_text(filepath)
-        if text is None:
-            continue
 
-        for raw_line in text.splitlines():
-            # Strip the comment before the URL test below, so a URL inside a
-            # trailing comment doesn't drop the requirement it annotates.
-            line = _COMMENT_RE.sub("", raw_line).strip()
+    def __init__(self, project_path: Path) -> None:
+        """Start with no file read."""
+        self._project_path = project_path
+        self._scan_root = project_path.resolve()
+        self._read: dict[tuple[Path, DependencyGroup], tuple[list[Dependency], list[Path]]] = {}
+        self._referenced: dict[tuple[Path, DependencyGroup], list[Dependency]] = {}
+
+    def listed(self, root: Path, group: DependencyGroup, seen: set[Path]) -> list[Dependency]:
+        """The requirements of ``root`` and of every file it includes with ``-r``.
+
+        ``root`` is a path below the project path. Each requirement takes
+        ``group``, the classification of ``root``, however many includes lie
+        between them; ``source`` names the file that declares it. Includes are
+        read breadth-first. A file in ``seen`` is left out, and each one that
+        is not is added to it, so a cycle ends.
+        """
+        deps: list[Dependency] = []
+        pending = deque([root])
+        while pending:
+            path = pending.popleft()
+            if path in seen:
+                continue
+            seen.add(path)
+            if (path, group) not in self._read:
+                self._read[path, group] = self._parse(path, group)
+            requirements, includes = self._read[path, group]
+            deps += requirements
+            pending += includes
+        return deps
+
+    def referenced(self, manifest: Path, value: str, group: DependencyGroup) -> list[Dependency]:
+        """The requirements of a file another manifest names, like a ``-r`` include.
+
+        ``value`` is a path written in ``manifest`` (a setuptools ``file:``
+        directive), relative to its directory. It is followed under the rules
+        of an include, and one that is not followed is a gap on ``manifest``.
+        Every reference to a file gives the same list object.
+        """
+        target = self._included(manifest, value)
+        if target is None:
+            return []
+        if (target, group) not in self._referenced:
+            self._referenced[target, group] = self.listed(target, group, set())
+        return self._referenced[target, group]
+
+    def _included(self, including: Path, value: str) -> Path | None:
+        """The file ``value`` names, as a path below the project path (:func:`_included_file`)."""
+        target = _included_file(including, value, self._scan_root)
+        return target and self._project_path / target.relative_to(self._scan_root)
+
+    def _parse(self, filepath: Path, group: DependencyGroup) -> tuple[list[Dependency], list[Path]]:
+        """The requirements one file lists itself, and the files it includes.
+
+        Decoding is handled by :func:`licenseal.discovery._read.decode_text`: a
+        leading BOM picks the codec (so a UTF-16/UTF-32 ``requirements.txt`` — e.g.
+        a Windows ``pip freeze > requirements.txt`` — parses instead of being
+        dropped), then strict UTF-8, then a latin-1 fallback so a stray non-UTF-8
+        byte in a comment can't take the whole file's ASCII dependency lines down
+        with it. An unreadable file is skipped (returns no deps) without crashing
+        the scan; the skip / fallback is surfaced as a read diagnostic.
+        """
+        deps: list[Dependency] = []
+        includes: list[Path] = []
+        source = filepath.relative_to(self._project_path).as_posix()
+        for line in requirement_lines(decode_text(filepath) or ""):
             include = _INCLUDE_RE.match(line)
             if include:
-                target = _included_file(filepath, include.group("target").strip(), scan_root)
-                if target is not None and target not in seen:
-                    seen.add(target)
-                    pending.append((target, target.relative_to(scan_root).as_posix()))
+                included = self._included(filepath, include.group("target").strip())
+                if included is not None:
+                    includes.append(included)
                 continue
             editable = _EDITABLE_RE.match(line)
             if editable:
                 line = editable.group("target").strip()
-            # Skip comments, empty lines, and every other option line
-            elif not line or line.startswith("-"):
+            # Skip every other option line
+            elif line.startswith("-"):
                 continue
 
             # A URL, a VCS URL, or a path is a requirement like any other: it
             # is a row with an origin, or the project's own code. A relative
             # path is taken from the directory of the file that names it.
-            recorded = _HASH_OPTION_RE.search(line)
+            options = _LINE_OPTIONS_RE.search(line)
+            end = options.start() if options else len(line)
+            recorded = _HASH_OPTION_RE.search(line, end)
             dep = requirement_dependency(
-                _LINE_OPTIONS_RE.sub("", line),
+                line[:end],
                 group,
                 source,
-                filepath.parent,
-                scan_root,
+                filepath,
+                self._scan_root,
                 digest=recorded.group("hash") if recorded else "",
             )
             if dep is not None:
                 deps.append(dep)
-
-    return deps
-
-
-def referenced_requirements(
-    manifest: Path, value: str, group: DependencyGroup, project_path: Path
-) -> list[Dependency]:
-    """Read the requirements file another manifest names, like a ``-r`` include.
-
-    ``value`` is a path written in ``manifest`` (a setuptools ``file:``
-    directive), relative to its directory. It is followed under the rules of
-    an include (:func:`_included_file`), and one that is not followed is a
-    gap on ``manifest``. The requirements of the file, and of every file it
-    includes with ``-r``, take ``group``; ``source`` names the file that
-    declares each.
-    """
-    scan_root = _resolved(project_path) or project_path
-    target = _included_file(manifest, value, scan_root)
-    return [] if target is None else _parse_requirements_file(target, group, scan_root)
+        return deps, includes
 
 
 def discover_requirements_dependencies(
@@ -198,10 +213,12 @@ def discover_requirements_dependencies(
     callers can tell which of several same-named files declared a dep in
     monorepo layouts.
     """
+    files = RequirementsFiles(project_path)
+    seen: dict[DependencyGroup, set[Path]] = {group: set() for group in DependencyGroup}
     deps: list[Dependency] = []
     for req_file in walk_project_files_matching(
         project_path, _is_requirements_file, exclude_paths=exclude_paths
     ):
         group = DependencyGroup.DEV if _is_dev_file(req_file.name) else DependencyGroup.PROD
-        deps.extend(_parse_requirements_file(req_file, group, project_path))
+        deps += files.listed(req_file, group, seen[group])
     return deps

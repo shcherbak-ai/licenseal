@@ -16,7 +16,7 @@ from licenseal.discovery.python import (
     source_table_origin,
     table_spec,
 )
-from licenseal.discovery.python.requirements import referenced_requirements
+from licenseal.discovery.python.requirements import RequirementsFiles
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # PEP 503: collapse runs of `-`, `_`, `.` to a single `-` and lowercase.
@@ -55,7 +55,7 @@ def _string_list(filepath: Path, value: object, section: str, *, entry: bool = F
 
 
 def _extract_deps(
-    dep_list: list[str], group: DependencyGroup, source: str, base_dir: Path, scan_root: Path
+    dep_list: list[str], group: DependencyGroup, source: str, filepath: Path, scan_root: Path
 ) -> list[Dependency]:
     """Convert a list of PEP 508 strings to Dependency objects.
 
@@ -64,7 +64,7 @@ def _extract_deps(
     """
     deps = []
     for dep_str in dep_list:
-        dep = requirement_dependency(dep_str, group, source, base_dir, scan_root)
+        dep = requirement_dependency(dep_str, group, source, filepath, scan_root)
         if dep is not None:
             deps.append(dep)
     return deps
@@ -107,9 +107,10 @@ def _setuptools_dynamic_deps(filepath: Path, data: dict, scan_root: Path) -> lis
         named.extend(
             (group, name) for name in _dynamic_files(filepath, optional, extra, optional_section)
         )
+    files = RequirementsFiles(scan_root)
     deps: list[Dependency] = []
     for group, name in named:
-        deps.extend(referenced_requirements(filepath, name, group, scan_root))
+        deps.extend(files.referenced(filepath, name, group))
     return deps
 
 
@@ -281,7 +282,7 @@ def _parse_pyproject_deps(
     # PEP 621: [project.dependencies]
     project = _project_table(filepath, data)
     prod_deps = _string_list(filepath, project.get("dependencies"), "project.dependencies")
-    deps.extend(_extract_deps(prod_deps, DependencyGroup.PROD, source, base_dir, scan_root))
+    deps.extend(_extract_deps(prod_deps, DependencyGroup.PROD, source, filepath, scan_root))
 
     # PEP 621: [project.optional-dependencies]
     optional_section = "project.optional-dependencies"
@@ -291,7 +292,7 @@ def _parse_pyproject_deps(
             DependencyGroup.DEV if group_name.lower() in DEV_GROUP_NAMES else DependencyGroup.PROD
         )
         extra_deps = _string_list(filepath, group_deps, optional_section, entry=True)
-        deps.extend(_extract_deps(extra_deps, group, source, base_dir, scan_root))
+        deps.extend(_extract_deps(extra_deps, group, source, filepath, scan_root))
 
     # setuptools: dependencies it reads from requirements files at build time.
     deps.extend(_setuptools_dynamic_deps(filepath, data, scan_root))
@@ -340,7 +341,7 @@ def _parse_pyproject_deps(
             queue.extend(include_edges.get(current, set()) - dev_reachable)
         for normalized, strings in group_strings.items():
             group = DependencyGroup.DEV if normalized in dev_reachable else DependencyGroup.PROD
-            deps.extend(_extract_deps(strings, group, source, base_dir, scan_root))
+            deps.extend(_extract_deps(strings, group, source, filepath, scan_root))
 
     # uv: [tool.uv.sources] says where a requirement declared above comes
     # from. ``git`` / ``url`` / ``path`` take it off the registry; ``index``

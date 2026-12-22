@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import textwrap
+import warnings
 from pathlib import Path
+
+import pytest
 
 from licenseal.discovery import ProjectLicense, detect_project_license, discover_all_dependencies
 from licenseal.discovery._read import collect_read_diagnostics
-from licenseal.discovery.python import parse_pep508_dep
+from licenseal.discovery.python import (
+    requirement_dependency,
+    requirement_lines,
+)
 from licenseal.discovery.python.pipfile import discover_pipfile_dependencies
 from licenseal.discovery.python.pyproject import (
     _extract_deps,
@@ -19,11 +25,10 @@ from licenseal.discovery.python.requirements import (
     discover_requirements_dependencies,
 )
 from licenseal.discovery.python.setup_cfg import (
-    _parse_dep_line,
     detect_project_license_setup_cfg,
     discover_setup_cfg_dependencies,
 )
-from licenseal.models import DependencyGroup, Ecosystem
+from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 
 class TestPyprojectDiscovery:
@@ -1235,44 +1240,160 @@ class TestExtrasCapture:
         assert by_name["plain-pkg"].extras == frozenset()
 
 
-class TestPep508FallbackParser:
-    def test_unparseable_with_no_name_match_returns_empty(self):
-        # Both packaging.Requirement and the regex fallback fail — the
-        # caller gets the empty-tuple sentinel.
-        name, spec, extras = parse_pep508_dep("###")
-        assert (name, spec, extras) == ("", "", frozenset())
+class TestRequirementParsing:
+    """One requirement string, as every Python manifest hands it over."""
 
-    def test_unparseable_but_name_match_returns_partial(self):
-        # Requirement rejects it (space inside the spec), but the regex
-        # still pulls out the leading name token — preserves the historical
-        # pre-helper behavior on quirky manifests.
-        name, _, extras = parse_pep508_dep("foo invalid<1.0")
-        assert name == "foo"
-        assert extras == frozenset()
+    @staticmethod
+    def _read(text: str, tmp_path: Path) -> tuple[Dependency | None, list[str]]:
+        manifest = tmp_path / "requirements.txt"
+        with collect_read_diagnostics() as diags:
+            dep = requirement_dependency(
+                text, DependencyGroup.PROD, manifest.name, manifest, tmp_path
+            )
+        assert all(d.path == manifest and d.is_gap for d in diags)
+        return dep, [d.reason for d in diags]
 
-    def test_path_like_leading_token_returns_empty(self):
-        # The fallback must not name a dependency after the first segment of
-        # a local path, in any manifest that routes through this helper.
-        for path in (
-            "wheelhouse/local_pkg-1.0-py3-none-any.whl",
-            "wheelhouse\\local_pkg-1.0.tar.gz",
-            "C:\\wheelhouse\\local_pkg",
-            "libs/",
-        ):
-            assert parse_pep508_dep(path) == ("", "", frozenset())
+    @pytest.mark.parametrize(
+        ("text", "constraint"),
+        [
+            ("foo==2.0rc1", "==2.0rc1"),
+            ("foo==1.2.post3", "==1.2.post3"),
+            ("foo==1.0+cu121", "==1.0+cu121"),
+            ("foo==1.0.dev4", "==1.0.dev4"),
+            ("foo===2004d", "===2004d"),
+            ("foo==1!2.0", "==1!2.0"),
+            ("foo (>=1.0)", ">=1.0"),
+            # A marker is not evaluated, so one that cannot be read costs nothing.
+            ("foo>=2; not a marker", ">=2"),
+            ("foo>=2;", ">=2"),
+        ],
+    )
+    def test_version_is_kept_whole(self, tmp_path, text, constraint):
+        dep, reasons = self._read(text, tmp_path)
+        assert dep is not None
+        assert (dep.name, dep.version_constraint, dep.origin) == ("foo", constraint, "")
+        assert reasons == []
 
-    def test_separator_after_leading_token_is_not_a_path(self):
-        # Only the leading whitespace-delimited token is tested: a slash
-        # further along (an unstripped trailing comment) keeps the name.
-        name, spec, _ = parse_pep508_dep("foo>=1.0  # https://example.org/")
-        assert (name, spec) == ("foo", ">=1.0")
+    @pytest.mark.parametrize(
+        ("text", "start"),
+        [
+            ("###", "###"),
+            ("!!invalid!!", "!!invalid!!"),
+            ("foo invalid<1.0", "foo invalid<1.0"),
+            # The version would otherwise lose what follows the digits.
+            ("foo==1.0-custom_build", "foo==1.0-custom_build"),
+            ("foo>=1.0<2.0", "foo>=1.0<2.0"),
+            ("foo=1.2=py39_0", "foo=1.2=py39_0"),
+            ("; python_version < '3.9'", "; python_version < '3.9'"),
+            ("x" * 30 + " " + "y" * 30, "x" * 30 + " " + "y" * 9),
+            # A URL can hold a password, so none of it is shown.
+            ("foo bar https://user:s3cret@example.org/x", "foo bar https"),
+        ],
+    )
+    def test_text_that_is_no_requirement_is_a_gap_and_no_row(self, tmp_path, text, start):
+        assert self._read(text, tmp_path) == (
+            None,
+            [
+                f"the requirement that starts {start!r} could not be read; "
+                "the dependencies it declares may be missing"
+            ],
+        )
 
-    def test_path_rule_leaves_url_tokens_unchanged(self):
-        # The path rule covers local paths only. A bare ``scheme://`` string
-        # (requirements files skip those lines before they get here) parses
-        # exactly as it did without the rule.
-        assert parse_pep508_dep("git+https://example.org/user/repo.git")[0] == "git"
-        assert parse_pep508_dep("https://example.org/archive-1.0.tar.gz")[0] == "https"
+    def test_empty_text_is_neither(self, tmp_path):
+        assert self._read("  ", tmp_path) == (None, [])
+
+    @pytest.mark.parametrize(
+        ("text", "name", "origin", "extras"),
+        [
+            # Forms PEP 508 has no place for: a space in a path, a local
+            # version in a bare file name, extras of a path.
+            ("foo[a,b] @ ../my libs/foo", "foo", "../my libs/foo", {"a", "b"}),
+            ("../my libs/foo", "foo", "../my libs/foo", set()),
+            ("../foo[test]; os_name == 'nt'", "foo", "../foo", set()),
+            (
+                "foo-1.0+cu121-py3-none-any.whl",
+                "foo",
+                "foo-1.0+cu121-py3-none-any.whl",
+                set(),
+            ),
+            ("libs\\foo-1.0.tar.gz", "foo", "libs\\foo-1.0.tar.gz", set()),
+            ("https://example.org/foo-1.0.zip; x", "foo", "https://example.org/foo-1.0.zip", set()),
+        ],
+    )
+    def test_reference_that_is_not_pep_508(self, tmp_path, text, name, origin, extras):
+        dep, reasons = self._read(text, tmp_path)
+        assert dep is not None
+        assert (dep.name, dep.origin, dep.extras) == (name, origin, extras)
+        assert reasons == []
+
+    @pytest.mark.parametrize(
+        ("url", "name", "revision"),
+        [
+            ("git+https://example.org/team/toolkit.git@feature/fast", "toolkit", "feature/fast"),
+            ("git+https://example.org/team/toolkit@release/1.x/", "toolkit", "release/1.x/"),
+            ("git+ssh://git@example.org/team/toolkit.git@v1", "toolkit", "v1"),
+            ("git+ssh://git@example.org:team/toolkit.git", "toolkit", ""),
+            ("git+git@example.org:toolkit.git", "toolkit", ""),
+            ("hg+https://example.org/toolkit/", "toolkit", ""),
+            ("git+https://example.org/team/toolkit.git@a/b#egg=named", "named", "a/b"),
+        ],
+    )
+    def test_vcs_requirement_is_named_after_its_repository(self, tmp_path, url, name, revision):
+        dep, _ = self._read(url, tmp_path)
+        assert dep is not None
+        assert dep.name == name
+        assert dep.origin.endswith(f"@{revision}") if revision else "@" not in dep.origin
+
+    def test_warning_about_a_marker_literal_is_not_printed(self, tmp_path):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            dep, reasons = self._read("foo; os_name == '\\d'", tmp_path)
+        assert dep is not None
+        assert (caught, reasons) == ([], [])
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "a @ " + " " * 100_000 + "x;\ny",
+            "a" + " " * 200_000 + "b",
+            "a" + "[" * 200_000,
+            "./" + "[" * 200_000 + "]",
+            "a==" + "1." * 100_000 + "x",
+            "a @ b" * 50_000,
+        ],
+        ids=["location", "whitespace", "brackets", "path", "version", "references"],
+    )
+    def test_long_line_costs_no_more_than_its_length(self, tmp_path, text):
+        # Each of these made a backtracking pattern try every way to split it.
+        self._read(text, tmp_path)
+        assert len(list(requirement_lines(text))) <= 2
+
+
+class TestRequirementLines:
+    """How pip joins the lines of a requirements file and drops their comments."""
+
+    @pytest.mark.parametrize(
+        ("text", "lines"),
+        [
+            ("a\n\n  b  \n", ["a", "b"]),
+            ("a \\\n    --hash=x \\\n    --hash=y\nb\n", ["a     --hash=x     --hash=y", "b"]),
+            ("a # why\n# whole line\nb#not-a-comment\n", ["a", "b#not-a-comment"]),
+            # A comment line ends a continuation, and its own backslash does
+            # not start one.
+            ("a \\\n# note \\\nb\n", ["a", "b"]),
+            # A backslash after a trailing comment continues the comment.
+            ("a # note \\\nb\nc", ["a", "c"]),
+            ("a \\", ["a"]),
+            ("", []),
+        ],
+    )
+    def test_lines(self, text, lines):
+        assert list(requirement_lines(text)) == lines
+
+    def test_long_run_of_whitespace_before_a_comment(self):
+        assert list(requirement_lines("a" + " " * 200_000 + "b" + " " * 200_000 + "# c")) == [
+            "a" + " " * 200_000 + "b"
+        ]
 
 
 class TestPipfileDiscovery:
@@ -1430,20 +1551,6 @@ class TestPipfileDiscovery:
 
 
 class TestPyprojectEdgeCases:
-    def test_invalid_dep_string(self):
-        """Malformed dep string falls back to regex; if regex also can't
-        match a name, returns empty so callers can drop the entry."""
-        name, version, extras = parse_pep508_dep("!!invalid!!")
-        assert name == ""
-        assert version == ""
-        assert extras == frozenset()
-
-    def test_empty_dep_string(self):
-        name, version, extras = parse_pep508_dep("")
-        assert name == ""
-        assert version == ""
-        assert extras == frozenset()
-
     def test_dict_license_empty_text(self, tmp_path):
         """Dict license with empty text should fall through to classifiers."""
         (tmp_path / "pyproject.toml").write_text(
@@ -1475,18 +1582,6 @@ class TestPyprojectEdgeCases:
 
 
 class TestSetupCfgEdgeCases:
-    def test_parse_dep_line_empty(self, tmp_path):
-        result = _parse_dep_line("", DependencyGroup.PROD, "setup.cfg", tmp_path, tmp_path)
-        assert result is None
-
-    def test_parse_dep_line_comment(self, tmp_path):
-        result = _parse_dep_line("# comment", DependencyGroup.PROD, "setup.cfg", tmp_path, tmp_path)
-        assert result is None
-
-    def test_parse_dep_line_no_match(self, tmp_path):
-        result = _parse_dep_line("!!!", DependencyGroup.PROD, "setup.cfg", tmp_path, tmp_path)
-        assert result is None
-
     def test_no_options_section(self, tmp_path):
         (tmp_path / "setup.cfg").write_text("[metadata]\nname = pkg\n")
         deps = discover_setup_cfg_dependencies(tmp_path)
@@ -1560,7 +1655,9 @@ class TestPyprojectEmptyDeps:
         """A dep string that parses to empty name should be skipped."""
 
         # An empty string parses to empty name
-        result = _extract_deps([""], DependencyGroup.PROD, "pyproject.toml", tmp_path, tmp_path)
+        result = _extract_deps(
+            [""], DependencyGroup.PROD, "pyproject.toml", tmp_path / "pyproject.toml", tmp_path
+        )
         assert result == []
 
 
@@ -1601,7 +1698,7 @@ class TestSetupCfgEmptyInstallRequires:
         assert deps == []
 
     def test_install_requires_with_unparseable_line(self, tmp_path):
-        """Lines that _parse_dep_line returns None for within install_requires."""
+        """A line that is no requirement leaves the others within install_requires."""
         (tmp_path / "setup.cfg").write_text(
             textwrap.dedent("""\
         [options]
@@ -1616,7 +1713,7 @@ class TestSetupCfgEmptyInstallRequires:
         assert deps[0].name == "requests"
 
     def test_extras_require_with_unparseable_line(self, tmp_path):
-        """Lines that _parse_dep_line returns None for within extras_require."""
+        """A line that is no requirement leaves the others within extras_require."""
         (tmp_path / "setup.cfg").write_text(
             textwrap.dedent("""\
         [options.extras_require]
@@ -1686,6 +1783,66 @@ def _scan(root: Path, files: dict[str, str]) -> tuple[list[tuple[str, str, str]]
         sorted((d.name, d.origin or d.version_constraint, d.group.value) for d in deps),
         [d.reason for d in diags if d.is_gap],
     )
+
+
+class TestSetupCfgValues:
+    """The forms of a requirement list setuptools reads."""
+
+    @pytest.mark.parametrize("option", ["install_requires", "extra"])
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("alpha>=1; beta", [("alpha", ">=1"), ("beta", "")]),
+            ("alpha;beta;", [("alpha", ""), ("beta", "")]),
+            # One requirement with a marker, which setuptools warns about.
+            ('alpha>=1; python_version < "3.9"', [("alpha", ">=1")]),
+            (
+                "\n    alpha==1.0rc1  # why\n    # beta\n    gamma",
+                [("alpha", "==1.0rc1"), ("gamma", "")],
+            ),
+            ('\n    alpha; os_name == "nt"\n    beta', [("alpha", ""), ("beta", "")]),
+            ("\n    alpha \\\n    >=1\n    beta", [("alpha", ">=1"), ("beta", "")]),
+        ],
+    )
+    def test_value(self, tmp_path, option, value, expected):
+        section = (
+            "[options]\ninstall_requires"
+            if option == "install_requires"
+            else ("[options.extras_require]\nextra")
+        )
+        rows, gaps = _scan(tmp_path, {"setup.cfg": f"{section} = {value}\n"})
+        assert rows == [(name, constraint, "prod") for name, constraint in expected]
+        assert gaps == []
+
+    def test_references_that_multiply_are_a_gap(self, tmp_path):
+        # Ten options of ten references each stand for ten billion characters.
+        options = ["v0 = x"] + [f"v{n} = " + f"%(v{n - 1})s" * 10 for n in range(1, 11)]
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "setup.cfg": "[options]\ninstall_requires = %(v9)s\n" + "\n".join(options) + "\n",
+                "requirements.txt": "alpha\n",
+            },
+        )
+        assert rows == [("alpha", "", "prod")]
+        assert gaps == ["is not valid INI; skipped"]
+
+    def test_reference_is_expanded(self, tmp_path):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "setup.cfg": """\
+                    [options.extras_require]
+                    test =
+                        pytest
+                    all =
+                        %(test)s
+                        alpha
+                    """
+            },
+        )
+        assert rows == [("alpha", "", "prod"), ("pytest", "", "prod")]
+        assert gaps == []
 
 
 class TestPipfileCategories:

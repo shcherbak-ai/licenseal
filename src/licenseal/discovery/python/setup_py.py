@@ -251,11 +251,11 @@ def _emit_deps(
     group: DependencyGroup,
     source: str,
     out: list[Dependency],
-    base_dir: Path,
+    manifest: Path,
     scan_root: Path,
 ) -> None:
     for raw in strings:
-        dep = requirement_dependency(raw, group, source, base_dir, scan_root)
+        dep = requirement_dependency(raw, group, source, manifest, scan_root)
         if dep is not None:
             out.append(dep)
 
@@ -293,9 +293,7 @@ def _extract_setup_py(
         elif kw.arg == "install_requires":
             resolved_list = _resolve_to_list_of_strings(kw.value, module, dict_registry)
             if resolved_list is not None:
-                _emit_deps(
-                    resolved_list, DependencyGroup.PROD, source, deps, path.parent, scan_root
-                )
+                _emit_deps(resolved_list, DependencyGroup.PROD, source, deps, path, scan_root)
         elif kw.arg == "extras_require":
             resolved_dict = _resolve_to_dict_of_lists(kw.value, module, dict_registry)
             if resolved_dict is not None:
@@ -305,7 +303,7 @@ def _extract_setup_py(
                         if extra_name.lower() in DEV_GROUP_NAMES
                         else DependencyGroup.PROD
                     )
-                    _emit_deps(extra_deps, group, source, deps, path.parent, scan_root)
+                    _emit_deps(extra_deps, group, source, deps, path, scan_root)
 
     # Fallback to the trove ``License :: OSI Approved :: ...`` classifier when
     # there is no explicit ``license=`` kwarg. Mirrors the pyproject.toml

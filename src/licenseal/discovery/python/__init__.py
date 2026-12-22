@@ -10,13 +10,22 @@ the scanned directory, which makes it the project's own code.
 from __future__ import annotations
 
 import re
+import warnings
+from collections import deque
+from collections.abc import Iterable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
 from packaging.requirements import Requirement
 
+from licenseal.analysis.spdx import read_license_array
 from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin, url_origin
-from licenseal.discovery._read import record_unexpected_type, typed_field
+from licenseal.discovery._read import (
+    record_unexpected_type,
+    record_unread_declaration,
+    typed_field,
+)
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Everything ``Requirement(text)`` raises on text it cannot parse.
@@ -27,26 +36,17 @@ from licenseal.models import Dependency, DependencyGroup, Ecosystem
 # interpreter, and parentheses nested too deeply a ``RecursionError``.
 REQUIREMENT_PARSE_ERRORS = (ValueError, SyntaxError, RecursionError)
 
-# Regex to extract package name from PEP 508 / setup.cfg dependency strings
-DEP_NAME_RE = re.compile(r"^([A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?)")
-VERSION_RE = re.compile(r"([><=!~]+\s*[\d.*]+(?:\s*,\s*[><=!~]+\s*[\d.*]+)*)")
+# pip's comment rule: ``#`` starts a comment at the start of a line or after
+# whitespace. A ``#fragment`` glued to a URL (``...repo.git#egg=name``) is not
+# a comment and survives.
+_COMMENT_RE = re.compile(r"(?<!\S)#.*")
 # A leading token that contains a path separator is a local wheel, archive, or
-# directory path rather than a requirement. A ``scheme://`` URL is not a path
-# and is left as it was. A backslash only counts when more of the token
-# follows it: a lone trailing one is a line continuation.
+# directory path rather than a requirement. A ``scheme://`` URL is not a path.
+# A backslash only counts when more of the token follows it.
 _PATH_TOKEN_RE = re.compile(r"(?!\S*://)\S*(?:/|\\\S)")
-
-# ``name @ <location>`` in a form PEP 508 does not parse (a path with a space
-# in it): the location runs to the end of the string or to a ``;`` marker.
-_NAME_AT_LOCATION_RE = re.compile(
-    r"(?P<name>[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?"
-    r"\s*@\s*(?P<location>[^;]+?)\s*(?:;.*)?"
-)
 # A requirement given as a bare URL: ``https://…/pkg.whl``, ``git+https://…``.
 _URL_TOKEN_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://|(?:git|hg|svn|bzr)\+)")
 _VCS_URL_RE = re.compile(r"(?:git|hg|svn|bzr)\+")
-# Extras requested of a path or URL requirement: ``./dir[test]``.
-_TRAILING_EXTRAS_RE = re.compile(r"\[[^\]]*\]$")
 # File names of the archives a requirement can point at.
 _ARCHIVE_SUFFIXES = (".whl", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".zip")
 # ``<name>-<version>…``, the layout of a wheel or sdist file name.
@@ -96,39 +96,36 @@ def group_for(name: str) -> DependencyGroup:
     return DependencyGroup.DEV if dev else DependencyGroup.PROD
 
 
-def parse_pep508_dep(dep_str: str) -> tuple[str, str, frozenset[str]]:
-    """Parse a PEP 508 string into ``(name, version_constraint, extras)``.
+def requirement_lines(text: str) -> Iterator[str]:
+    """The requirements of a text that lists one to a line, the way pip reads the lines.
 
-    Uses :class:`packaging.requirements.Requirement` so we capture extras
-    requested at the call site — ``requests[socks]>=2`` →
-    ``("requests", ">=2", {"socks"})``. The transitive walker needs the
-    extras to evaluate child deps' ``extra ==`` markers correctly (without
-    them we'd over-report every extras-gated transitive).
-
-    Returns ``("", "", frozenset())`` for syntactically-invalid strings
-    rather than raising; callers historically skip empty-name entries.
+    A line that ends with a backslash goes on in the next one, unless it is a
+    comment. Comments and blank lines are left out.
     """
-    text = dep_str.strip()
-    if not text:
-        return "", "", frozenset()
-    try:
-        req = Requirement(text)
-    except REQUIREMENT_PARSE_ERRORS:
-        # Fall back to the regex parser for malformed strings — they were
-        # silently dropped before this helper existed, and changing that
-        # would alter discovery behavior on quirky manifests. A path is the
-        # exception: its first segment is a directory, not a package name.
-        name_match = DEP_NAME_RE.match(text)
-        if not name_match or _PATH_TOKEN_RE.match(text):
-            return "", "", frozenset()
-        version_match = VERSION_RE.search(text)
-        return (
-            name_match.group(1),
-            version_match.group(1) if version_match else "",
-            frozenset(),
-        )
-    spec = str(req.specifier) if req.specifier else ""
-    return req.name, spec, frozenset(req.extras)
+    parts: list[str] = []
+    for line in (*text.splitlines(), ""):
+        comment = line.lstrip().startswith("#")
+        if line.endswith("\\") and not comment:
+            parts.append(line.rstrip("\\"))
+            continue
+        # Set off by a space, a comment line stays a comment once it is joined.
+        parts.append(f" {line}" if comment else line)
+        logical = _COMMENT_RE.sub("", "".join(parts)).strip()
+        parts = []
+        if logical:
+            yield logical
+
+
+def parse_requirement(text: str) -> Requirement | None:
+    """``text`` as a PEP 508 requirement, or ``None`` when it is not one."""
+    with warnings.catch_warnings():
+        # A marker value is evaluated as a Python string literal, and one with
+        # an unknown escape makes Python print a warning that quotes it.
+        warnings.simplefilter("ignore")
+        try:
+            return Requirement(text)
+        except REQUIREMENT_PARSE_ERRORS:
+            return None
 
 
 def _location_name(location: str) -> str:
@@ -145,9 +142,12 @@ def _location_name(location: str) -> str:
     egg = _EGG_RE.search(fragment)
     if egg:
         return egg.group("name")
-    name = main.partition("?")[0].replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
-    if _VCS_URL_RE.match(location):
-        name = name.partition("@")[0].removesuffix(".git")
+    place = main.partition("?")[0]
+    if _VCS_URL_RE.match(place):
+        # ``git+git@host:repo.git`` has no slash before the repository.
+        repository = _split_revision(place)[0].replace(":", "/")
+        place = repository.rstrip("/").removesuffix(".git")
+    name = place.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
     for suffix in _ARCHIVE_SUFFIXES:
         if name.lower().endswith(suffix):
             stem = name[: -len(suffix)]
@@ -155,6 +155,17 @@ def _location_name(location: str) -> str:
             name = archive.group("name") if archive else stem
             break
     return name if any(char.isalnum() for char in name) else main.strip()
+
+
+def _split_revision(url: str) -> tuple[str, str]:
+    """The repository and the revision of a VCS URL (``git+https://…/repo.git@rev``).
+
+    The revision follows the last ``@`` of the path, and can hold a slash; an
+    ``@`` before the path belongs to the host part.
+    """
+    path_start = url.find("/", url.find("://") + 3)
+    repository, at, revision = url[path_start:].rpartition("@")
+    return (url[:path_start] + repository, revision) if path_start != -1 and at else (url, "")
 
 
 def direct_reference_origin(
@@ -170,35 +181,51 @@ def direct_reference_origin(
     """
     main, _, fragment = location.strip().partition("#")
     if _VCS_URL_RE.match(main):
-        # The revision follows the last ``@`` of the path; an ``@`` before
-        # the path belongs to the host part.
-        path_start = main.find("/", main.find("://") + 3)
-        repository, at, revision = main[path_start:].rpartition("@")
-        if path_start != -1 and at:
-            return git_origin(main[:path_start] + repository, revision)
-        return git_origin(main)
+        return git_origin(*_split_revision(main))
     if "://" in main and not main.startswith("file:"):
         recorded = _HASH_FRAGMENT_RE.search(fragment)
         return url_origin(main, digest or (recorded.group("hash") if recorded else ""))
     return path_origin(main, base_dir, scan_root)
 
 
-def _unparsed_reference(text: str) -> tuple[str, str] | None:
-    """``(name, location)`` of a URL or path requirement PEP 508 does not parse."""
-    named = _NAME_AT_LOCATION_RE.fullmatch(text)
-    if named:
-        return named.group("name"), named.group("location")
-    token = _TRAILING_EXTRAS_RE.sub("", text.split(maxsplit=1)[0])
-    if _URL_TOKEN_RE.match(token) or _PATH_TOKEN_RE.match(token) or token in (".", ".."):
-        return _location_name(token), token
+def _unparsed_reference(text: str) -> tuple[str, str, frozenset[str]] | None:
+    """``(name, location, extras)`` of a URL or path requirement PEP 508 does not parse.
+
+    ``name @ <location>`` with a location that holds a space, or a location
+    alone: a URL, which ends at the first space, or a path or archive file,
+    which ends at a ``;`` marker.
+    """
+    is_url = _URL_TOKEN_RE.match(text) is not None
+    if is_url:
+        location = text.split(maxsplit=1)[0].rstrip(";")
+    else:
+        location = text.partition(";")[0].strip()
+        name, _, named_location = location.partition("@")
+        named = parse_requirement(name)
+        if named is not None and named_location.strip():
+            return named.name, named_location.strip(), frozenset(named.extras)
+    if location.endswith("]"):
+        # Extras requested of a path or URL: ``./dir[test]``.
+        location = location.rpartition("[")[0].strip()
+    if (
+        is_url
+        or _PATH_TOKEN_RE.match(location)
+        or location in (".", "..")
+        or location.lower().endswith(_ARCHIVE_SUFFIXES)
+    ):
+        return _location_name(location), location, frozenset()
     return None
+
+
+# How much of a requirement that cannot be read a diagnostic shows.
+_SHOWN_CHARACTERS = 40
 
 
 def requirement_dependency(
     text: str,
     group: DependencyGroup,
     source: str,
-    base_dir: Path,
+    manifest: Path,
     scan_root: Path,
     *,
     digest: str = "",
@@ -209,37 +236,37 @@ def requirement_dependency(
     specifier and extras. A direct reference (``name @ <url>``), a bare URL
     or VCS URL, and a path are not registry releases: the dependency carries
     an origin instead of a specifier and is never looked up. A path inside
-    ``scan_root`` is the project's own code and yields ``None``, as does a
-    string with no readable name.
+    ``scan_root`` is the project's own code and yields ``None``.
 
-    ``base_dir`` is the directory a relative path is taken from, and
-    ``digest`` a hash recorded beside the requirement.
+    Text that is none of these is a gap on ``manifest``, the file that holds
+    it, and yields ``None``: a name or version guessed from part of it would
+    be another requirement. A relative path is taken from the directory of
+    ``manifest``, and ``digest`` is a hash recorded beside the requirement.
     """
     text = text.strip()
     if not text:
         return None
-    try:
-        req = Requirement(text)
-    except REQUIREMENT_PARSE_ERRORS:
+    # Markers are not evaluated, so one that cannot be read hides nothing.
+    req = parse_requirement(text) or parse_requirement(text.partition(";")[0])
+    if req is None:
         reference = _unparsed_reference(text)
-        extras: frozenset[str] = frozenset()
-    else:
-        extras = frozenset(req.extras)
-        if req.url:
-            reference = (req.name, req.url)
-        elif req.name.lower().endswith(_ARCHIVE_SUFFIXES):
-            # A bare archive file name is a file in the working directory.
-            reference = (_location_name(req.name), req.name)
-        else:
-            reference = None
-    if reference is None:
-        name, spec, extras = parse_pep508_dep(text)
-        origin: str | None = ""
-    else:
-        name, location = reference
+        if reference is None:
+            # What follows ``://`` can hold credentials.
+            start = text.partition("://")[0][:_SHOWN_CHARACTERS]
+            record_unread_declaration(manifest, f"the requirement that starts {start!r}")
+            return None
+        name, location, extras = reference
         spec = ""
-        origin = direct_reference_origin(location, base_dir, scan_root, digest)
-    if not name or origin is None:
+    else:
+        name, location, extras = req.name, req.url or "", frozenset(req.extras)
+        spec = str(req.specifier)
+        if not location and name.lower().endswith(_ARCHIVE_SUFFIXES):
+            # A bare archive file name is a file in the working directory.
+            name, location, spec = _location_name(name), name, ""
+    origin = (
+        direct_reference_origin(location, manifest.parent, scan_root, digest) if location else ""
+    )
+    if origin is None:
         return None
     return Dependency(
         name=name,
@@ -250,6 +277,73 @@ def requirement_dependency(
         origin=origin,
         extras=extras,
     )
+
+
+def with_own_extras(
+    lists: Iterable[list[Dependency]],
+    owners: set[str],
+    extras: dict[str, list[list[Dependency]]],
+    manifest: Path,
+    expanded: set[tuple[str, DependencyGroup]],
+) -> list[Dependency]:
+    """The dependencies of ``lists``, with what the project's own extras require in their place.
+
+    A project requires its own extras by its own name (``all =
+    ["app[test,docs]"]`` in ``app``). That is no dependency: it adds the
+    requirements of those extras, in the group of the list that refers to
+    them. ``owners`` are the identities of the project's name and ``extras``
+    the lists of each of its extras, keyed by identity. An extra that is not
+    among them is a gap on ``manifest``.
+
+    Any number of extras can hold one list, by its name or the name of its
+    file: a list object is gone through once for a group. ``expanded`` holds
+    the extras already added for each group, which are not added again; the
+    calls for one manifest share it.
+    """
+    out: list[Dependency] = []
+    seen: set[tuple[int, DependencyGroup | None]] = set()
+    pending: deque[tuple[list[Dependency], DependencyGroup | None]] = deque(
+        (listed, None) for listed in lists
+    )
+    while pending:
+        listed, group = pending.popleft()
+        if (id(listed), group) in seen:
+            continue
+        seen.add((id(listed), group))
+        for dep in listed:
+            required_in = group or dep.group
+            if dep.identity not in owners or not dep.extras or dep.origin:
+                out.append(dep if dep.group == required_in else replace(dep, group=required_in))
+                continue
+            for extra in sorted({Ecosystem.PYTHON.identity(name) for name in dep.extras}):
+                if (extra, required_in) in expanded:
+                    continue
+                expanded.add((extra, required_in))
+                if extra not in extras:
+                    record_unread_declaration(manifest, "an extra the project requires of itself")
+                pending += [(required, required_in) for required in extras.get(extra, [])]
+    return out
+
+
+# The two trove classifiers that name a category of licenses, not a license.
+_LICENSE_CATEGORIES = ("License :: OSI Approved", "License :: DFSG approved")
+
+
+def classifier_license(classifiers: Iterable[str]) -> str:
+    """The license a project's trove classifiers declare, ``""`` when they name none.
+
+    One classifier is its own last part. Several do not say whether they are
+    a choice: they are read as one, which a project's license is judged on by
+    the strictest of its arms.
+    """
+    named = [
+        classifier
+        for classifier in dict.fromkeys(classifiers)
+        if classifier.startswith("License ::") and classifier not in _LICENSE_CATEGORIES
+    ]
+    if len(named) > 1:
+        return read_license_array(named)[0]
+    return named[0].rsplit("::", 1)[-1].strip() if named else ""
 
 
 def source_table_origin(

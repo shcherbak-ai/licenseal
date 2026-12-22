@@ -113,7 +113,9 @@ class TestSetupCfg:
         }
         assert diags == []
 
-    def test_directive_among_requirement_lines(self, tmp_path: Path):
+    def test_directive_among_requirement_lines_is_no_directive(self, tmp_path: Path):
+        # setuptools takes the directive only at the start of the value, and
+        # refuses a line that is no requirement.
         _write(tmp_path / "setup.cfg", _setup_cfg("\n    click>=8\n    file: reqs.in\n    rich"))
         _write(tmp_path / "reqs.in", "flask\n")
 
@@ -121,9 +123,27 @@ class TestSetupCfg:
 
         assert _rows(deps) == {
             ("click", ">=8", PROD, "setup.cfg"),
-            ("flask", "", PROD, "reqs.in"),
             ("rich", "", PROD, "setup.cfg"),
         }
+        assert _gaps(diags) == {
+            (
+                tmp_path / "setup.cfg",
+                "the requirement that starts 'file: reqs.in' could not be read; "
+                "the dependencies it declares may be missing",
+            )
+        }
+
+    @pytest.mark.parametrize(
+        "value", ["file: a.txt,\n    b.txt", "file: a.txt, b.txt", "\n    file: a.txt,\n    b.txt,"]
+    )
+    def test_list_of_files_can_span_lines(self, tmp_path: Path, value):
+        _write(tmp_path / "setup.cfg", _setup_cfg(value))
+        _write(tmp_path / "a.txt", "flask\n")
+        _write(tmp_path / "b.txt", "rich\n")
+
+        deps, diags = _discover(tmp_path)
+
+        assert _rows(deps) == {("flask", "", PROD, "a.txt"), ("rich", "", PROD, "b.txt")}
         assert diags == []
 
     def test_include_inside_the_named_file_is_followed(self, tmp_path: Path):
