@@ -838,13 +838,32 @@ class TestPhantomRows:
             ("==2.5.0", ("b", "c")),
         ]
 
-    def test_spec_that_cannot_be_compared_is_dropped(self):
+    @pytest.mark.parametrize("spec", ["next", "github:someone/shared"])
+    def test_spec_that_cannot_be_compared_is_kept(self, spec):
         resolved = _dep("==5.2.1", ancestors=("a",), ecosystem=Ecosystem.NPM)
-        unresolved = _dep("next", ancestors=("b",), ecosystem=Ecosystem.NPM)
+        unresolved = _dep(spec, ancestors=("b",), ecosystem=Ecosystem.NPM)
 
-        (kept,) = _dedupe([resolved, unresolved])
+        assert _dedupe([resolved, unresolved]) == [resolved, unresolved]
 
-        assert kept.direct_ancestors == ("a", "b")
+    def test_dev_row_does_not_stand_for_what_production_requires(self):
+        resolved = _dep("==1.5.0", ancestors=("a",), group=DependencyGroup.DEV)
+        unresolved = _dep(">=1,<2", ancestors=("b",))
+
+        assert _dedupe([resolved, unresolved]) == [resolved, unresolved]
+        # A production row stands for what a dev dependency requires.
+        (kept,) = _dedupe(
+            [
+                replace(resolved, group=DependencyGroup.PROD),
+                replace(unresolved, group=DependencyGroup.DEV),
+            ]
+        )
+        assert (kept.group, kept.direct_ancestors) == (DependencyGroup.PROD, ("a", "b"))
+
+    def test_direct_row_takes_no_ancestors(self):
+        direct = _dep("==1.5.0", depth=0)
+        unresolved = _dep(">=1,<2", ancestors=("b",))
+
+        assert _dedupe([direct, unresolved]) == [direct]
 
     def test_direct_dependency_is_never_dropped(self):
         resolved = _dep("==1.5.0", ancestors=("a",))
@@ -868,6 +887,30 @@ class TestPhantomRows:
 
 
 class TestUnresolvedRowsInAScan:
+    @respx.mock
+    def test_requirement_that_names_no_version_beside_a_dev_row(self, tmp_path):
+        # Production requires a branch of shared; a dev dependency its release.
+        _write(
+            tmp_path / "composer.json",
+            json.dumps(
+                {"require": {"acme/host": "1.0.0"}, "require-dev": {"acme/shared": "1.0.0"}}
+            ),
+        )
+        for name, require in (("acme/host", {"acme/shared": "dev-main"}), ("acme/shared", {})):
+            entry = {"version": "1.0.0", "license": ["MIT"], "require": require}
+            respx.get(f"https://repo.packagist.org/p2/{name}.json").mock(
+                return_value=httpx.Response(200, json={"packages": {name: [entry]}})
+            )
+
+        prod_only, _ = _scan(tmp_path, include_dev=False)
+        with_dev, _ = _scan(tmp_path)
+
+        branch = ("acme/shared", "dev-main")
+        assert prod_only.keys() == {("acme/host", "==1.0.0"), branch}
+        assert with_dev.keys() == {*prod_only, ("acme/shared", "==1.0.0")}
+        assert with_dev[branch] == prod_only[branch]
+        assert with_dev["acme/shared", "==1.0.0"].group == DependencyGroup.DEV
+
     @respx.mock
     def test_git_dependency_beside_a_registry_transitive_of_the_same_name(self, tmp_path):
         _write(

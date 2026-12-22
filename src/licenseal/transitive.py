@@ -2731,28 +2731,42 @@ def _drop_phantom_unresolved(deps: list[Dependency]) -> list[Dependency]:
     """Drop an unresolved transitive requirement that a resolved row of its package satisfies.
 
     A registry walk can resolve one requirement on a package and fail on
-    another (a spec the registry answers 404 for, a range the grammar does
-    not read). When a resolved row (``==X.Y.Z``) of the package has a version
-    the unresolved requirement admits, or one it cannot be compared with
-    (:func:`_meets`), the requirement is that row seen from another path: it
-    is dropped, and its ancestors go to the rows that satisfy it.
+    another (a spec the registry answers 404 for). When a resolved row
+    (``==X.Y.Z``) of the package has a version the unresolved requirement
+    admits (:func:`_meets`), the requirement is that row seen from another
+    path: it is dropped, and its ancestors go to the transitive rows that
+    satisfy it. A direct row has no ancestors.
 
     Everything else is kept, because it is not the resolved package:
 
     - a requirement no resolved version satisfies (``>=2,<3`` beside a
       resolved 1.0) is a version of the package the scan never saw;
+    - so is one that cannot be read as a version (a branch, a repository, a
+      tag): nothing says that the resolved version is what it names;
+    - a requirement of production that only a dev row satisfies: without the
+      dev dependencies the scan has no such row;
     - a direct dep is what a manifest declares, resolved or not;
     - a row with an origin is not the registry package of its name, so it is
       never dropped in favour of a resolved row and never satisfies an
       unresolved registry requirement.
 
-    Names are compared by the ecosystem's identity rule, so for Python a
+    Packages are compared by the ecosystem's identity rule, so for Python a
     requirement spelled ``foo_bar`` meets a row spelled ``foo-bar``.
     """
     resolved: dict[tuple[Ecosystem, str], list[Dependency]] = {}
     for dep in deps:
         if dep.version_constraint.startswith("==") and not dep.origin:
             resolved.setdefault((dep.ecosystem, dep.registry_identity), []).append(dep)
+
+    def _satisfied(row: Dependency, unresolved: Dependency) -> bool:
+        readable = satisfies(
+            row.ecosystem, row.version_constraint[2:].strip(), unresolved.version_constraint
+        )
+        return (
+            readable is not None
+            and _serves(row, unresolved)
+            and _meets(row, unresolved) is not False
+        )
 
     # Ancestors of the dropped requirements, by the resolved row they go to.
     inherited: dict[tuple[Ecosystem, str, str], set[str]] = {}
@@ -2761,20 +2775,17 @@ def _drop_phantom_unresolved(deps: list[Dependency]) -> list[Dependency]:
         key = (dep.ecosystem, dep.registry_identity)
         satisfied_by: list[Dependency] = []
         if dep.depth > 0 and not dep.origin and not dep.version_constraint.startswith("=="):
-            satisfied_by = [row for row in resolved.get(key, []) if _meets(row, dep) is not False]
+            satisfied_by = [row for row in resolved.get(key, []) if _satisfied(row, dep)]
         if not satisfied_by:
             survivors.append(dep)
             continue
         for row in satisfied_by:
             inherited.setdefault((*key, row.version_constraint), set()).update(dep.direct_ancestors)
 
-    if not inherited:
-        return survivors
-
     out: list[Dependency] = []
     for dep in survivors:
         extra = inherited.get((dep.ecosystem, dep.registry_identity, dep.version_constraint))
-        if extra is None or dep.origin:
+        if extra is None or dep.origin or dep.depth == 0:
             out.append(dep)
         else:
             out.append(
