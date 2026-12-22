@@ -572,6 +572,7 @@ def resolve_python_license(
         resolved_version=resolved_version,
         from_registry=True,
         all_apply_license_id=all_apply_license_id,
+        second_readings=read_license_array(beside) if beside else ("", ""),
         # An estimate unless the release the license was read for is the one
         # reported: a stand-in release, or the latest release answering for a
         # release that declares nothing.

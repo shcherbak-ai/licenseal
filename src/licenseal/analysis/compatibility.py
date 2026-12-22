@@ -653,6 +653,49 @@ def _check_compat(
 ) -> CompatibilityResult:
     """Internal compatibility check with pre-computed project risk.
 
+    A declared license licenseal does not know is judged by itself and, when a
+    second source names a license beside it, by that license too: both bind.
+    Where the second source's license alone is a violation or a warning, that
+    is the verdict. Where it alone would pass, the row does not: the declared
+    terms nobody read still need review.
+    """
+    declared = _check_declared(project_spdx, project_risk, license_info)
+    second, second_all_apply = license_info.second_readings
+    if (
+        second in ("", "UNKNOWN")
+        or license_info.reviewed
+        or declared.verdict != CompatibilityVerdict.UNKNOWN
+    ):
+        return declared
+    named = _check_declared(
+        project_spdx,
+        project_risk,
+        replace(
+            license_info,
+            license_id=second,
+            license_raw=second,
+            all_apply_license_id=second_all_apply,
+        ),
+    )
+    if named.verdict not in (CompatibilityVerdict.INCOMPATIBLE, CompatibilityVerdict.WARNING):
+        return replace(
+            declared, reason=f"{declared.reason}; a second source of its metadata names {second}"
+        )
+    return CompatibilityResult(
+        license_info=license_info,
+        risk_level=named.risk_level,
+        verdict=named.verdict,
+        reason=_second_source_reason(license_info, named.reason),
+    )
+
+
+def _check_declared(
+    project_spdx: str,
+    project_risk: RiskLevel,
+    license_info: LicenseInfo,
+) -> CompatibilityResult:
+    """Judge the license ``license_info`` holds, without what a second source names.
+
     Settles which expressions the license is judged as, and leaves each one
     to :func:`_judge`, which never reads the declared string again: a
     reading cannot lead back here, whatever the string holds.
@@ -944,6 +987,19 @@ def _unresolved_and_reason(license_info: LicenseInfo, unresolved: list[str]) -> 
     return (
         f"{name} uses {dep_license}; the consumer cannot avoid {arms}, which did "
         f"not resolve to a recognized license — manual review required"
+    )
+
+
+def _second_source_reason(license_info: LicenseInfo, judged_reason: str) -> str:
+    """Reason for a verdict that a second source set beside an unreadable declaration.
+
+    ``judged_reason`` is the reason for the license that source names.
+    """
+    name = license_info.dependency.name
+    return (
+        f"{name} declares '{_shown_raw(license_info)}', which did not resolve to a recognized "
+        f"license, and a second source of its metadata (a classifier, a license URL or a "
+        f"license scan) names {license_info.second_readings[0]} — {judged_reason}"
     )
 
 

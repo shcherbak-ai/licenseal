@@ -1799,6 +1799,80 @@ class TestLicenseFamilyWithoutAVersion:
         assert is_recognised_project_license("GPL-3.0")
 
 
+class TestSecondReadings:
+    """The license of a second source beside a declaration nobody can read."""
+
+    @staticmethod
+    def _check(
+        project: str, second: tuple[str, str], declared: str = "UNKNOWN", *, reviewed: bool = False
+    ):
+        info = _make_license_info(declared, name="dep")
+        info.license_raw = "Acme terms"
+        info.second_readings = second
+        if reviewed:
+            info.reviewed_license_id = declared
+        return check_compatibility(project, info)
+
+    @pytest.mark.parametrize(
+        ("project", "second", "verdict", "risk"),
+        [
+            (
+                "MIT",
+                ("GPL-3.0-only", ""),
+                CompatibilityVerdict.INCOMPATIBLE,
+                RiskLevel.STRONG_COPYLEFT,
+            ),
+            ("MIT", ("MPL-2.0", ""), CompatibilityVerdict.WARNING, RiskLevel.WEAK_COPYLEFT),
+            # A pair rule applies to it as to a declared license.
+            (
+                "GPL-2.0-only",
+                ("Apache-2.0", ""),
+                CompatibilityVerdict.INCOMPATIBLE,
+                RiskLevel.PERMISSIVE,
+            ),
+            ("MIT", ("Apache-2.0", ""), CompatibilityVerdict.UNKNOWN, RiskLevel.UNKNOWN),
+            ("MIT", ("Proprietary", ""), CompatibilityVerdict.UNKNOWN, RiskLevel.UNKNOWN),
+            ("MIT", ("UNKNOWN", ""), CompatibilityVerdict.UNKNOWN, RiskLevel.UNKNOWN),
+            ("MIT", ("", ""), CompatibilityVerdict.UNKNOWN, RiskLevel.UNKNOWN),
+            # Two readings of a list that differ settle nothing.
+            (
+                "MIT",
+                ("GPL-3.0-only OR MIT", "GPL-3.0-only AND MIT"),
+                CompatibilityVerdict.UNKNOWN,
+                RiskLevel.UNKNOWN,
+            ),
+        ],
+    )
+    def test_can_only_make_the_verdict_stricter(self, project, second, verdict, risk):
+        result = self._check(project, second)
+        assert (result.verdict, result.risk_level) == (verdict, risk)
+        assert result.license_info.license_id == "UNKNOWN"
+        assert result.reason.startswith("dep declares 'Acme terms'")
+        if verdict != CompatibilityVerdict.UNKNOWN:
+            assert f"license scan) names {second[0]} — dep uses {second[0]} " in result.reason
+        elif second[0] not in ("", "UNKNOWN"):
+            assert result.reason.endswith(f"; a second source of its metadata names {second[0]}")
+
+    def test_violation_that_is_declared_keeps_its_own_reason(self):
+        result = self._check("MIT", ("MIT", ""), "GPL-3.0-only")
+        assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
+        assert "second source" not in result.reason
+
+    def test_review_settles_it(self):
+        result = self._check("MIT", ("GPL-3.0-only", ""), "Proprietary", reviewed=True)
+        assert result.verdict == CompatibilityVerdict.UNKNOWN
+        assert "GPL" not in result.reason
+
+    def test_dev_dependency_is_a_warning(self):
+        info = _make_license_info("UNKNOWN", name="dep", group=DependencyGroup.DEV)
+        info.license_raw = "Acme terms"
+        info.second_readings = ("GPL-3.0-only", "")
+        result = check_compatibility("MIT", info)
+        assert result.verdict == CompatibilityVerdict.WARNING
+        assert "names GPL-3.0-only — dep uses GPL-3.0-only" in result.reason
+        assert "dev-only dependency" in result.reason
+
+
 class TestCopyleftOfAnotherFamily:
     """A strong- or network-copyleft dependency in such a project of another license family."""
 

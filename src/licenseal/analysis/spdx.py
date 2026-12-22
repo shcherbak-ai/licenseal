@@ -1929,7 +1929,8 @@ def declares_unlisted_license(raw: str) -> bool:
     something about the license: a resolver with a second source beside the
     field (a classifier, a license URL, a license scan) must keep the
     ``UNKNOWN`` or ``Proprietary`` that :func:`normalize_license` reads, since
-    that source may name the very license the value restricts.
+    that source may name the very license the value restricts. It hands the
+    second source on as ``LicenseInfo.second_readings`` instead.
 
     A value that says nothing declares none (:func:`_states_no_license`).
     Any other one does, however long it is: a caller whose field may hold a

@@ -259,6 +259,12 @@ class LicenseInfo:
     # this holds it read as every entry applying. Compatibility is judged
     # under both. Empty when the source defines what its list means.
     all_apply_license_id: str = ""
+    # What a second structured source of the same release names (a classifier,
+    # a license URL, a license scan) when the declared license is one licenseal
+    # does not know: the source as a choice and with every entry applying, like
+    # the two fields above. It never replaces ``license_id``; compatibility is
+    # judged under it as well, so it can make the verdict stricter.
+    second_readings: tuple[str, str] = ("", "")
     # True when ``license_id`` was read from metadata that describes a release
     # other than ``resolved_version``: a registry that keeps one license per
     # package (the CRAN index, hex.pm), or the latest PyPI release standing in

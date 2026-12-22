@@ -932,7 +932,8 @@ class TestDeclaredProprietaryLicense:
         assert exit_code == 1
         assert (dep["license"], dep["license_raw"]) == ("UNKNOWN", declared)
         assert dep["verdict"] == "unknown"
-        assert not deps_dev.called
+        assert "a second source of its metadata names Apache-2.0" in dep["reason"]
+        assert deps_dev.called == (not url)
 
     @pytest.mark.parametrize(
         ("name", "url", "license_id"),
@@ -1005,6 +1006,17 @@ class TestDeclaredProprietaryLicense:
         assert (dep["license"], dep["license_raw"]) == (license_id, name)
         assert dep["verdict"] != "compatible"
 
+    @respx.mock
+    def test_pom_name_of_a_family_takes_the_version_a_scan_finds(self, tmp_path):
+        _maven_project(tmp_path, "GPL-3.0-only")
+        _mock_maven_pom("GNU General Public License", url="https://example.com/license")
+        respx.get(
+            "https://api.deps.dev/v3/systems/MAVEN/packages/com.example%3Adep/versions/1.0.0"
+        ).mock(return_value=httpx.Response(200, json={"licenses": ["GPL-2.0-only"]}))
+        exit_code, dep = _check(tmp_path, "--no-strict")
+        assert exit_code == 1
+        assert (dep["license"], dep["verdict"]) == ("GPL-2.0-only", "incompatible")
+
     @pytest.mark.parametrize("url", ["", "https://example.com/license.html"])
     @pytest.mark.parametrize(
         ("name", "license_id"),
@@ -1063,7 +1075,7 @@ class TestDeclaredProprietaryLicense:
                 ),
             )
         )
-        # Nor by a deps.dev scan: only the batch is mocked, without an answer.
+        # Nor by a deps.dev scan, which is not asked: the URL names a license.
         exit_code, dep = _check(tmp_path)
         assert exit_code == 1
         assert (dep["license"], dep["license_raw"]) == (license_id, " ".join(declared.split()))
@@ -1394,6 +1406,106 @@ class TestWordingOfAKnownLicense:
         exit_code, dep = _check(tmp_path, "--no-strict")
         assert exit_code == 1
         assert (dep["license"], dep["verdict"]) == ("GPL-3.0-or-later", "incompatible")
+
+
+class TestSecondSourceBesideAnUnreadableDeclaration:
+    """What a second source names beside terms nobody can read binds as well:
+    it can make the verdict stricter and never clears the row."""
+
+    _GPL3_URL = "https://www.gnu.org/licenses/gpl-3.0.html"
+
+    @staticmethod
+    def _assert_violation(tmp_path, declared: str, license_id: str = "UNKNOWN") -> None:
+        exit_code, dep = _check(tmp_path, "--no-strict")
+        assert exit_code == 1
+        assert (dep["license"], dep["license_raw"]) == (license_id, declared)
+        assert (dep["verdict"], dep["risk"]) == ("incompatible", "strong-copyleft")
+        assert dep["reason"].startswith(
+            f"{dep['name']} declares '{declared}', which did not resolve to a recognized "
+            "license, and a second source of its metadata (a classifier, a license URL or a "
+            "license scan) names "
+            f"GPL-3.0-only — {dep['name']} uses GPL-3.0-only "
+        )
+
+    @respx.mock
+    def test_pypi_classifier(self, tmp_path):
+        _pypi_project(tmp_path)
+        _mock_pypi({"license": "Acme terms", "classifiers": [_GPL3_CLASSIFIER]})
+        self._assert_violation(tmp_path, "Acme terms")
+
+    @respx.mock
+    def test_pom_url(self, tmp_path):
+        _maven_project(tmp_path, "MIT")
+        _mock_maven_pom("Acme terms", url=self._GPL3_URL)
+        self._assert_violation(tmp_path, "Acme terms")
+
+    @respx.mock
+    def test_pom_scan(self, tmp_path):
+        _maven_project(tmp_path, "MIT")
+        _mock_maven_pom("Commercial License", url="https://example.com/license")
+        respx.get(_DEPS_DEV_MAVEN).mock(
+            return_value=httpx.Response(200, json={"licenses": ["GPL-3.0-only"]})
+        )
+        self._assert_violation(tmp_path, "Commercial License", "Proprietary")
+
+    @respx.mock
+    def test_nuget_url(self, tmp_path):
+        _nuget_project(tmp_path)
+        _mock_nuspec("Acme terms", self._GPL3_URL)
+        self._assert_violation(tmp_path, "Acme terms")
+
+    @respx.mock
+    def test_nuget_scan(self, tmp_path):
+        _nuget_project(tmp_path)
+        _mock_nuspec("Acme terms", "https://example.com/license")
+        respx.get(_DEPS_DEV_NUGET).mock(
+            return_value=httpx.Response(200, json={"licenses": ["GPL-3.0-only"]})
+        )
+        self._assert_violation(tmp_path, "Acme terms")
+
+    @pytest.mark.parametrize(
+        ("project_license", "classifiers", "verdict", "exit_code"),
+        [
+            # A warning for the project.
+            (
+                "MIT",
+                ["License :: OSI Approved :: GNU Lesser General Public License v3 (LGPLv3)"],
+                "warning",
+                0,
+            ),
+            # A license the project can take: the terms are still unread.
+            ("MIT", [_MIT_CLASSIFIER], "unknown", 0),
+            ("GPL-3.0-only", [_GPL3_CLASSIFIER], "unknown", 0),
+            # Several classifiers, that do not say they are a choice: under one
+            # of the two readings the project could take MIT.
+            ("MIT", [_MIT_CLASSIFIER, _GPL3_CLASSIFIER], "unknown", 0),
+            ("MIT", [_GPL3_CLASSIFIER, _AGPL3_CLASSIFIER], "incompatible", 1),
+            # It names nothing either.
+            ("MIT", ["License :: Other/Proprietary License"], "unknown", 0),
+        ],
+    )
+    @respx.mock
+    def test_verdict_of_the_second_source(
+        self, tmp_path, project_license, classifiers, verdict, exit_code
+    ):
+        _pypi_project(tmp_path, project_license)
+        _mock_pypi({"license": "Acme terms", "classifiers": classifiers})
+        code, dep = _check(tmp_path, "--no-strict")
+        assert (code, dep["verdict"]) == (exit_code, verdict)
+        assert (dep["license"], dep["license_raw"]) == ("UNKNOWN", "Acme terms")
+        assert _check(tmp_path)[0] == 1
+
+    @respx.mock
+    def test_review_overrides_both(self, tmp_path):
+        _pypi_project(tmp_path)
+        _mock_pypi({"license": "Acme terms", "classifiers": [_GPL3_CLASSIFIER]})
+        (tmp_path / "licenseal.review.toml").write_text(
+            '[[review]]\necosystem = "python"\npackage = "dep"\nversion = "1.0.0"\n'
+            'license = "MIT"\nreason = "read"\n'
+        )
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 0
+        assert (dep["license"], dep["verdict"]) == ("MIT", "compatible")
 
 
 class TestFsfListInAGplProject:

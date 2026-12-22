@@ -56,6 +56,7 @@ import httpx
 from licenseal.analysis.spdx import (
     all_apply_reading,
     declares_unlisted_license,
+    names_only_listed_licenses,
     normalize_license,
     spdx_from_license_url,
     versions_stated_beside,
@@ -419,12 +420,18 @@ def resolve_nuget_license(
         from_url = spdx_from_license_url(license_url)
         normalized = normalize_license(expression)
         # An expression that cannot be read is the declaration all the same:
-        # the URL or a scan may name the very license it restricts. Only a
-        # placeholder leaves the answer to them, and a family without a
-        # version its version.
+        # the URL or a scan may name the very license it restricts, and is
+        # handed on beside it. Only a placeholder leaves the answer to them,
+        # and a family without a version its version.
         if (
             normalized != "UNKNOWN" or declares_unlisted_license(expression)
         ) and not versions_stated_beside(expression, [from_url]):
+            second_readings = ("", "")
+            if not names_only_listed_licenses(normalized):
+                second_readings = (from_url, "")
+                if not from_url:
+                    scan = _resolve_via_deps_dev(dep, pinned, client, json_fetcher)
+                    second_readings = (scan.license_id, scan.all_apply_license_id)
             return LicenseInfo(
                 dependency=dep,
                 license_id=normalized,
@@ -433,6 +440,7 @@ def resolve_nuget_license(
                 from_registry=True,
                 # A license expression has no ``,`` or ``/`` operator.
                 all_apply_license_id=all_apply_reading(expression),
+                second_readings=second_readings,
             )
         if from_url:
             return LicenseInfo(

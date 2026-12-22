@@ -48,6 +48,7 @@ from licenseal.analysis.spdx import (
     and_join_licenses,
     conjoin_licenses,
     declares_unlisted_license,
+    names_only_listed_licenses,
     normalize_license,
     spdx_from_license_url,
     versions_stated_beside,
@@ -518,7 +519,8 @@ def resolve_maven_central_license(
         # (``Commercial License``, ``Apache 2.0 with Commons Clause``) is the
         # declaration, however long it is. Neither the URL nor deps.dev
         # replaces it: the page or file they read may be that of the very
-        # license the name restricts. A missing name, a placeholder
+        # license the name restricts. What they name is handed on beside it
+        # (``second_readings``). A missing name, a placeholder
         # (``non-standard``) and a pointer to a bundled file declare nothing,
         # and are still answered by the URL.
         #
@@ -533,6 +535,7 @@ def resolve_maven_central_license(
         # list.
         normalized_parts: list[str] = []
         all_apply_parts: list[str] = []
+        second_parts: list[str] = []
         declared = False
         for name, url in licenses:
             primary = normalize_license(name)
@@ -548,6 +551,8 @@ def resolve_maven_central_license(
                 declared = declared or unlisted or primary not in ("UNKNOWN", "Proprietary")
             normalized_parts.append(primary)
             all_apply_parts.append(all_apply)
+            read = names_only_listed_licenses(primary)
+            second_parts.append(primary if read or not from_url else from_url)
         raw = _license_string_from_pom(licenses)
         if not declared and all(part == "UNKNOWN" for part in normalized_parts):
             # No license entry (name + url) declares anything; deps.dev's
@@ -565,6 +570,16 @@ def resolve_maven_central_license(
             )
             if fallback.from_registry and fallback.license_id not in ("UNKNOWN", "Proprietary", ""):
                 return fallback
+        second_readings = ("", "")
+        if second_parts != normalized_parts:
+            second_readings = (and_join_licenses(second_parts), "")
+        elif declared and not any(map(names_only_listed_licenses, normalized_parts)):
+            # Nothing the POM declares is a license licenseal knows, and no
+            # URL names one. The scan of the license file may.
+            scan = _resolve_via_deps_dev(dep, group_id, artifact_id, pinned, client, json_fetcher)
+            if len(licenses) == 1 and versions_stated_beside(licenses[0][0], [scan.license_id]):
+                return scan
+            second_readings = (scan.license_id, scan.all_apply_license_id)
         # The composed ``license_id`` is not normalized again, so an entry
         # that expanded to an ``OR`` expression has to be grouped here.
         license_id = (
@@ -581,6 +596,7 @@ def resolve_maven_central_license(
             all_apply_license_id=(
                 conjoin_licenses(all_apply_parts) if all_apply_parts != normalized_parts else ""
             ),
+            second_readings=second_readings,
         )
 
     # POM chain exhausted without licenses → deps.dev fallback.
