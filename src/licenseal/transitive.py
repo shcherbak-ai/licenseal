@@ -557,11 +557,10 @@ def resolve_transitive(
     # resolved graph for what's in it; the registry walk fills in what's not.
     #
     # ``lockfile_names`` is the union of every name the lockfile mentions,
-    # with a row or not. A Rust path crate of the project and a Composer
-    # path package have no row and no version to compare, so they are
-    # covered by name: walking one would fetch a registry package of the
-    # same name and its different transitive set (phantom-version bug — see
-    # ``parse_cargo_lock`` docstring).
+    # with a row or not. A Rust path crate of the project has no row and no
+    # version to compare, so it is covered by name: walking it would fetch
+    # a registry package of the same name and its different transitive set
+    # (phantom-version bug — see ``parse_cargo_lock`` docstring).
     #
     # ``rowless`` tells the uncovered deps that no lockfile of their tool
     # ever holds a row for and whose requirements a lockfile records all the
@@ -738,29 +737,26 @@ def resolve_transitive(
         handled.add(Ecosystem.DOTNET)
 
     # PHP transitive resolution: composer.lock is authoritative when
-    # present — it embeds the full edge graph AND an explicit ``dev``
-    # boolean per entry (no reachability re-inference needed, unlike
-    # npm's multi-tool lockfile soup). Without a lockfile, fall through
-    # to the registry-walk fallback that calls
-    # :func:`fetch_packagist_dependencies` per resolved dep.
+    # present — it embeds the full edge graph and lists dev packages
+    # apart. Without a lockfile, fall through to the registry-walk
+    # fallback that calls :func:`fetch_packagist_dependencies` per
+    # resolved dep.
     composer_locks = find_composer_lockfiles(project_path, exclude_paths=exclude_paths)
     if composer_locks:
-        direct_php_names = {d.identity for d in direct_deps if d.ecosystem == Ecosystem.PHP}
         locked: list[Dependency] = []
-        # Every name a lockfile holds is covered by it, the project's own
-        # path packages included: none of them is walked from the registry.
-        php_lock_names: set[str] = set()
+        stand_ins: list[Dependency] = []
         for composer_lock in composer_locks:
-            lock_deps, license_map = parse_composer_lockfile(
+            lock_deps, lock_stand_ins = parse_composer_lockfile(
                 composer_lock,
-                direct_names=direct_php_names,
+                prod_root_names=names_by_group(Ecosystem.PHP, DependencyGroup.PROD),
+                dev_root_names=names_by_group(Ecosystem.PHP, DependencyGroup.DEV),
                 include_dev=include_dev,
                 scan_root=project_path,
             )
-            php_lock_names.update(name for name, _version in license_map)
             locked.extend(_stamp_sources(lock_deps))
+            stand_ins.extend(lock_stand_ins)
         out.extend(locked)
-        out.extend(_walk_uncovered(Ecosystem.PHP, locked, php_lock_names))
+        out.extend(_walk_uncovered(Ecosystem.PHP, [*locked, *stand_ins], set()))
         handled.add(Ecosystem.PHP)
 
     # Ruby transitive resolution: Gemfile.lock is authoritative when

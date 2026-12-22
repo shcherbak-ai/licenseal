@@ -5,24 +5,25 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import httpx
+import pytest
+import respx
+
+from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery.php.lockfiles import (
     extract_composer_lock_licenses,
     find_composer_lockfiles,
     parse_composer_lockfile,
 )
 from licenseal.models import DependencyGroup, Ecosystem
+from tests._helpers import _check_json, _gaps, _write
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "composer"
 
 
-def _direct_names() -> set[str]:
-    """Lowercased direct names declared in the simple fixture's composer.json."""
-    return {
-        "vendor-a/lib-one",
-        "vendor-b/lib-two",
-        "vendor-c/proprietary-lib",
-        "vendor-d/dev-tool",
-    }
+# The packages the simple fixture's composer.json requires.
+_PROD_ROOTS = {"vendor-a/lib-one", "vendor-b/lib-two", "vendor-c/proprietary-lib"}
+_DEV_ROOTS = {"vendor-d/dev-tool"}
 
 
 class TestFindComposerLockfiles:
@@ -39,7 +40,8 @@ class TestParseComposerLockfile:
     def test_prod_packages_with_dev_excluded(self):
         deps, _ = parse_composer_lockfile(
             _FIXTURES / "simple" / "composer.lock",
-            direct_names=_direct_names(),
+            prod_root_names=_PROD_ROOTS,
+            dev_root_names=_DEV_ROOTS,
             include_dev=False,
         )
         names_by_group: dict[DependencyGroup, set[str]] = {
@@ -62,7 +64,8 @@ class TestParseComposerLockfile:
     def test_dev_included_when_flag_set(self):
         deps, _ = parse_composer_lockfile(
             _FIXTURES / "simple" / "composer.lock",
-            direct_names=_direct_names(),
+            prod_root_names=_PROD_ROOTS,
+            dev_root_names=_DEV_ROOTS,
             include_dev=True,
         )
         dev_names = {d.name for d in deps if d.group == DependencyGroup.DEV}
@@ -72,7 +75,8 @@ class TestParseComposerLockfile:
     def test_direct_vs_transitive_depth(self):
         deps, _ = parse_composer_lockfile(
             _FIXTURES / "simple" / "composer.lock",
-            direct_names=_direct_names(),
+            prod_root_names=_PROD_ROOTS,
+            dev_root_names=_DEV_ROOTS,
             include_dev=True,
         )
         by_name = {d.name: d for d in deps}
@@ -84,7 +88,8 @@ class TestParseComposerLockfile:
     def test_pinned_version_uses_double_equals(self):
         deps, _ = parse_composer_lockfile(
             _FIXTURES / "simple" / "composer.lock",
-            direct_names=_direct_names(),
+            prod_root_names=_PROD_ROOTS,
+            dev_root_names=_DEV_ROOTS,
             include_dev=True,
         )
         by_name = {d.name: d.version_constraint for d in deps}
@@ -94,33 +99,19 @@ class TestParseComposerLockfile:
     def test_direct_ancestors_populated_for_transitives(self):
         deps, _ = parse_composer_lockfile(
             _FIXTURES / "simple" / "composer.lock",
-            direct_names=_direct_names(),
+            prod_root_names=_PROD_ROOTS,
+            dev_root_names=_DEV_ROOTS,
             include_dev=True,
         )
         shared = next(d for d in deps if d.name == "vendor-x/transitive-shared")
         # Reached from both vendor-a/lib-one AND vendor-b/lib-two.
         assert set(shared.direct_ancestors) == {"vendor-a/lib-one", "vendor-b/lib-two"}
 
-    def test_license_map_contains_pinned_pairs(self):
-        _, license_map = parse_composer_lockfile(
-            _FIXTURES / "simple" / "composer.lock",
-            direct_names=_direct_names(),
-            include_dev=True,
-        )
-        assert license_map[("vendor-a/lib-one", "1.2.3")] == "MIT"
-        # Multi-license array joined with OR.
-        assert license_map[("vendor-b/lib-two", "2.0.1")] == "MIT OR Apache-2.0"
-        # Legacy bare-string license form preserved.
-        assert license_map[("vendor-d/dev-tool", "3.0.0")] == "BSD-3-Clause"
-        # Proprietary placeholder passes through.
-        assert license_map[("vendor-c/proprietary-lib", "1.0.0")] == "proprietary"
-        # Empty license array → empty raw (resolver falls back to Packagist).
-        assert license_map[("vendor-x/transitive-shared", "4.5.6")] == ""
-
     def test_ecosystem_stamped_as_php(self):
         deps, _ = parse_composer_lockfile(
             _FIXTURES / "simple" / "composer.lock",
-            direct_names=_direct_names(),
+            prod_root_names=_PROD_ROOTS,
+            dev_root_names=_DEV_ROOTS,
             include_dev=True,
         )
         assert all(d.ecosystem == Ecosystem.PHP for d in deps)
@@ -151,7 +142,8 @@ class TestParseComposerLockfile:
         )
         deps, _ = parse_composer_lockfile(
             tmp_path / "composer.lock",
-            direct_names={"vendor/regular"},
+            prod_root_names={"vendor/regular"},
+            dev_root_names=set(),
             include_dev=False,
         )
         names = {d.name for d in deps}
@@ -160,29 +152,29 @@ class TestParseComposerLockfile:
 
     def test_malformed_lockfile_returns_empty(self, tmp_path):
         (tmp_path / "composer.lock").write_text("not json")
-        deps, license_map = parse_composer_lockfile(
+        deps, stand_ins = parse_composer_lockfile(
             tmp_path / "composer.lock",
-            direct_names=set(),
+            prod_root_names=set(),
+            dev_root_names=set(),
             include_dev=False,
         )
         assert deps == []
-        assert license_map == {}
+        assert stand_ins == []
 
     def test_non_dict_root_returns_empty(self, tmp_path):
         (tmp_path / "composer.lock").write_text(json.dumps([1, 2, 3]))
-        deps, license_map = parse_composer_lockfile(
+        deps, stand_ins = parse_composer_lockfile(
             tmp_path / "composer.lock",
-            direct_names=set(),
+            prod_root_names=set(),
+            dev_root_names=set(),
             include_dev=False,
         )
         assert deps == []
-        assert license_map == {}
+        assert stand_ins == []
 
-    def test_dev_names_set_skips_non_dict_and_non_string_names(self, tmp_path):
-        # Defensive: ``packages-dev`` contains malformed entries (non-dict
-        # or dict with non-string name). The pre-compute step must skip
-        # them without raising; the dev_names_set ends up empty so the
-        # entries are attributed as PROD via the explicit dev flag.
+    def test_malformed_dev_entries_are_skipped(self, tmp_path):
+        # ``packages-dev`` contains malformed entries (non-dict or dict with
+        # non-string name): they are skipped and do not touch the others.
         (tmp_path / "composer.lock").write_text(
             json.dumps(
                 {
@@ -196,7 +188,8 @@ class TestParseComposerLockfile:
         )
         deps, _ = parse_composer_lockfile(
             tmp_path / "composer.lock",
-            direct_names={"vendor/x"},
+            prod_root_names={"vendor/x"},
+            dev_root_names=set(),
             include_dev=False,
         )
         # vendor/x is the only valid package and gets attributed as PROD.
@@ -204,9 +197,8 @@ class TestParseComposerLockfile:
         assert deps[0].group == DependencyGroup.PROD
 
     def test_packages_dev_inference_when_dev_flag_absent(self, tmp_path):
-        # Older composer.lock files omit the per-entry ``dev`` boolean and
-        # rely on the packages-dev array partition alone. Parser must still
-        # attribute DEV correctly.
+        # The packages-dev section alone makes a package dev: Composer writes
+        # no ``dev`` boolean on the entry.
         (tmp_path / "composer.lock").write_text(
             json.dumps(
                 {
@@ -223,7 +215,8 @@ class TestParseComposerLockfile:
         )
         deps, _ = parse_composer_lockfile(
             tmp_path / "composer.lock",
-            direct_names={"vendor/dev-only"},
+            prod_root_names=set(),
+            dev_root_names={"vendor/dev-only"},
             include_dev=True,
         )
         assert len(deps) == 1
@@ -261,7 +254,8 @@ class TestParseComposerLockfile:
         )
         deps, _ = parse_composer_lockfile(
             tmp_path / "composer.lock",
-            direct_names={"acme/lib"},
+            prod_root_names={"acme/lib"},
+            dev_root_names=set(),
             include_dev=False,
         )
         assert {d.name: (d.depth, d.direct_ancestors) for d in deps} == {
@@ -274,21 +268,28 @@ class TestParseComposerLockfile:
 
 class TestExtractComposerLockLicenses:
     def test_returns_license_map(self):
-        license_map = extract_composer_lock_licenses(_FIXTURES / "simple" / "composer.lock")
+        project = _FIXTURES / "simple"
+        license_map = extract_composer_lock_licenses(project / "composer.lock", project)
         assert license_map[("vendor-a/lib-one", "1.2.3")] == "MIT"
+        # Multi-license array joined with OR.
         assert license_map[("vendor-b/lib-two", "2.0.1")] == "MIT OR Apache-2.0"
+        # Legacy bare-string license form preserved.
         assert license_map[("vendor-d/dev-tool", "3.0.0")] == "BSD-3-Clause"
+        # Proprietary placeholder passes through.
+        assert license_map[("vendor-c/proprietary-lib", "1.0.0")] == "proprietary"
+        # Empty license array → empty raw (resolver falls back to Packagist).
+        assert license_map[("vendor-x/transitive-shared", "4.5.6")] == ""
 
     def test_missing_file_returns_empty(self, tmp_path):
-        assert extract_composer_lock_licenses(tmp_path / "composer.lock") == {}
+        assert extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path) == {}
 
     def test_malformed_returns_empty(self, tmp_path):
         (tmp_path / "composer.lock").write_text("{not json")
-        assert extract_composer_lock_licenses(tmp_path / "composer.lock") == {}
+        assert extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path) == {}
 
     def test_non_dict_root_returns_empty(self, tmp_path):
         (tmp_path / "composer.lock").write_text(json.dumps([]))
-        assert extract_composer_lock_licenses(tmp_path / "composer.lock") == {}
+        assert extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path) == {}
 
     def test_non_list_packages_field_skipped(self, tmp_path):
         # Defensive: ``packages`` carried as a dict instead of a list.
@@ -300,7 +301,7 @@ class TestExtractComposerLockLicenses:
                 }
             )
         )
-        license_map = extract_composer_lock_licenses(tmp_path / "composer.lock")
+        license_map = extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path)
         assert license_map == {("vendor/x", "1.0"): "MIT"}
 
     def test_non_dict_entry_in_list_skipped(self, tmp_path):
@@ -315,7 +316,7 @@ class TestExtractComposerLockLicenses:
                 }
             )
         )
-        license_map = extract_composer_lock_licenses(tmp_path / "composer.lock")
+        license_map = extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path)
         assert license_map == {("vendor/x", "1.0"): "MIT"}
 
     def test_non_string_name_or_version_skipped(self, tmp_path):
@@ -329,7 +330,7 @@ class TestExtractComposerLockLicenses:
                 }
             )
         )
-        assert extract_composer_lock_licenses(tmp_path / "composer.lock") == {}
+        assert extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path) == {}
 
     def test_non_string_non_list_license_returns_empty(self, tmp_path):
         # Defensive fallthrough: license field is neither a string nor an
@@ -347,7 +348,7 @@ class TestExtractComposerLockLicenses:
                 }
             )
         )
-        license_map = extract_composer_lock_licenses(tmp_path / "composer.lock")
+        license_map = extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path)
         assert license_map == {("vendor/x", "1.0"): ""}
 
     def test_v_prefix_stripped_in_keys(self, tmp_path):
@@ -356,7 +357,7 @@ class TestExtractComposerLockLicenses:
                 {"packages": [{"name": "vendor/x", "version": "v3.5.0", "license": ["MIT"]}]}
             )
         )
-        license_map = extract_composer_lock_licenses(tmp_path / "composer.lock")
+        license_map = extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path)
         # Key stored without the decorative ``v`` prefix.
         assert license_map == {("vendor/x", "3.5.0"): "MIT"}
 
@@ -371,13 +372,14 @@ class TestParseEdgeCases:
                 }
             )
         )
-        deps, license_map = parse_composer_lockfile(
+        deps, stand_ins = parse_composer_lockfile(
             tmp_path / "composer.lock",
-            direct_names=set(),
+            prod_root_names=set(),
+            dev_root_names=set(),
             include_dev=False,
         )
         assert deps == []
-        assert license_map == {}
+        assert stand_ins == []
 
     def test_non_dict_entry_in_list_skipped(self, tmp_path):
         (tmp_path / "composer.lock").write_text(
@@ -392,7 +394,8 @@ class TestParseEdgeCases:
         )
         deps, _ = parse_composer_lockfile(
             tmp_path / "composer.lock",
-            direct_names={"vendor/x"},
+            prod_root_names={"vendor/x"},
+            dev_root_names=set(),
             include_dev=False,
         )
         assert [d.name for d in deps] == ["vendor/x"]
@@ -408,13 +411,14 @@ class TestParseEdgeCases:
                 }
             )
         )
-        deps, license_map = parse_composer_lockfile(
+        deps, stand_ins = parse_composer_lockfile(
             tmp_path / "composer.lock",
-            direct_names=set(),
+            prod_root_names=set(),
+            dev_root_names=set(),
             include_dev=False,
         )
         assert deps == []
-        assert license_map == {}
+        assert stand_ins == []
 
     def test_source_path_type_also_filtered(self, tmp_path):
         # ``source.type == "path"`` (rather than dist.type) — both shapes
@@ -441,17 +445,17 @@ class TestParseEdgeCases:
                 }
             )
         )
-        deps, license_map = parse_composer_lockfile(
+        deps, stand_ins = parse_composer_lockfile(
             tmp_path / "composer.lock",
-            direct_names={"vendor/workspace-by-source"},
+            prod_root_names={"vendor/workspace-by-source"},
+            dev_root_names=set(),
             include_dev=False,
         )
         assert [(d.name, d.origin) for d in deps] == [("vendor/pathless", "unrecorded source")]
-        # The lockfile covers both names.
-        assert {name for name, _version in license_map} == {
-            "vendor/workspace-by-source",
-            "vendor/pathless",
-        }
+        # The lockfile covers the package without a row by its name.
+        assert [(d.name, d.version_constraint) for d in stand_ins] == [
+            ("vendor/workspace-by-source", "==")
+        ]
 
     def test_path_entry_outside_the_scanned_directory_is_a_row(self, tmp_path):
         project = tmp_path / "project"
@@ -476,7 +480,10 @@ class TestParseEdgeCases:
             )
         )
         deps, _ = parse_composer_lockfile(
-            project / "composer.lock", direct_names={"vendor/by-dist"}, include_dev=False
+            project / "composer.lock",
+            prod_root_names={"vendor/by-dist"},
+            dev_root_names=set(),
+            include_dev=False,
         )
         assert [(d.name, d.version_constraint, d.origin, d.depth) for d in deps] == [
             ("vendor/by-dist", "==dev-main", "../by-dist", 0),
@@ -498,7 +505,228 @@ class TestParseEdgeCases:
         )
         deps, _ = parse_composer_lockfile(
             tmp_path / "composer.lock",
-            direct_names={"vendor/x"},
+            prod_root_names={"vendor/x"},
+            dev_root_names=set(),
             include_dev=False,
         )
         assert len(deps) == 1
+
+
+def _entry(name: str, version: str = "1.0.0", **fields: object) -> dict[str, object]:
+    return {"name": name, "version": version, "license": ["MIT"], **fields}
+
+
+class TestGroupFollowsTheRequirements:
+    """``packages-dev`` is a package's group only until a production requirement reaches it."""
+
+    _LOCK = {
+        "packages": [_entry("acme/app-lib", require={"php": "^8.1"})],
+        "packages-dev": [
+            _entry("acme/tool", require={"acme/shared": "^1.0", "acme/tool-only": "^1.0"}),
+            _entry("acme/Shared", require={"acme/deep": "^1.0"}),
+            _entry("acme/deep"),
+            _entry("acme/tool-only"),
+        ],
+    }
+
+    def _groups(self, tmp_path: Path, prod: set[str], dev: set[str], **kw: bool) -> dict[str, str]:
+        lock = _write(tmp_path / "composer.lock", json.dumps(self._LOCK))
+        rows, _ = parse_composer_lockfile(
+            lock, prod_root_names=prod, dev_root_names=dev, include_dev=kw.get("include_dev", True)
+        )
+        return {row.name: str(row.group) for row in rows}
+
+    def test_dev_requirement_leaves_the_section_in_charge(self, tmp_path):
+        assert self._groups(tmp_path, {"acme/app-lib"}, {"acme/tool"}) == {
+            "acme/app-lib": "prod",
+            "acme/tool": "dev",
+            "acme/Shared": "dev",
+            "acme/deep": "dev",
+            "acme/tool-only": "dev",
+        }
+
+    def test_production_requirement_takes_the_package_and_all_it_requires(self, tmp_path):
+        roots = {"acme/app-lib", "acme/shared"}
+        assert self._groups(tmp_path, roots, {"acme/tool"}) == {
+            "acme/app-lib": "prod",
+            "acme/tool": "dev",
+            "acme/Shared": "prod",
+            "acme/deep": "prod",
+            "acme/tool-only": "dev",
+        }
+        # ``--no-dev`` leaves out the dev rows and no other.
+        assert self._groups(tmp_path, roots, {"acme/tool"}, include_dev=False) == {
+            "acme/app-lib": "prod",
+            "acme/Shared": "prod",
+            "acme/deep": "prod",
+        }
+
+    def test_required_for_both_is_production(self, tmp_path):
+        assert self._groups(tmp_path, {"acme/tool"}, {"acme/tool"}, include_dev=False) == {
+            "acme/app-lib": "prod",
+            "acme/tool": "prod",
+            "acme/Shared": "prod",
+            "acme/deep": "prod",
+            "acme/tool-only": "prod",
+        }
+
+    def test_package_in_both_sections_is_production(self, tmp_path):
+        both = {"packages": [_entry("acme/x")], "packages-dev": [_entry("acme/x")]}
+        lock = _write(tmp_path / "composer.lock", json.dumps(both))
+        rows, _ = parse_composer_lockfile(
+            lock, prod_root_names=set(), dev_root_names={"acme/x"}, include_dev=False
+        )
+        assert [(row.name, row.group) for row in rows] == [("acme/x", DependencyGroup.PROD)]
+
+
+class TestPackagesThatStandInForOthers:
+    """A locked package can replace or provide a name that no entry has."""
+
+    def _parse(self, tmp_path: Path, packages: list[object], prod: set[str]):
+        lock = _write(tmp_path / "composer.lock", json.dumps({"packages": packages}))
+        rows, stand_ins = parse_composer_lockfile(
+            lock, prod_root_names=prod, dev_root_names=set(), include_dev=False
+        )
+        return (
+            {row.name: (row.depth, row.direct_ancestors) for row in rows},
+            {(d.name, d.version_constraint) for d in stand_ins},
+        )
+
+    @pytest.mark.parametrize("field_name", ["replace", "provide"])
+    def test_edges_through_the_name_lead_to_the_package(self, tmp_path, field_name):
+        rows, _ = self._parse(
+            tmp_path,
+            [
+                _entry("acme/plugin", require={"Parts/Support": "^1.0"}),
+                _entry(
+                    "acme/whole",
+                    "v1.2.0",
+                    require={"acme/below": "^1.0"},
+                    **{field_name: {"parts/support": "self.version"}},
+                ),
+                _entry("acme/below"),
+            ],
+            {"acme/plugin"},
+        )
+        assert rows == {
+            "acme/plugin": (0, ()),
+            "acme/whole": (1, ("acme/plugin",)),
+            "acme/below": (1, ("acme/plugin",)),
+        }
+
+    def test_direct_requirement_on_the_name_is_one_on_the_package(self, tmp_path):
+        whole = _entry(
+            "acme/whole",
+            "v1.2.0",
+            require={"acme/below": "^1.0"},
+            replace={"parts/support": "self.version", "parts/http": "1.4.*", "ext-parts": "*"},
+            provide={"parts/log": "1.0|2.0"},
+        )
+        rows, stand_ins = self._parse(tmp_path, [whole, _entry("acme/below")], {"parts/support"})
+        assert rows == {"acme/whole": (0, ()), "acme/below": (1, ("acme/whole",))}
+        # A platform package is not one a manifest's requirement can name.
+        assert stand_ins == {
+            ("parts/support", "==1.2.0"),
+            ("parts/http", "==1.4.*"),
+            ("parts/log", "==1.0|2.0"),
+        }
+
+    def test_locked_package_is_not_stood_in_for(self, tmp_path):
+        # Two packages can both offer a name. One that is itself locked is what
+        # a requirement on it installs.
+        rows, stand_ins = self._parse(
+            tmp_path,
+            [
+                _entry("acme/plugin", require={"parts/log": "^1.0"}),
+                _entry("acme/other", provide={"parts/log": "1.0"}),
+                _entry("parts/log"),
+            ],
+            {"acme/plugin"},
+        )
+        assert rows == {
+            "acme/plugin": (0, ()),
+            "acme/other": (1, ()),
+            "parts/log": (1, ("acme/plugin",)),
+        }
+        assert stand_ins == set()
+
+    def test_production_reaches_a_dev_package_through_the_name(self, tmp_path):
+        lock = _write(
+            tmp_path / "composer.lock",
+            json.dumps(
+                {
+                    "packages": [_entry("acme/plugin", require={"parts/support": "^1.0"})],
+                    "packages-dev": [_entry("acme/whole", replace={"parts/support": "1.2.0"})],
+                }
+            ),
+        )
+        rows, _ = parse_composer_lockfile(
+            lock, prod_root_names={"acme/plugin"}, dev_root_names=set(), include_dev=False
+        )
+        assert {row.name for row in rows} == {"acme/plugin", "acme/whole"}
+
+    @pytest.mark.parametrize("value", [["parts/support"], "parts/support", {"parts/support": 1}])
+    def test_value_of_the_wrong_type_is_a_gap(self, tmp_path, value):
+        with collect_read_diagnostics() as diags:
+            rows, _ = self._parse(tmp_path, [_entry("acme/whole", replace=value)], set())
+        assert rows == {"acme/whole": (1, ())}
+        assert _gaps(diags) == {
+            (
+                tmp_path / "composer.lock",
+                'an entry of "packages" has an unexpected type; ignored',
+            )
+        }
+
+
+class TestScan:
+    """What the lockfile's own graph changes in a report."""
+
+    @respx.mock
+    @pytest.mark.parametrize("flag", ["--no-dev", "--dev"])
+    @pytest.mark.parametrize(
+        ("root", "nested"),
+        [
+            # The package was moved without an update of the lockfile.
+            ({"require": {"acme/gpl": "^1.0"}}, None),
+            # Another composer.json of the repository requires it.
+            ({"require-dev": {"acme/gpl": "^1.0"}}, {"require": {"acme/gpl": "^1.0"}}),
+        ],
+    )
+    def test_dev_locked_package_required_for_production_is_judged_as_production(
+        self, tmp_path, root, nested, flag
+    ):
+        _write(tmp_path / "composer.json", json.dumps({"license": "MIT", **root}))
+        if nested:
+            _write(tmp_path / "packages" / "app" / "composer.json", json.dumps(nested))
+        gpl = _entry("acme/gpl", license=["GPL-3.0-only"])
+        _write(tmp_path / "composer.lock", json.dumps({"packages": [], "packages-dev": [gpl]}))
+        result, data = _check_json(tmp_path, flag)
+        assert result.exit_code == 1
+        rows = [(d["name"], d["group"], d["verdict"]) for d in data["dependencies"]]
+        assert rows == [("acme/gpl", "prod", "incompatible")]
+        assert respx.calls.call_count == 0
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("constraint", "covered"), [("^1.0", True), ("*", True), ("^2.0", False)]
+    )
+    def test_requirement_on_a_replaced_name_is_covered_at_its_version(
+        self, tmp_path, constraint, covered
+    ):
+        require = {"acme/whole": "^1.0", "parts/support": constraint}
+        _write(tmp_path / "composer.json", json.dumps({"license": "MIT", "require": require}))
+        whole = _entry("acme/whole", "1.2.0", replace={"parts/support": "self.version"})
+        _write(tmp_path / "composer.lock", json.dumps({"packages": [whole]}))
+        asked = respx.get("https://repo.packagist.org/p2/parts/support.json").mock(
+            return_value=httpx.Response(404)
+        )
+        result, data = _check_json(tmp_path)
+        names = [d["name"] for d in data["dependencies"]]
+        assert asked.called is not covered
+        if covered:
+            assert result.exit_code == 0
+            assert names == ["acme/whole"]
+            assert data["summary"]["gaps"] == 0
+        else:
+            assert result.exit_code == 1
+            assert names == ["acme/whole", "parts/support"]

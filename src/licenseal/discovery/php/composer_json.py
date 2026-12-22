@@ -10,12 +10,9 @@ the project requires. They are recognized by having no ``/``: an installable
 package is always ``vendor/package``, so a vendor that merely starts with
 ``php-`` / ``ext-`` / ``lib-`` is a real package.
 
-``replace`` and ``provides`` are out of scope for the initial PHP ecosystem
-landing — a small fraction of real projects fulfill another package via
-``replace`` (e.g. shim packages for deprecated names). The lockfile-first
-resolver path masks the most common cases because composer.lock records the
-real replacement; manifest-only mode may emit a phantom dep that resolves
-UNKNOWN until the package is reviewed away.
+``replace`` and ``provide`` are followed in a composer.lock, whose entries say
+which package stands in for which name. Without one, a requirement on such a
+name is looked up on Packagist like any other.
 
 ``repositories`` says where a package comes from when that is not Packagist.
 What composer.json alone lets us determine:

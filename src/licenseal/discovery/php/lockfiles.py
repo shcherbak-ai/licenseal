@@ -2,9 +2,9 @@
 
 composer.lock is unique among lockfiles licenseal handles in two ways:
 
-1. It carries an explicit ``dev: true`` flag per package — group attribution
-   is canonical, no reachability re-inference needed (Composer is single-tool
-   so there's no cross-package-manager attribution drift to defend against).
+1. It lists the packages that only ``require-dev`` needs apart, under
+   ``packages-dev``. That is the group of a package unless a production
+   requirement of the scan reaches it (:func:`parse_composer_lockfile`).
 2. Each entry embeds a structured SPDX ``license`` field — same shape as
    composer.json's: bare string or array (array semantics are disjunctive
    per the Composer schema). This means most license resolutions can answer
@@ -12,7 +12,9 @@ composer.lock is unique among lockfiles licenseal handles in two ways:
 
 Edges live in each entry's ``require`` map (transitive children). We extract
 them for ancestor attribution via :func:`_graph.compute_direct_ancestors`,
-matching the Go / npm / Java lockfile paths.
+matching the Go / npm / Java lockfile paths. An edge can name a package that
+no entry has, because a locked one stands in for it through its ``replace`` or
+``provide`` map; it is followed to that one.
 
 An entry with ``dist.type == "path"`` is a local source reference. A path the
 scan reads is the project's own code (workspace sibling, monorepo internal)
@@ -33,6 +35,7 @@ repository (another registry).
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -172,173 +175,181 @@ def _is_platform_require(name: str) -> bool:
     return lowered.startswith(("ext-", "lib-", "php-"))
 
 
+@dataclass(frozen=True)
+class _Entry:
+    """One package of a composer.lock."""
+
+    name: str
+    # Without the decorative ``v`` prefix, so that the license map and the
+    # pinned-version extractor agree on one form however the release is tagged.
+    version: str
+    # Empty for a registry package, ``None`` for the project's own code.
+    origin: str | None
+    license: str
+    # Keys of the packages it requires.
+    requires: frozenset[str]
+    # Name → version of each package it stands in for: one it replaces, or a
+    # virtual one it provides.
+    stands_in: dict[str, str]
+    dev: bool
+
+    @property
+    def key(self) -> str:
+        """The package's key in the name sets and graphs."""
+        return package_key(self.name)
+
+
+def _stood_in_for(path: Path, entry: dict[str, Any], version: str) -> dict[str, str]:
+    """Name → version of each package that a lock entry replaces or provides."""
+    names: dict[str, str] = {}
+    for field_name in ("replace", "provide"):
+        for name, written in composer_map(path, entry, field_name, _PACKAGES_ENTRY).items():
+            if _is_platform_require(name):
+                continue
+            if not isinstance(written, str):
+                record_unexpected_type(path, _PACKAGES_ENTRY)
+                written = ""
+            names[name] = version if written == "self.version" else written
+    return names
+
+
+def _read_entries(path: Path, scan_root: Path) -> list[_Entry]:
+    """Every package the composer.lock ``path`` holds, in file order.
+
+    A value of a type the format does not allow is recorded as a gap, and so
+    is a file with entries of which none can be read.
+    """
+    data = root_table(path, load_json(path))
+    if data is None:
+        return []
+    vcs_keys, inline = _declared_off_registry(path, scan_root)
+    entries: list[_Entry] = []
+    total = 0
+    for section in ("packages", "packages-dev"):
+        listed = typed_field(path, data, section, list, f'"{section}"') or []
+        total += len(listed)
+        for item in listed:
+            if not isinstance(item, dict):
+                record_unexpected_type(path, _PACKAGES_ENTRY)
+                continue
+            table = cast("dict[str, Any]", item)
+            name = typed_field(path, table, "name", str, _PACKAGES_ENTRY)
+            version = typed_field(path, table, "version", str, _PACKAGES_ENTRY)
+            if name is None or version is None:
+                continue
+            version = version.lstrip("v")
+            entries.append(
+                _Entry(
+                    name=name,
+                    version=version,
+                    origin=_entry_origin(path, table, name, scan_root, vcs_keys, inline),
+                    license=_license_array_to_raw(table.get("license")),
+                    requires=frozenset(
+                        package_key(child)
+                        for child in composer_map(path, table, "require", _PACKAGES_ENTRY)
+                        if not _is_platform_require(child)
+                    ),
+                    stands_in=_stood_in_for(path, table, version),
+                    # A ``dev`` flag that is not a boolean is not trusted to
+                    # move a package out of the production set.
+                    dev=section == "packages-dev"
+                    or bool(typed_field(path, table, "dev", bool, _PACKAGES_ENTRY)),
+                )
+            )
+    record_unread_entries(path, total, len(entries))
+    return entries
+
+
 def parse_composer_lockfile(
     path: Path,
     *,
-    direct_names: set[str],
+    prod_root_names: set[str],
+    dev_root_names: set[str],
     include_dev: bool,
     scan_root: Path | None = None,
-) -> tuple[list[Dependency], LockfileLicenseMap]:
-    """Parse ``composer.lock`` into ``(deps, license_map)``.
+) -> tuple[list[Dependency], list[Dependency]]:
+    """Parse ``composer.lock`` into ``(rows, stand_ins)``.
 
-    ``direct_names`` is the lowercased set of package names declared in
-    composer.json (across both ``require`` and ``require-dev``). It's used
-    to mark entries as depth=0 vs depth=1, and as roots for direct-ancestor
-    attribution via the lockfile's ``require`` edges.
+    ``prod_root_names`` and ``dev_root_names`` are the keys of the packages
+    that the composer.json files of the scan require, under ``require`` and
+    under ``require-dev``. A row for one of them is a direct dependency
+    (depth 0), and so is a row for a package that stands in for one of them.
+    A direct dependency is a root of the ancestor attribution, along the
+    lockfile's ``require`` edges.
 
-    Group attribution trusts the lockfile's per-entry ``dev`` boolean flag
-    (set when the package only appears via ``require-dev``). With
-    ``include_dev=False``, dev entries are filtered out.
+    A package in ``packages-dev`` is a dev dependency unless a production
+    requirement reaches it. The lockfile tells the two apart for the
+    composer.json beside it, as of the last ``composer update``: that file
+    may have moved the package since, and another composer.json may require
+    it for production. With ``include_dev=False``, dev rows are left out.
 
-    Returns:
-        * ``deps`` — Dependency entries with pinned versions (``==X.Y.Z``)
-          and direct-ancestor attribution for transitives.
-        * ``license_map`` — ``{(name_lower, resolved_version): raw_license}``
-          extracted from each entry's structured ``license`` field. Empty
-          string values are kept (signals "lockfile knew this entry but
-          had no license" → resolver falls back to Packagist). Every entry
-          the lockfile holds is in the map, the project's own path packages
-          included: its keys are the names the lockfile covers.
+    ``stand_ins`` are what the lockfile covers without a row: a name that no
+    entry has and a locked package replaces or provides, at the version it
+    is replaced or provided in; and the project's own path packages, which
+    have no version to compare.
 
     ``scan_root`` is the scanned directory, the lockfile's own directory when
     omitted. A path entry that the scan reads gets no row.
     """
-    scan_root = scan_root or path.parent
-    data = root_table(path, load_json(path))
-    if data is None:
-        return [], {}
-    vcs_keys, inline = _declared_off_registry(path, scan_root)
-
-    raw_packages: list[dict[str, Any]] = []
-    # Pre-compute the names that live in ``packages-dev`` so older lockfiles
-    # without per-entry ``dev: true`` flags can still be attributed in
-    # O(1) per entry rather than O(N) via ``_entry_in_packages_dev``.
-    dev_names_set: set[str] = set()
-    dev_entries = data.get("packages-dev")
-    if isinstance(dev_entries, list):
-        for entry in dev_entries:
-            if isinstance(entry, dict):
-                n = entry.get("name")
-                if isinstance(n, str):
-                    dev_names_set.add(n)
-    total = read = 0
-    for field_name in ("packages", "packages-dev"):
-        section = typed_field(path, data, field_name, list, f'"{field_name}"') or []
-        total += len(section)
-        for entry in section:
-            if isinstance(entry, dict):
-                raw_packages.append(cast("dict[str, Any]", entry))
-            else:
-                record_unexpected_type(path, _PACKAGES_ENTRY)
-
-    license_map: LockfileLicenseMap = {}
+    entries = _read_entries(path, scan_root or path.parent)
+    locked = {entry.key for entry in entries}
+    stand_ins: list[Dependency] = []
     edges: dict[str, set[str]] = {}
-    name_case: dict[str, str] = {}
+    for entry in entries:
+        if entry.origin is None:
+            stand_ins.append(_php_dependency(entry.name, ""))
+        else:
+            edges.setdefault(entry.key, set()).update(entry.requires)
+        for name, version in entry.stands_in.items():
+            if package_key(name) not in locked:
+                stand_ins.append(_php_dependency(name, version))
+                # What requires the name leads to the package in its place.
+                edges.setdefault(package_key(name), set()).add(entry.key)
+
+    declared = prod_root_names | dev_root_names
+    direct = declared | {provider for name in declared - locked for provider in edges.get(name, ())}
+    # The empty name, which no package has, requires all that production does.
+    production = prod_root_names | {entry.key for entry in entries if not entry.dev}
+    reached = compute_direct_ancestors({**edges, "": production}, {"": ""})
+    ancestors = compute_direct_ancestors(
+        edges, {entry.key: entry.name for entry in entries if entry.key in direct}
+    )
+
+    rows: list[Dependency] = []
     seen: set[tuple[str, str]] = set()
-    pending: list[tuple[Dependency, bool]] = []
-
-    for entry in raw_packages:
-        name = typed_field(path, entry, "name", str, _PACKAGES_ENTRY)
-        version = typed_field(path, entry, "version", str, _PACKAGES_ENTRY)
-        if name is None or version is None:
+    for entry in entries:
+        if entry.origin is None or (entry.key, entry.version) in seen:
             continue
-        read += 1
-
-        # Canonicalize the version by stripping the decorative ``v`` prefix
-        # so license-map keys and the pinned-version extractor agree on the
-        # same shape regardless of how the publisher tagged the release.
-        canonical_version = version.lstrip("v")
-        normalized = package_key(name)
-        license_map[(normalized, canonical_version)] = _license_array_to_raw(entry.get("license"))
-        origin = _entry_origin(path, entry, name, scan_root, vcs_keys, inline)
-        if origin is None:
+        seen.add((entry.key, entry.version))
+        is_prod = entry.key in reached
+        if not is_prod and not include_dev:
             continue
-        name_case.setdefault(normalized, name)
-
-        # Edge map (lowercased child names) — drop platform requires;
-        # they're not Packagist packages.
-        require = composer_map(path, entry, "require", _PACKAGES_ENTRY)
-        edges.setdefault(normalized, set()).update(
-            package_key(child) for child in require if not _is_platform_require(child)
-        )
-
-        if (normalized, canonical_version) in seen:
-            continue
-        seen.add((normalized, canonical_version))
-
-        # A ``dev`` flag that is not a boolean is not trusted to move a
-        # package out of the production set.
-        dev_flag = typed_field(path, entry, "dev", bool, _PACKAGES_ENTRY)
-        is_dev = bool(dev_flag) or name in dev_names_set
-        is_direct = normalized in direct_names
-
-        if is_dev and not include_dev:
-            continue
-
-        dep = Dependency(
-            name=name,
-            version_constraint=f"=={canonical_version}",
-            ecosystem=Ecosystem.PHP,
-            group=DependencyGroup.DEV if is_dev else DependencyGroup.PROD,
-            depth=0 if is_direct else 1,
-            origin=origin,
-        )
-        pending.append((dep, is_direct))
-
-    record_unread_entries(path, total, read)
-    if not pending:
-        return [], license_map
-
-    # Direct-ancestor attribution for transitives: BFS from each direct root
-    # through the edge graph, matching the Go / npm / Java patterns.
-    roots = {n: name_case[n] for n in direct_names if n in name_case}
-    ancestors = compute_direct_ancestors(edges, roots)
-
-    out: list[Dependency] = []
-    for dep, is_direct in pending:
-        if is_direct:
-            out.append(dep)
-            continue
-        out.append(
-            Dependency(
-                name=dep.name,
-                version_constraint=dep.version_constraint,
-                ecosystem=dep.ecosystem,
-                group=dep.group,
-                depth=dep.depth,
-                direct_ancestors=ancestors.get(dep.identity, ()),
-                origin=dep.origin,
+        is_direct = entry.key in direct
+        rows.append(
+            replace(
+                _php_dependency(entry.name, entry.version),
+                group=DependencyGroup.PROD if is_prod else DependencyGroup.DEV,
+                depth=0 if is_direct else 1,
+                direct_ancestors=() if is_direct else ancestors.get(entry.key, ()),
+                origin=entry.origin,
             )
         )
-    return out, license_map
+    return rows, stand_ins
 
 
-def extract_composer_lock_licenses(path: Path) -> LockfileLicenseMap:
-    """Parse only the license map from a composer.lock, ignoring graph data.
+def _php_dependency(name: str, version: str) -> Dependency:
+    """A package at a locked version."""
+    return Dependency(name=name, version_constraint=f"=={version}", ecosystem=Ecosystem.PHP)
+
+
+def extract_composer_lock_licenses(path: Path, scan_root: Path) -> LockfileLicenseMap:
+    """The license map of one composer.lock, empty when it cannot be read.
 
     The CLI uses this to pre-populate a lockfile-license cache that the
-    Packagist resolver consults before any HTTP fetch. Returns an empty
-    map on read / parse failure.
+    Packagist resolver consults before any HTTP fetch. An empty license says
+    that the lockfile holds the package without one.
     """
-    data = load_json(path)
-    if not isinstance(data, dict):
-        return {}
-    out: LockfileLicenseMap = {}
-    for field_name in ("packages", "packages-dev"):
-        entries = data.get(field_name)
-        if not isinstance(entries, list):
-            continue
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            name = entry.get("name")
-            version = entry.get("version")
-            if not isinstance(name, str) or not isinstance(version, str):
-                continue
-            out[(package_key(name), version.lstrip("v"))] = _license_array_to_raw(
-                entry.get("license")
-            )
-    return out
+    return {(entry.key, entry.version): entry.license for entry in _read_entries(path, scan_root)}
 
 
 @with_scan_scope
@@ -348,5 +359,5 @@ def read_composer_lock_licenses(
     """The license map of every composer.lock in the project tree, in one."""
     licenses: LockfileLicenseMap = {}
     for lockfile in find_composer_lockfiles(project_path, exclude_paths=exclude_paths):
-        licenses.update(extract_composer_lock_licenses(lockfile))
+        licenses.update(extract_composer_lock_licenses(lockfile, project_path))
     return licenses
