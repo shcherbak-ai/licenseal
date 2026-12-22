@@ -211,7 +211,6 @@ from licenseal.resolvers.rubygems import (
 from licenseal.resolvers.version_selection import (
     concrete_maven_version,
     have_common_version,
-    is_prerelease,
     satisfies,
 )
 
@@ -329,7 +328,8 @@ def _meets(row: Dependency, declared: Dependency) -> bool | None:
     the ecosystem's grammar reads (a branch, a dist-tag, an unresolved
     property), or the row holds no version.
 
-    A prerelease that fails the constraint is not told apart either. Whether
+    None as well for a prerelease that lies inside the bounds of a constraint
+    that does not admit it (``2.1.0-rc.1`` beside ``^2.0``). Whether
     a resolver takes one depends on settings the constraint does not show (a
     minimum stability, a prerelease flag), and a lockfile that holds it is
     the evidence that the resolver did.
@@ -343,7 +343,9 @@ def _meets(row: Dependency, declared: Dependency) -> bool | None:
     if declared.source.endswith("pom.xml"):
         return version == concrete_maven_version(declared.version_constraint)
     verdict = satisfies(row.ecosystem, version, declared.version_constraint)
-    if verdict is False and is_prerelease(row.ecosystem, version):
+    if verdict is False and satisfies(
+        row.ecosystem, version, declared.version_constraint, prereleases=True
+    ):
         return None
     return verdict
 

@@ -27,7 +27,6 @@ from licenseal.discovery import discover_all_dependencies
 from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 from licenseal.resolvers.http import RegistryCache
-from licenseal.resolvers.version_selection import is_prerelease
 from licenseal.transitive import (
     _declaration_for,
     _declarations,
@@ -299,6 +298,33 @@ class TestStaleLockfile:
         assert _shape(rows) == {("shared", "==2.0.0rc1"): (0, "pyproject.toml", False, ())}
         assert missing == []
         assert respx.calls.call_count == 0
+
+    @pytest.mark.parametrize("constraint", ["2.5.0", "^2.0"])
+    @respx.mock
+    def test_locked_prerelease_of_another_version_does_not_cover(self, tmp_path, constraint):
+        # The lockfile is the evidence that a resolver took a prerelease, and
+        # none takes one for a declaration that it lies outside of.
+        manifest = {"license": "MIT", "require": {"acme/shared": constraint}}
+        locked = {"name": "acme/shared", "version": "1.0.0-RC1", "license": ["MIT"]}
+        _write(tmp_path / "composer.json", json.dumps(manifest))
+        _write(tmp_path / "composer.lock", json.dumps({"packages": [locked]}))
+        published = [{"name": "acme/shared", "version": "2.5.0", "license": ["GPL-3.0-only"]}]
+        respx.get("https://repo.packagist.org/p2/acme/shared.json").mock(
+            return_value=httpx.Response(200, json={"packages": {"acme/shared": published}})
+        )
+        _refuse_everything_else()
+
+        result, data = _check_json(tmp_path)
+
+        rows = [(d["resolved_version"], d["license"], d["source"]) for d in data["dependencies"]]
+        assert sorted(rows) == [
+            ("1.0.0-RC1", "MIT", ""),
+            ("2.5.0", "GPL-3.0-only", "composer.json"),
+        ]
+        assert _file_diagnostics(data) == [
+            {"path": "composer.json", "reason": _MISSING, "severity": "gap"}
+        ]
+        assert result.exit_code == 1
 
 
 # ------------------------------- a sub-project lockfile beside an unlocked root
@@ -1173,11 +1199,31 @@ class TestCoverageRule:
         declared = replace(self._declared(constraint, Ecosystem.JAVA), source="app/pom.xml")
         assert _meets(self._locked(locked, Ecosystem.JAVA), declared) is expected
 
-    def test_is_prerelease(self):
-        assert is_prerelease(Ecosystem.PYTHON, "2.0.0rc1") is True
-        assert is_prerelease(Ecosystem.PYTHON, "2.0.0") is False
-        assert is_prerelease(Ecosystem.NPM, "1.0.0-beta.1") is True
-        assert is_prerelease(Ecosystem.NPM, "not a version") is False
+    @pytest.mark.parametrize(
+        ("ecosystem", "locked", "covered", "uncovered"),
+        [
+            (Ecosystem.PYTHON, "2.1rc1", [">=2.0", "^2.0", "<3"], ["==2.5.0", ">=2.2", "<2.0"]),
+            (Ecosystem.NPM, "2.1.0-rc.1", [">=2.0.0", "^2.0", "*"], ["2.5.0", "^3.0", "<1.0"]),
+            (Ecosystem.RUST, "2.1.0-rc.1", ["2.0", ">=2, <3"], ["=2.5.0", "3.0", "~2.0"]),
+            (Ecosystem.RUBY, "2.1.0.rc1", ["~> 2.0", ">= 1"], ["2.5.0", "~> 3.0", "< 2"]),
+            (Ecosystem.HEX, "2.1.0-rc.1", ["~> 2.0", ">= 1.0.0"], ["2.5.0", "~> 3.0", "< 2.0.0"]),
+            (Ecosystem.DOTNET, "2.1.0-rc.1", ["2.0.0", "[2.0,3.0)"], ["[2.5.0]", "3.0.0", "1.*"]),
+            (Ecosystem.PHP, "2.1.0-RC1", ["^2.0", "2.*", ">=2.1"], ["2.5.0", "^3.0", "<1.0"]),
+            # These grammars compare a prerelease like any other version.
+            (Ecosystem.JAVA, "2.1-rc1", ["2.0", "[2.0,2.1]"], ["[2.5]", "3.0", "[1.0,2.0)"]),
+            (Ecosystem.GO, "v2.1.0-rc.1", ["v2.0.0"], ["v2.1.0", "v2.5.0"]),
+        ],
+    )
+    def test_locked_prerelease_covers_what_it_lies_inside(
+        self, ecosystem, locked, covered, uncovered
+    ):
+        row = self._locked(f"=={locked}", ecosystem)
+        for constraint in covered:
+            assert _uncovered_by([row], [self._declared(constraint, ecosystem)]) == []
+        for constraint in uncovered:
+            declared = self._declared(constraint, ecosystem)
+            assert _meets(row, declared) is False
+            assert _uncovered_by([row], [declared]) == [declared]
 
     def test_uncovered_by(self):
         rows = [self._locked("==1.0.0"), self._locked("==1.5.0", depth=1)]

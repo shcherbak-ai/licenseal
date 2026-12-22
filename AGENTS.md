@@ -101,7 +101,7 @@ src/licenseal/
     hex.py                    hex.pm package endpoint (licenses, releases) and release endpoint (requirements); no deps.dev batch
     cran.py                   CRAN `PACKAGES` index, fetched once per scan; license and transitive closure from the local map
     http.py                   Retries, per-host rate limits, the per-scan `RegistryCache` (URL dedup, response trimming), PEP 658 sidecar fetch
-    version_selection.py      Version grammar of every ecosystem: `satisfies`, `select_version`, `is_prerelease`, `concrete_maven_version`
+    version_selection.py      Version grammar of every ecosystem: `satisfies`, `select_version`, `concrete_maven_version`
 ```
 
 The ecosystem pages (`docs/ecosystems/<ecosystem>.md`) are the specification for which dependencies are dev and which are off-registry. Change the page in the same change as the parser.

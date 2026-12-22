@@ -14,7 +14,6 @@ from licenseal.resolvers.version_selection import (
     composer_version,
     have_common_version,
     is_gradle_dynamic_version,
-    is_prerelease,
     parse_nuget_range,
     satisfies,
     select_npm_version,
@@ -786,6 +785,56 @@ class TestSatisfies:
         assert satisfies(ecosystem, later, f"=={version}") is False
 
 
+# What a resolver told to take prereleases finds inside the bounds of a
+# constraint that names none, or another one: the constraint, the prereleases
+# in its bounds, and those outside.
+_PRERELEASES_ADMITTED = [
+    (Ecosystem.PYTHON, ">=1.0,<2", ["1.5rc1", "1.9.dev1"], ["1.0rc1", "2.0rc1"]),
+    (Ecosystem.PYTHON, "^1.5 || ^3.0", ["1.6rc1", "3.1a1"], ["1.5rc1", "2.0rc1"]),
+    # A version that stops early has every version it prefixes, as in npm.
+    (Ecosystem.NPM, "^1.2", ["1.2.0-rc.1", "1.9.0-rc.1"], ["1.1.0-rc.1", "2.0.0-rc.1"]),
+    (Ecosystem.NPM, "1.x", ["1.0.0-rc.1"], ["0.9.0-rc.1", "2.0.0-rc.1"]),
+    (Ecosystem.NPM, ">1", ["2.0.0-rc.1"], ["1.9.0-rc.1"]),
+    (Ecosystem.NPM, "<=1.2", ["1.2.9-rc.1"], ["1.3.0-rc.1"]),
+    (Ecosystem.NPM, "*", ["0.0.0-rc.1", "9.0.0-rc.1"], []),
+    (Ecosystem.NPM, "^1.2.3", ["1.2.4-rc.1"], ["1.2.3-rc.1", "2.0.0-rc.1"]),
+    (Ecosystem.NPM, "<2.0.0", ["2.0.0-rc.1"], ["2.0.1-rc.1"]),
+    (Ecosystem.NPM, ">=1.2.3-rc.5", ["1.2.4-rc.1"], ["1.2.3-rc.1"]),
+    (Ecosystem.RUST, "1.2", ["1.2.1-rc.1"], ["1.2.0-rc.1", "2.0.0-rc.1"]),
+    (Ecosystem.RUBY, "~> 1.2", ["1.3.rc1"], ["1.2.rc1", "2.0.rc1"]),
+    (Ecosystem.HEX, "~> 1.2 or == 3.0.0", ["1.3.0-rc.1"], ["2.0.0-rc.1", "3.0.0-rc.1"]),
+    (Ecosystem.DOTNET, "[1.0,2.0)", ["1.5.0-a", "2.0.0-a"], ["1.0.0-a", "2.0.1-a"]),
+    (Ecosystem.DOTNET, "[1.5]", [], ["1.5.0-a"]),
+    (Ecosystem.DOTNET, "1.*", ["1.0.0-a", "1.5.0-a"], ["2.0.0-a"]),
+    (Ecosystem.DOTNET, "1.0.0-beta.*", ["1.0.0-beta.2"], ["1.0.0-rc.1", "1.0.1-beta.2"]),
+    (Ecosystem.DOTNET, "~> 1.2", ["1.3.0-a"], ["1.2.0-a", "2.0.0-a"]),
+    # Composer's ranges start at the lowest build of the version they name.
+    (Ecosystem.PHP, "^1.2", ["1.2.0-beta1", "1.9.0-dev"], ["1.1.0-RC1", "2.0.0-RC1"]),
+    (Ecosystem.PHP, "^1.2@beta", ["1.5.0-alpha1"], ["2.0.0-beta1"]),
+    (Ecosystem.PHP, "1.5.0", [], ["1.5.0-RC1"]),
+    (Ecosystem.JAVA, "[1.0,2.0)", ["1.5-rc1", "2.0-rc1"], ["1.0-rc1"]),
+    (Ecosystem.GO, "v1.2.0", ["v1.2.1-rc.1"], ["v1.2.0-rc.1"]),
+]
+
+
+class TestPrereleasesAdmitted:
+    @pytest.mark.parametrize(
+        ("ecosystem", "constraint", "inside", "outside"),
+        _PRERELEASES_ADMITTED,
+        ids=[f"{case[0].value}:{case[1]}" for case in _PRERELEASES_ADMITTED],
+    )
+    def test_bounds_alone_decide(self, ecosystem, constraint, inside, outside):
+        for version in inside:
+            assert satisfies(ecosystem, version, constraint, prereleases=True) is True, version
+        for version in outside:
+            assert satisfies(ecosystem, version, constraint, prereleases=True) is False, version
+
+    @pytest.mark.parametrize(("ecosystem", "version", "constraint", "expected"), list(_cases()))
+    def test_nothing_admitted_without_it_is_lost(self, ecosystem, version, constraint, expected):
+        admitted = satisfies(ecosystem, version, constraint, prereleases=True)
+        assert admitted is expected or (expected is False and admitted is True)
+
+
 _SEMVER_PUBLISHED = ["1.9.0", "2.0.0-rc.1", "2.0.0-rc.2", "2.0.0", "2.1.0"]
 _DOTTED_PUBLISHED = ["1.9.0", "2.0.0.rc1", "2.0.0.rc2", "2.0.0", "2.1.0"]
 _MAVEN_PUBLISHED = ["1.9.0", "2.0.0-rc1", "2.0.0-rc2", "2.0.0", "2.1.0"]
@@ -1008,7 +1057,6 @@ class TestOversizedNumber:
         _, constraint, _ = next(case for case in _TABLES[ecosystem] if case[2])
         published = next(case[0] for case in _TABLES[ecosystem] if case[2])
         assert satisfies(ecosystem, version, constraint) is None
-        assert is_prerelease(ecosystem, version) is False
         # The selection passes over it, wherever it stands.
         assert select_version(ecosystem, constraint, [version, published, version]) == published
         assert select_version(ecosystem, "", [version]) is None
@@ -1076,7 +1124,6 @@ class TestTimeGrowsWithTheLength:
         # readers return, with one answer.
         picked = published if satisfies(ecosystem, published, text) else None
         assert select_version(ecosystem, text, [published]) == picked
-        assert is_prerelease(ecosystem, text) is False
 
 
 class TestConstraintOfManyWords:

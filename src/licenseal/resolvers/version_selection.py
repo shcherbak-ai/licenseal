@@ -2,10 +2,9 @@
 
 Two layers. The first reads constraints: :func:`satisfies` tells whether a
 version meets a constraint the way the constraint's own ecosystem reads both,
-for all ten ecosystems, and :func:`is_prerelease` whether a version is a
-prerelease. The second picks versions: :func:`select_version` returns the
-published version a constraint resolves to, and the per-registry helpers
-above it (PyPI, npm) do the same against the response shapes those
+for all ten ecosystems. The second picks versions: :func:`select_version`
+returns the published version a constraint resolves to, and the per-registry
+helpers above it (PyPI, npm) do the same against the response shapes those
 registries serve.
 """
 
@@ -118,13 +117,17 @@ def _semver_floor(major: int, minor: int, patch: int) -> SemVer:
     return SemVer(major=major, minor=minor, patch=patch, prerelease=("0",))
 
 
-def _semver_bounds(comparator: str) -> list[_SemverBound] | None:
+def _semver_bounds(comparator: str, *, from_prerelease: bool = False) -> list[_SemverBound] | None:
     """Read one npm or Cargo comparator as the plain comparisons it stands for.
 
     ``^``, ``~``, and a version that stops early each stand for a lower bound
     and for the release that ends them, whose prereleases are outside too:
     ``^1.2.3`` is ``>=1.2.3 <2.0.0-0``, ``1.2`` is ``>=1.2.0 <1.3.0-0``,
     ``>1.2`` is ``>=1.3.0``. None when the text is not a comparator.
+
+    With ``from_prerelease`` a version that stops early covers the
+    prereleases of the first release it prefixes as well: ``1.2`` is
+    ``>=1.2.0-0 <1.3.0-0``.
     """
     match = _SEMVER_COMPARATOR_RE.fullmatch(comparator)
     if match is None or _has_oversized_number(comparator):
@@ -145,6 +148,8 @@ def _semver_bounds(comparator: str) -> list[_SemverBound] | None:
     except ValueError:
         # A prerelease identifier that is empty or a number with a leading zero.
         return None
+    if from_prerelease and stated < 3:
+        low = _semver_floor(major, minor, patch)
     if not stated:
         # ``*`` is every release; no other operator takes it.
         return [(">=", low)] if op in ("=", ">=") else None
@@ -167,30 +172,35 @@ def _semver_bounds(comparator: str) -> list[_SemverBound] | None:
         return [(op, _semver_floor(major, minor, patch))]
     bump = bumps[stated - 1]
     if op == ">":
-        return [(">=", SemVer(major=bump[0], minor=bump[1], patch=bump[2]))]
+        first = SemVer(major=bump[0], minor=bump[1], patch=bump[2])
+        return [(">=", _semver_floor(*bump) if from_prerelease else first)]
     upper = ("<", _semver_floor(*bump))
     return [(">=", low), upper] if op == "=" else [upper]
 
 
-def _in_semver_set(version: SemVer, bounds: list[_SemverBound]) -> bool:
+def _in_semver_set(version: SemVer, bounds: list[_SemverBound], *, prereleases: bool) -> bool:
     """Whether a version is in a comparator set, as node-semver and Cargo read one.
 
-    Every comparator holds by precedence. A prerelease is in the set only
-    when a comparator on its own ``major.minor.patch`` names a prerelease.
+    Every comparator holds by precedence. Unless ``prereleases`` are admitted,
+    a prerelease is in the set only when a comparator on its own
+    ``major.minor.patch`` names a prerelease.
     """
     if not all(_COMPARISONS[op](version, bound) for op, bound in bounds):
         return False
-    return not version.prerelease or any(
-        bound.prerelease and bound.truncate() == version.truncate() for _, bound in bounds
+    return (
+        prereleases
+        or not version.prerelease
+        or any(bound.prerelease and bound.truncate() == version.truncate() for _, bound in bounds)
     )
 
 
-def _npm_range(spec: str) -> Callable[[SemVer], bool] | None:
+def _npm_range(spec: str, *, prereleases: bool = False) -> Callable[[SemVer], bool] | None:
     """Parse an npm range into a predicate, or None when it is not one.
 
     Comparator sets are joined by ``||``, the comparators of a set by a
     space; ``A - B`` is the set ``>=A <=B``. The predicate takes a version
-    without build metadata.
+    without build metadata. ``prereleases`` is node-semver's
+    ``includePrerelease``.
     """
     spec = _NPM_OPERATOR_SPACE_RE.sub(r"\1", spec)
     spec = _NPM_RUN_OF_WHITESPACE_RE.sub(" ", spec)
@@ -200,12 +210,16 @@ def _npm_range(spec: str) -> Callable[[SemVer], bool] | None:
         bounds: list[_SemverBound] = []
         for comparator in [f">={low}", f"<={high}"] if hyphen else low.split(" "):
             match = _NPM_COMPARATOR_RE.fullmatch(comparator)
-            read = _semver_bounds("".join(match.groups(""))) if match else None
+            if match is None:
+                return None
+            read = _semver_bounds("".join(match.groups("")), from_prerelease=prereleases)
             if read is None:
                 return None
             bounds.extend(read)
         sets.append(bounds)
-    return lambda version: any(_in_semver_set(version, bounds) for bounds in sets)
+    return lambda version: any(
+        _in_semver_set(version, bounds, prereleases=prereleases) for bounds in sets
+    )
 
 
 def select_npm_version(version_constraint: str, published_versions: list[str]) -> str | None:
@@ -259,6 +273,8 @@ def resolve_npm_spec(package_data: dict, version_constraint: str) -> str:
 # would consider it: when the constraint itself names a prerelease (PEP 440,
 # npm, Cargo, RubyGems, Hex, NuGet), or reaches down to its stability
 # (Composer). Maven ranges and Go and R requirements are plain comparisons.
+# A matcher built with ``prereleases`` leaves that rule out: a prerelease
+# satisfies the constraint when it lies inside its bounds.
 
 _Matcher = Callable[[Any], bool]
 
@@ -282,11 +298,18 @@ class _Grammar:
     it is not a version of this ecosystem. ``prerelease`` tells whether such a
     value is a prerelease. ``matcher`` parses a non-empty constraint into a
     predicate over parsed versions, or None when the grammar does not read it.
+    Its second argument tells whether every prerelease inside the bounds of
+    the constraint is admitted.
     """
 
     version: Callable[[str], Any | None]
     prerelease: Callable[[Any], bool]
-    matcher: Callable[[str], _Matcher | None]
+    matcher: Callable[[str, bool], _Matcher | None]
+
+
+def _plain(matcher: Callable[[str], _Matcher | None]) -> Callable[[str, bool], _Matcher | None]:
+    """The matcher of a grammar that compares a prerelease like any other version."""
+    return lambda constraint, _prereleases: matcher(constraint)
 
 
 def _compare(op: str, bound: Any) -> _Matcher:
@@ -366,12 +389,12 @@ def _python_specifiers(constraint: str) -> list[SpecifierSet] | None:
     return specifiers
 
 
-def _python_matcher(constraint: str) -> _Matcher | None:
+def _python_matcher(constraint: str, prereleases: bool) -> _Matcher | None:
     specifiers = _python_specifiers(constraint)
     if specifiers is None:
         return None
     return lambda version: any(
-        specifier.contains(version, prereleases=bool(specifier.prereleases))
+        specifier.contains(version, prereleases=prereleases or bool(specifier.prereleases))
         for specifier in specifiers
     )
 
@@ -397,18 +420,18 @@ def _npm_version(text: str) -> SemVer | None:
     return _semver(text.removeprefix("v"))
 
 
-def _npm_matcher(constraint: str) -> _Matcher | None:
+def _npm_matcher(constraint: str, prereleases: bool) -> _Matcher | None:
     spec = constraint.strip()
     if spec.startswith(_UNSUPPORTED_NPM_PREFIXES):
         return None
     # ``==1.2.3`` is how a lockfile entry is written here: an exact version.
-    return _npm_range(spec.removeprefix("=="))
+    return _npm_range(spec.removeprefix("=="), prereleases=prereleases)
 
 
 _CARGO_BARE_VERSION_RE = re.compile(r"\d+(?:\.\d+){0,2}(?:[-+].*)?")
 
 
-def _cargo_matcher(constraint: str) -> _Matcher | None:
+def _cargo_matcher(constraint: str, prereleases: bool) -> _Matcher | None:
     """Cargo requirements: comma-separated comparators, a bare version is a caret."""
     spec = constraint.strip()
     # ``==1.2.3`` is how a lockfile entry is written here: Cargo's ``=``, where
@@ -424,7 +447,7 @@ def _cargo_matcher(constraint: str) -> _Matcher | None:
         if read is None:
             return None
         bounds.extend(read)
-    return lambda version: _in_semver_set(version, bounds)
+    return lambda version: _in_semver_set(version, bounds, prereleases=prereleases)
 
 
 _HEX_COMPARATOR_RE = re.compile(
@@ -432,9 +455,9 @@ _HEX_COMPARATOR_RE = re.compile(
 )
 
 
-def _hex_matcher(constraint: str) -> _Matcher | None:
+def _hex_matcher(constraint: str, prereleases: bool) -> _Matcher | None:
     """Elixir requirements: comparators joined by ``and`` / ``or``; bare means ``==``."""
-    names_prerelease = False
+    names_prerelease = prereleases
     alternatives: list[list[_Matcher]] = []
     for alternative in " ".join(constraint.split()).split(" or "):
         tests: list[_Matcher] = []
@@ -551,9 +574,9 @@ def _gem_pessimistic(segments: _GemSegments) -> _Matcher:
     return lambda version: version >= bound and _gem_release(version) < upper
 
 
-def _gem_matcher(constraint: str) -> _Matcher | None:
+def _gem_matcher(constraint: str, prereleases: bool) -> _Matcher | None:
     """``Gem::Requirement``: comma-separated, a bare version means ``=``."""
-    names_prerelease = False
+    names_prerelease = prereleases
     tests: list[_Matcher] = []
     for raw in constraint.split(","):
         match = _GEM_REQUIREMENT_RE.fullmatch(raw.strip())
@@ -714,9 +737,9 @@ def _composer_hyphen(low: str, high: str) -> _ComposerAtom | None:
     return [_compare(">=", lower.edge), ceiling], named
 
 
-def _composer_matcher(constraint: str) -> _Matcher | None:
+def _composer_matcher(constraint: str, prereleases: bool) -> _Matcher | None:
     """Composer constraints: space or comma is AND, ``|`` / ``||`` is OR."""
-    floor = _COMPOSER_STABLE
+    floor = _COMPOSER_STABILITY["dev"] if prereleases else _COMPOSER_STABLE
     alternatives: list[list[_Matcher]] = []
     for alternative in re.split(r"\|\|?", constraint):
         words = _COMPOSER_OPERATOR_SPACE_RE.sub(r"\1", alternative.replace(",", " ")).split()
@@ -825,16 +848,16 @@ class NugetRange:
     floating: bool = False
 
 
-def _nuget_bounded(bounds: list[tuple[str, _NugetVersion]]) -> _Matcher:
-    """Predicate for a set of bounds; a prerelease needs a bound that names one."""
-    names_prerelease = any(_nuget_is_prerelease(bound) for _, bound in bounds)
+def _nuget_bounded(bounds: list[tuple[str, _NugetVersion]], prereleases: bool) -> _Matcher:
+    """Predicate for a set of bounds: a prerelease needs one of them to name one."""
+    names_prerelease = prereleases or any(_nuget_is_prerelease(bound) for _, bound in bounds)
     return lambda version: (
         (names_prerelease or not _nuget_is_prerelease(version))
         and all(_COMPARISONS[op](version, bound) for op, bound in bounds)
     )
 
 
-def _paket_range(spec: str) -> NugetRange | None:
+def _paket_range(spec: str, prereleases: bool) -> NugetRange | None:
     """Parse a Paket requirement: comparisons that all hold, then the prereleases it takes.
 
     ``~> 1.2``, ``>= 1.2 < 2``, ``>= 3 beta rc``, ``>= 3 prerelease``. A ``!``
@@ -865,7 +888,11 @@ def _paket_range(spec: str) -> NugetRange | None:
         bounds.append((op, bound))
     if not bounds:
         return None
-    every = "prerelease" in labels or any(_nuget_is_prerelease(bound) for _, bound in bounds)
+    every = (
+        prereleases
+        or "prerelease" in labels
+        or any(_nuget_is_prerelease(bound) for _, bound in bounds)
+    )
 
     def matches(version: _NugetVersion) -> bool:
         # ``beta`` takes ``beta``, ``beta2`` and ``beta.2``.
@@ -879,11 +906,12 @@ def _paket_range(spec: str) -> NugetRange | None:
     return NugetRange(matches=matches, floating=True)
 
 
-def parse_nuget_range(constraint: str) -> NugetRange | None:
+def parse_nuget_range(constraint: str, *, prereleases: bool = False) -> NugetRange | None:
     """Parse a NuGet range, or a Paket requirement.
 
     A NuGet range is a bare minimum, interval notation, or a floating
     version; :func:`_paket_range` reads what Paket writes with an operator.
+    With ``prereleases`` the range matches every prerelease inside its bounds.
     """
     spec = constraint.strip()
     if spec.startswith("="):
@@ -903,6 +931,7 @@ def parse_nuget_range(constraint: str) -> NugetRange | None:
                 v[: len(prefix)] == prefix
                 and (
                     not _nuget_is_prerelease(v)
+                    or (label is None and prereleases)
                     or (label is not None and _nuget_label(v).startswith(label.lower()))
                 )
             ),
@@ -912,9 +941,10 @@ def parse_nuget_range(constraint: str) -> NugetRange | None:
         # A bare version is an inclusive minimum, and the version restored.
         bare = _nuget_parse(spec)
         if bare is None:
-            return _paket_range(spec)
+            return _paket_range(spec, prereleases)
         minimum, spelling = bare
-        return NugetRange(matches=_nuget_bounded([(">=", minimum)]), minimum=spelling, exact=True)
+        matches = _nuget_bounded([(">=", minimum)], prereleases)
+        return NugetRange(matches=matches, minimum=spelling, exact=True)
     opening, closing = spec[0], spec[-1]
     ends = [end.strip() for end in spec[1:-1].split(",")]
     if len(ends) == 1:
@@ -922,7 +952,8 @@ def parse_nuget_range(constraint: str) -> NugetRange | None:
         only = _nuget_parse(ends[0])
         if only is None or (opening, closing) != ("[", "]"):
             return None
-        return NugetRange(matches=_nuget_bounded([("==", only[0])]), minimum=only[1], exact=True)
+        matches = _nuget_bounded([("==", only[0])], prereleases)
+        return NugetRange(matches=matches, minimum=only[1], exact=True)
     if len(ends) > 2:
         return None
     low, high = ends
@@ -947,11 +978,12 @@ def parse_nuget_range(constraint: str) -> NugetRange | None:
         and opening == "["
         and all(_COMPARISONS[op](bounds[0][1], bound) for op, bound in bounds)
     )
-    return NugetRange(matches=_nuget_bounded(bounds), minimum=spellings[low] if inclusive else "")
+    matches = _nuget_bounded(bounds, prereleases)
+    return NugetRange(matches=matches, minimum=spellings[low] if inclusive else "")
 
 
-def _nuget_matcher(constraint: str) -> _Matcher | None:
-    parsed = parse_nuget_range(constraint)
+def _nuget_matcher(constraint: str, prereleases: bool) -> _Matcher | None:
+    parsed = parse_nuget_range(constraint, prereleases=prereleases)
     return None if parsed is None else parsed.matches
 
 
@@ -1216,17 +1248,19 @@ _GRAMMARS: dict[Ecosystem, _Grammar] = {
     Ecosystem.PYTHON: _Grammar(_python_version, _python_is_prerelease, _python_matcher),
     Ecosystem.NPM: _Grammar(_npm_version, _semver_is_prerelease, _npm_matcher),
     Ecosystem.RUST: _Grammar(_semver, _semver_is_prerelease, _cargo_matcher),
-    Ecosystem.GO: _Grammar(_go_version, _semver_is_prerelease, _go_matcher),
-    Ecosystem.JAVA: _Grammar(_maven_version, _maven_is_prerelease, _maven_matcher),
+    Ecosystem.GO: _Grammar(_go_version, _semver_is_prerelease, _plain(_go_matcher)),
+    Ecosystem.JAVA: _Grammar(_maven_version, _maven_is_prerelease, _plain(_maven_matcher)),
     Ecosystem.DOTNET: _Grammar(_nuget_version, _nuget_is_prerelease, _nuget_matcher),
     Ecosystem.PHP: _Grammar(composer_version, _composer_is_prerelease, _composer_matcher),
     Ecosystem.RUBY: _Grammar(_gem_version, _gem_is_prerelease, _gem_matcher),
     Ecosystem.HEX: _Grammar(_semver, _semver_is_prerelease, _hex_matcher),
-    Ecosystem.R: _Grammar(_r_version, _never_prerelease, _r_matcher),
+    Ecosystem.R: _Grammar(_r_version, _never_prerelease, _plain(_r_matcher)),
 }
 
 
-def satisfies(ecosystem: Ecosystem, version: str, constraint: str) -> bool | None:
+def satisfies(
+    ecosystem: Ecosystem, version: str, constraint: str, *, prereleases: bool = False
+) -> bool | None:
     """Whether ``version`` satisfies ``constraint``, as ``ecosystem`` reads both.
 
     ``constraint`` is written the way the ecosystem's manifests write it
@@ -1248,6 +1282,10 @@ def satisfies(ecosystem: Ecosystem, version: str, constraint: str) -> bool | Non
     requirements, are plain comparisons, so ``[1.0,2.0)`` holds ``2.0-rc1``.
     Build metadata never changes the answer.
 
+    With ``prereleases`` a prerelease satisfies every constraint whose bounds
+    it lies in, as it does for a resolver that is told to take them:
+    ``2.1.0-rc.1`` satisfies ``^2.0``, and ``1.0.0-rc.1`` does not.
+
     A bare version means what the ecosystem means by it: exactly that version
     (Python, npm, RubyGems, Hex, Composer), a caret range (Cargo), or a
     minimum (NuGet, Maven and Gradle, Go).
@@ -1256,7 +1294,7 @@ def satisfies(ecosystem: Ecosystem, version: str, constraint: str) -> bool | Non
         return True
     grammar = _GRAMMARS[ecosystem]
     parsed = grammar.version(version)
-    matcher = grammar.matcher(constraint)
+    matcher = grammar.matcher(constraint, prereleases)
     if parsed is None or matcher is None:
         return None
     return matcher(parsed)
@@ -1277,7 +1315,7 @@ def have_common_version(ecosystem: Ecosystem, one: str, other: str) -> bool:
     that they overlap (``<3`` and ``<4``).
     """
     grammar = _GRAMMARS[ecosystem]
-    matchers = [grammar.matcher(constraint) for constraint in (one, other) if constraint.strip()]
+    matchers = [grammar.matcher(text, False) for text in (one, other) if text.strip()]
     named = itertools.islice(_NAMED_VERSION_RE.finditer(f"{one} {other}"), _MOST_NAMED_VERSIONS)
     versions = [grammar.version(match.group()) for match in named] or [grammar.version("1.0")]
     return any(
@@ -1285,19 +1323,6 @@ def have_common_version(ecosystem: Ecosystem, one: str, other: str) -> bool:
         and all(matcher is not None and matcher(version) for matcher in matchers)
         for version in versions
     )
-
-
-def is_prerelease(ecosystem: Ecosystem, version: str) -> bool:
-    """Whether ``version`` is a prerelease, as ``ecosystem`` reads versions.
-
-    False for a release, and for text that is not a version of that
-    ecosystem. A caller that got ``False`` from :func:`satisfies` uses this
-    to tell a version outside the range from one a resolver may or may not
-    take, depending on settings the constraint does not show.
-    """
-    grammar = _GRAMMARS[ecosystem]
-    parsed = grammar.version(version)
-    return parsed is not None and grammar.prerelease(parsed)
 
 
 def select_version(
@@ -1324,7 +1349,7 @@ def select_version(
     not versions are passed over.
     """
     grammar = _GRAMMARS[ecosystem]
-    matcher = grammar.matcher(constraint) if constraint.strip() else (lambda _version: True)
+    matcher = grammar.matcher(constraint, False) if constraint.strip() else (lambda _version: True)
     if matcher is None or _has_too_many_words(constraint):
         return None
     candidates: list[tuple[bool, Any, str]] = []
