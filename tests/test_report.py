@@ -1376,6 +1376,36 @@ class TestRenderMarkdown:
             "https://github.com/example/p/blob/HEAD/LICENSE" in step for step in a["next_steps"]
         )
 
+    @pytest.mark.parametrize(
+        "url", ["https://[", "https://[::1/x", "https://\u2100.example.test/x"]
+    )
+    def test_actionability_skips_a_url_that_cannot_be_read(self, url):
+        # Registry text with a bad IPv6 host, or with a host whose normalized
+        # form holds a slash: ``urlsplit`` raises for both.
+        report = AnalysisReport(
+            project_license="MIT",
+            results=[
+                _make_result(
+                    name,
+                    "UNKNOWN",
+                    RiskLevel.UNKNOWN,
+                    CompatibilityVerdict.UNKNOWN,
+                    repository_url=url,
+                    homepage_url=homepage,
+                )
+                for name, homepage in (("a", url), ("b", "https://example.test/b"))
+            ],
+        )
+        neither, homepage_only = json.loads(render_json(report))["dependencies"]
+        # The fields hold what the registry said; no link is made of it.
+        assert neither["repository_url"] == neither["homepage_url"] == url
+        assert neither["actionability"]["investigate_url"] == "https://pypi.org/project/a/"
+        assert url not in str(neither["actionability"]["next_steps"])
+        assert homepage_only["actionability"]["investigate_url"] == "https://example.test/b"
+        assert homepage_only["actionability"]["next_steps"][0] == (
+            "Inspect LICENSE file at https://example.test/b"
+        )
+
     def test_actionability_falls_through_to_homepage(self):
         # Unknown verdict with no license_url, no repo_url → homepage_url.
         report = AnalysisReport(
@@ -1781,6 +1811,13 @@ class TestPickUrlLeaf:
     def test_empty_input_returns_empty(self):
         assert _pick_url_leaf("") == ""
         assert _pick_url_leaf("   ") == ""
+
+    @pytest.mark.parametrize("depth", [51, 100_000])
+    def test_license_nested_too_deeply_gets_no_link(self, depth):
+        # Text of a registry: it can hold any number of brackets, balanced or not.
+        assert _license_url("(" * depth + "MIT" + ")" * depth) == ""
+        assert _license_url("(" * depth + "MIT") == ""
+        assert _license_url("(" * 50 + "MIT" + ")" * 50) == "https://spdx.org/licenses/MIT.html"
 
 
 class TestPickFromParts:

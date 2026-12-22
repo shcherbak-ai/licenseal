@@ -8,7 +8,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path, PurePath
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import SplitResult, quote, urlsplit
 
 from rich.console import Console
 from rich.markup import escape as _escape_markup
@@ -21,6 +21,7 @@ from licenseal.analysis.risk import (
     _split_top_level,
     _strip_outer_parens,
     classify_risk,
+    nests_too_deep,
 )
 from licenseal.models import (
     AnalysisReport,
@@ -119,12 +120,15 @@ def _license_url(license_id: str) -> str:
     to a single representative leaf: for ``OR`` the lowest-risk (most
     permissive) component, for ``AND`` the highest-risk (most restrictive),
     for ``WITH`` the base license. Agents that need the full expression can
-    re-parse ``license_raw``.
+    re-parse ``license_raw``. An expression nested deeper than the license
+    check reads gets no link.
     """
     direct = _spdx_canonical_url(license_id)
     if direct:
         return direct
     if not license_id or (" " not in license_id and "(" not in license_id):
+        return ""
+    if nests_too_deep(license_id):
         return ""
     leaf = _pick_url_leaf(license_id)
     return _spdx_canonical_url(leaf)
@@ -153,7 +157,8 @@ def _pick_url_leaf(expr: str) -> str:
 
     Mirrors ``classify_risk``'s expression parser: strip outer parens, then
     split on the lowest-precedence operator (OR), then AND, then WITH.
-    Returns "" only when no component resolves to a known SPDX ID.
+    Returns "" only when no component resolves to a known SPDX ID. It recurses
+    into parentheses, whose depth the caller bounds.
     """
     expr = expr.strip()
     if not expr:
@@ -270,6 +275,18 @@ def _package_url(result: CompatibilityResult) -> str:
     return f"https://www.npmjs.com/package/{name}"
 
 
+def _split_url(url: str) -> SplitResult | None:
+    """The parts of ``url``, or None when it cannot be read as a URL.
+
+    A repository or homepage URL is text from a registry: ``urlsplit`` raises
+    on a malformed IPv6 host, for example.
+    """
+    try:
+        return urlsplit(url)
+    except ValueError:
+        return None
+
+
 def _license_file_hint_url(repository_url: str) -> str:
     """Heuristic URL where the dep's LICENSE file likely lives.
 
@@ -286,13 +303,13 @@ def _license_file_hint_url(repository_url: str) -> str:
     others use a flat ``HEAD`` slot), so callers don't need to know whether
     the branch is ``main`` or ``master``. Self-hosted GitLab / Gitea /
     Forgejo / BitBucket Server instances aren't matched — their hostnames
-    are unknown to us — and fall back to the bare URL. Empty repository
-    URL yields empty.
+    are unknown to us — and fall back to the bare URL. A repository URL that
+    is empty or cannot be read yields empty.
     """
-    if not repository_url:
-        return ""
     stripped = repository_url.rstrip("/")
-    parsed = urlsplit(stripped)
+    parsed = _split_url(stripped)
+    if parsed is None:
+        return ""
     host = (parsed.hostname or "").lower()
     if parsed.scheme not in {"http", "https"}:
         return stripped
@@ -321,13 +338,17 @@ def _actionability(
     flagged deps emits ``investigate_url`` (the best single URL for an agent,
     falling through license → repo → homepage → package) plus
     ``next_steps``, a verdict-aware action list that only mentions URLs that
-    are actually populated. When a repository URL is present, the relevant
-    next_step embeds a license-file hint URL (see
+    are actually populated and can be read as URLs. When a repository URL is
+    present, the relevant next_step embeds a license-file hint URL (see
     :func:`_license_file_hint_url`) so the agent has a concrete starting
     point rather than the repo root.
     """
     if result.verdict == CompatibilityVerdict.COMPATIBLE:
         return None
+    if _split_url(repository_url) is None:
+        repository_url = ""
+    if _split_url(homepage_url) is None:
+        homepage_url = ""
     investigate_url = license_url or repository_url or homepage_url or package_url
     steps: list[str] = []
     verdict = result.verdict
