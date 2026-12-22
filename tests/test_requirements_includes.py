@@ -18,6 +18,7 @@ import respx
 
 from licenseal.discovery import discover_all_dependencies
 from licenseal.discovery._read import ReadDiagnostic, collect_read_diagnostics
+from licenseal.discovery.python import requirements
 from licenseal.discovery.python.requirements import discover_requirements_dependencies
 from licenseal.models import Dependency, DependencyGroup
 from tests._helpers import (
@@ -172,6 +173,67 @@ class TestFollowed:
 
         assert _rows(deps) == {("flask", "==3.0.0", PROD, f"chain/{length}.txt")}
         assert diags == []
+
+
+class TestFilesThatIncludeEachOther:
+    """A few characters name a file, however often: each one is looked for and read once."""
+
+    @pytest.mark.parametrize(
+        ("name", "include"),
+        [
+            ("requirements-{}.txt", "-r requirements-{}.txt"),
+            ("requirements-{}.txt", "-r ./requirements-{}.txt"),
+            ("part{}/requirements.txt", "-r ../part{}/requirements.txt"),
+            ("a/{}/requirements.txt", "-r ../../a/{}/requirements.txt"),
+        ],
+    )
+    def test_every_file_includes_all(self, tmp_path: Path, monkeypatch, name, include):
+        count = 40
+        includes = "".join(f"{include.format(index)}\n" for index in range(count))
+        for index in range(count):
+            _write(tmp_path / name.format(index), f"{includes}alpha-{index}\n")
+        # The same files again, by another manifest and for the other group.
+        named = ", ".join(name.format(index) for index in range(count))
+        _write(
+            tmp_path / "setup.cfg",
+            f"[options]\ninstall_requires = file: {named}\n"
+            f"[options.extras_require]\ntest = file: {named}\n",
+        )
+        _write(
+            tmp_path / "pyproject.toml",
+            "[tool.setuptools.dynamic]\n"
+            f"dependencies = {{ file = {[name.format(index) for index in range(count)]} }}\n",
+        )
+        looked_for, parsed = [], []
+        followed_inside, decode_text = requirements.followed_inside, requirements.decode_text
+
+        def counted_followed_inside(path, root):
+            looked_for.append(path)
+            return followed_inside(path, root)
+
+        def counted_decode_text(path):
+            parsed.append(path)
+            return decode_text(path)
+
+        monkeypatch.setattr(requirements, "followed_inside", counted_followed_inside)
+        monkeypatch.setattr(requirements, "decode_text", counted_decode_text)
+
+        deps, diags = _discover(tmp_path)
+
+        assert _rows(deps) == {
+            (f"alpha-{index}", "", PROD, name.format(index)) for index in range(count)
+        }
+        assert diags == []
+        assert len(looked_for) == count
+        assert len(parsed) == count
+
+    def test_unfollowed_include_is_a_gap_on_every_file_that_names_it(self, tmp_path: Path):
+        manifests = {
+            _write(tmp_path / f"{name}-requirements.txt", "-r gone.txt\n") for name in "ab"
+        }
+        _, diags = _discover(tmp_path)
+        why = _unfollowed("gone.txt", "is not a file")
+        assert _gaps(diags) == {(manifest, why) for manifest in manifests}
 
 
 class TestRequirementLinesOfAFile:

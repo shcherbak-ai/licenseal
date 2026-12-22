@@ -113,7 +113,7 @@ def _setuptools_dynamic_deps(
 
     def read(names: list[str], group: DependencyGroup) -> list[list[Dependency]]:
         """The dependencies of the files called ``names``."""
-        return [files.referenced(filepath, name, group) for name in names]
+        return list(chain(*(files.referenced(filepath, name, group) for name in names)))
 
     main = _dynamic_files(filepath, dynamic, "dependencies", f"{section}.dependencies")
     return read(main, DependencyGroup.PROD), {
@@ -592,6 +592,7 @@ def discover_pyproject_dependencies(
     project_path: Path,
     *,
     exclude_paths: frozenset[Path] = frozenset(),
+    files: RequirementsFiles | None = None,
 ) -> tuple[list[Dependency], int]:
     """Discover dependencies from every pyproject.toml in the project tree.
 
@@ -611,6 +612,7 @@ def discover_pyproject_dependencies(
 
     Returns ``(deps, filtered_count)`` where ``filtered_count`` is the number
     of deps removed because their name matched a workspace-local package.
+    ``files`` holds the requirements files the scan has read so far.
     """
     pyprojects = walk_project_files(project_path, "pyproject.toml", exclude_paths=exclude_paths)
     if not pyprojects:
@@ -626,7 +628,7 @@ def discover_pyproject_dependencies(
         if (workspace := _uv_workspace(pj, data, project_path)) is not None
     }
 
-    files = RequirementsFiles(project_path)
+    files = files or RequirementsFiles(project_path)
     kept: list[Dependency] = []
     filtered = 0
     for pj, data in parsed:

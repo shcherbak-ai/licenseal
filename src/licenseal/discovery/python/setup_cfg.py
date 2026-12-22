@@ -142,7 +142,7 @@ def _option_deps(
     """The dependencies one option value declares, read as setuptools reads it.
 
     ``requirement`` reads one requirement, and ``files`` a file that holds
-    some. The result is one list, or one for each file.
+    some. The result is one list, or one for each file read.
 
     A value that starts with ``file:`` names the files that hold the
     requirements, separated by commas, on one line or several, and relative
@@ -156,7 +156,8 @@ def _option_deps(
     value = value.strip()
     if value.startswith(_FILE_DIRECTIVE) and not value.startswith("file://"):
         names = [name.strip() for name in value[len(_FILE_DIRECTIVE) :].split(",")]
-        return [files.referenced(setup_cfg, name, group) for name in names if name]
+        named = [files.referenced(setup_cfg, name, group) for name in names if name]
+        return list(chain(*named))
     if "\n" not in value and parse_requirement(value) is None:
         value = value.replace(";", "\n")
     found = [requirement(line, group) for line in requirement_lines(value)]
@@ -167,14 +168,16 @@ def discover_setup_cfg_dependencies(
     project_path: Path,
     *,
     exclude_paths: frozenset[Path] = frozenset(),
+    files: RequirementsFiles | None = None,
 ) -> list[Dependency]:
     """Discover dependencies from every setup.cfg in the project tree.
 
     Walks recursively (mirroring the other Python manifest walkers) so a
     nested legacy package's ``setup.cfg`` is covered. Each emitted dep carries
-    the project-relative path of its declaring file in ``source``.
+    the project-relative path of its declaring file in ``source``. ``files``
+    holds the requirements files the scan has read so far.
     """
-    files = RequirementsFiles(project_path)
+    files = files or RequirementsFiles(project_path)
     deps: list[Dependency] = []
     for setup_cfg in walk_project_files(project_path, "setup.cfg", exclude_paths=exclude_paths):
         # Paths come from os.walk rooted at project_path, so relative_to is safe.

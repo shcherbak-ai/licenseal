@@ -47,7 +47,10 @@ from licenseal.discovery.python.pyproject import (
     detect_project_license_pyproject,
     discover_pyproject_dependencies,
 )
-from licenseal.discovery.python.requirements import discover_requirements_dependencies
+from licenseal.discovery.python.requirements import (
+    RequirementsFiles,
+    discover_requirements_dependencies,
+)
 from licenseal.discovery.python.setup_cfg import (
     detect_project_license_setup_cfg,
     discover_setup_cfg_dependencies,
@@ -231,12 +234,17 @@ def _discover_all_dependencies(
     deps: list[Dependency] = []
 
     # Python sources
+    files = RequirementsFiles(project_path)
     py_deps, py_filtered = discover_pyproject_dependencies(
-        project_path, exclude_paths=exclude_paths
+        project_path, exclude_paths=exclude_paths, files=files
     )
     deps.extend(py_deps)
-    deps.extend(discover_requirements_dependencies(project_path, exclude_paths=exclude_paths))
-    deps.extend(discover_setup_cfg_dependencies(project_path, exclude_paths=exclude_paths))
+    deps.extend(
+        discover_requirements_dependencies(project_path, exclude_paths=exclude_paths, files=files)
+    )
+    deps.extend(
+        discover_setup_cfg_dependencies(project_path, exclude_paths=exclude_paths, files=files)
+    )
     deps.extend(discover_setup_py_dependencies(project_path, exclude_paths=exclude_paths))
     deps.extend(discover_pipfile_dependencies(project_path, exclude_paths=exclude_paths))
 

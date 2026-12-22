@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import re
 from collections import deque
+from collections.abc import Iterator
+from dataclasses import replace
+from functools import cache, partial
 from pathlib import Path
 
 from licenseal.discovery._read import (
@@ -52,39 +55,21 @@ def _is_requirements_file(filename: str) -> bool:
     )
 
 
-def _included_file(including: Path, value: str, scan_root: Path) -> Path | None:
-    """Return the file a ``-r`` line names, or record why it is not followed.
-
-    The checks that need only the text come first, so the filesystem is never
-    asked about a value they refuse: a URL (which pip would download) and a
-    rooted, drive-qualified, UNC, or device path. What is left is relative to
-    the including file. It is followed when it resolves to a file inside the
-    scanned directory, through any ``..`` segment or link on the way: a
-    requirements file is turned into registry lookups, so one outside the
-    scan is not read on a scanned file's say-so.
-    """
-    if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
-        value = value[1:-1]
-    if "://" in value:
-        record_unfollowed_reference(including, value, "is a URL")
-        return None
-    if rejected_path_reference(including, value):
-        return None
-    why = "is not a file"
+def _followed_file(scan_root: Path, path: Path) -> tuple[Path | None, str]:
+    """The file ``path`` leads to inside ``scan_root``, or ``None`` and why it is not followed."""
     try:
-        target = followed_inside(including.parent.resolve() / value, scan_root)
+        target = followed_inside(path, scan_root)
         if target is None:
-            why = "is outside the scanned directory"
-        elif target.is_file():
-            return target
+            return None, "is outside the scanned directory"
+        if target.is_file():
+            return target, ""
     except (OSError, ValueError):
         pass  # Nothing there, or a name the filesystem rejects.
-    record_unfollowed_reference(including, value, why)
-    return None
+    return None, "is not a file"
 
 
 class RequirementsFiles:
-    """The requirements files of one scan, each read once for either group.
+    """The requirements files of one scan, each looked for and read once.
 
     Any number of manifests can name one file, and one manifest can name it
     any number of times; every reading gives the same rows.
@@ -94,11 +79,15 @@ class RequirementsFiles:
         """Start with no file read."""
         self._project_path = project_path
         self._scan_root = project_path.resolve()
+        self._followed = cache(partial(_followed_file, self._scan_root))
+        self._resolved = cache(Path.resolve)
         self._read: dict[tuple[Path, DependencyGroup], tuple[list[Dependency], list[Path]]] = {}
-        self._referenced: dict[tuple[Path, DependencyGroup], list[Dependency]] = {}
+        self._referenced: dict[tuple[Path, DependencyGroup], list[list[Dependency]]] = {}
 
-    def listed(self, root: Path, group: DependencyGroup, seen: set[Path]) -> list[Dependency]:
-        """The requirements of ``root`` and of every file it includes with ``-r``.
+    def listed(
+        self, root: Path, group: DependencyGroup, seen: set[Path]
+    ) -> Iterator[list[Dependency]]:
+        """The requirements of ``root`` and of every file it includes with ``-r``, file by file.
 
         ``root`` is a path below the project path. Each requirement takes
         ``group``, the classification of ``root``, however many includes lie
@@ -106,42 +95,79 @@ class RequirementsFiles:
         read breadth-first. A file in ``seen`` is left out, and each one that
         is not is added to it, so a cycle ends.
         """
-        deps: list[Dependency] = []
         pending = deque([root])
         while pending:
             path = pending.popleft()
             if path in seen:
                 continue
             seen.add(path)
-            if (path, group) not in self._read:
-                self._read[path, group] = self._parse(path, group)
-            requirements, includes = self._read[path, group]
-            deps += requirements
+            requirements, includes = self._requirements(path, group)
+            yield requirements
             pending += includes
-        return deps
 
-    def referenced(self, manifest: Path, value: str, group: DependencyGroup) -> list[Dependency]:
+    def referenced(
+        self, manifest: Path, value: str, group: DependencyGroup
+    ) -> list[list[Dependency]]:
         """The requirements of a file another manifest names, like a ``-r`` include.
 
         ``value`` is a path written in ``manifest`` (a setuptools ``file:``
         directive), relative to its directory. It is followed under the rules
         of an include, and one that is not followed is a gap on ``manifest``.
-        Every reference to a file gives the same list object.
+        The result has a list for each file read, the same list object
+        whatever names the file.
         """
         target = self._included(manifest, value)
         if target is None:
             return []
         if (target, group) not in self._referenced:
-            self._referenced[target, group] = self.listed(target, group, set())
+            self._referenced[target, group] = list(self.listed(target, group, set()))
         return self._referenced[target, group]
 
     def _included(self, including: Path, value: str) -> Path | None:
-        """The file ``value`` names, as a path below the project path (:func:`_included_file`)."""
-        target = _included_file(including, value, self._scan_root)
-        return target and self._project_path / target.relative_to(self._scan_root)
+        """Return the file a ``-r`` line names, or record why it is not followed.
 
-    def _parse(self, filepath: Path, group: DependencyGroup) -> tuple[list[Dependency], list[Path]]:
-        """The requirements one file lists itself, and the files it includes.
+        The checks that need only the text come first, so the filesystem is
+        never asked about a value they refuse: a URL (which pip would
+        download) and a rooted, drive-qualified, UNC, or device path. What is
+        left is relative to the including file. It is followed when it
+        resolves to a file inside the scanned directory, through any ``..``
+        segment or link on the way: a requirements file is turned into
+        registry lookups, so one outside the scan is not read on a scanned
+        file's say-so. The result is a path below the project path.
+        """
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if "://" in value:
+            record_unfollowed_reference(including, value, "is a URL")
+            return None
+        if rejected_path_reference(including, value):
+            return None
+        # One spelling for a file that several directories name: a resolved
+        # directory holds no link, so a leading ``..`` is its parent.
+        directory, parts = self._resolved(including.parent), Path(value).parts
+        while parts[:1] == ("..",):
+            directory, parts = directory.parent, parts[1:]
+        target, why = self._followed(directory.joinpath(*parts))
+        if target is None:
+            record_unfollowed_reference(including, value, why)
+            return None
+        return self._project_path / target.relative_to(self._scan_root)
+
+    def _requirements(
+        self, path: Path, group: DependencyGroup
+    ) -> tuple[list[Dependency], list[Path]]:
+        """The requirements one file lists itself, in ``group``, and the files it includes."""
+        if (path, group) not in self._read:
+            if group == DependencyGroup.PROD:
+                self._read[path, group] = self._parse(path)
+            else:
+                requirements, includes = self._requirements(path, DependencyGroup.PROD)
+                requirements = [replace(dep, group=group) for dep in requirements]
+                self._read[path, group] = requirements, includes
+        return self._read[path, group]
+
+    def _parse(self, filepath: Path) -> tuple[list[Dependency], list[Path]]:
+        """The requirements one file lists itself, as production ones, and the files it includes.
 
         Decoding is handled by :func:`licenseal.discovery._read.decode_text`: a
         leading BOM picks the codec (so a UTF-16/UTF-32 ``requirements.txt`` — e.g.
@@ -176,7 +202,7 @@ class RequirementsFiles:
             recorded = _HASH_OPTION_RE.search(line, end)
             dep = requirement_dependency(
                 line[:end],
-                group,
+                DependencyGroup.PROD,
                 source,
                 filepath,
                 self._scan_root,
@@ -191,6 +217,7 @@ def discover_requirements_dependencies(
     project_path: Path,
     *,
     exclude_paths: frozenset[Path] = frozenset(),
+    files: RequirementsFiles | None = None,
 ) -> list[Dependency]:
     """Discover dependencies from requirements*.txt files in the project tree.
 
@@ -212,13 +239,16 @@ def discover_requirements_dependencies(
     file in ``source`` (e.g. ``packages/foo/requirements-dev.txt``), so
     callers can tell which of several same-named files declared a dep in
     monorepo layouts.
+
+    ``files`` holds the requirements files the scan has read so far.
     """
-    files = RequirementsFiles(project_path)
+    files = files or RequirementsFiles(project_path)
     seen: dict[DependencyGroup, set[Path]] = {group: set() for group in DependencyGroup}
     deps: list[Dependency] = []
     for req_file in walk_project_files_matching(
         project_path, _is_requirements_file, exclude_paths=exclude_paths
     ):
         group = DependencyGroup.DEV if _is_dev_file(req_file.name) else DependencyGroup.PROD
-        deps += files.listed(req_file, group, seen[group])
+        for requirements in files.listed(req_file, group, seen[group]):
+            deps += requirements
     return deps
