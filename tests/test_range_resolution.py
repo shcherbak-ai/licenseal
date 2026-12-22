@@ -565,7 +565,7 @@ class TestComposer:
             # A stability flag admits the prerelease, which is selected when
             # no release is inside the range.
             (">=2.0@RC", "2.0.0"),
-            (">2.0@RC", "2.1.0-RC1"),
+            ("^2.1@RC", "2.1.0-RC1"),
         ],
     )
     @respx.mock

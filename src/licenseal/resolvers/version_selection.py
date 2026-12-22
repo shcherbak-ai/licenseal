@@ -41,14 +41,18 @@ _UNSUPPORTED_PYTHON_MARKERS = (" @ ", "://", "git+")
 # numbers (`">= 1.0.0 < 2.0.0"`), and multiple spaces between AND-combined
 # range terms. Tighten operators against their version and collapse runs of
 # whitespace to a single space, so that a space separates comparators only.
-_NPM_OPERATOR_SPACE_RE = re.compile(r"(<=|>=|<|>|=|~|\^)\s+(?=\d|[xX*])")
+_NPM_OPERATOR_SPACE_RE = re.compile(r"(<=|>=|<|>|=|~|\^)\s+(?=[\dvxX*])")
 _NPM_RUN_OF_WHITESPACE_RE = re.compile(r"\s+")
+
+# What npm lets stand before the version of a comparator: an operator, with
+# ``~>`` another spelling of ``~``, then ``v`` and ``=`` that say nothing.
+_NPM_COMPARATOR_RE = re.compile(r"(?:(<=?|>=?|\^)|(~)>?)?[v=]*([\dxX*].*)")
 
 # One comparator: an operator and a version that may stop early (``1.2``) or
 # at a wildcard (``1.x``, ``*``). Build metadata is read and dropped.
 _SEMVER_PART = r"(x|X|\*|0|[1-9]\d*)"
 _SEMVER_COMPARATOR_RE = re.compile(
-    rf"v?(<=|>=|<|>|=|\^|~)?{_SEMVER_PART}(?:\.{_SEMVER_PART}(?:\.{_SEMVER_PART})?)?"
+    rf"(<=|>=|<|>|=|\^|~)?{_SEMVER_PART}(?:\.{_SEMVER_PART}(?:\.{_SEMVER_PART})?)?"
     r"(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
 )
 
@@ -177,7 +181,8 @@ def _npm_range(spec: str) -> Callable[[SemVer], bool] | None:
         low, hyphen, high = (alternative.strip() or "*").partition(" - ")
         bounds: list[_SemverBound] = []
         for comparator in [f">={low}", f"<={high}"] if hyphen else low.split(" "):
-            read = _semver_bounds(comparator)
+            match = _NPM_COMPARATOR_RE.fullmatch(comparator)
+            read = _semver_bounds("".join(match.groups(""))) if match else None
             if read is None:
                 return None
             bounds.extend(read)
@@ -537,7 +542,7 @@ _COMPOSER_VERSION_RE = re.compile(
     r"(?:\+[0-9A-Za-z.-]+)?",
     re.IGNORECASE,
 )
-_COMPOSER_WILDCARD_RE = re.compile(r"v?((?:\d+\.){0,3})[*x]", re.IGNORECASE)
+_COMPOSER_WILDCARD_RE = re.compile(r"v?((?:\d+\.){0,3})[*x](?:\.[*x])*", re.IGNORECASE)
 _COMPOSER_OPERATOR_SPACE_RE = re.compile(r"(<=|>=|<>|!=|==|<|>|=|\^|~)\s+")
 
 # Four numeric segments, then the stability rank and its number.
@@ -546,14 +551,37 @@ _ComposerVersion = tuple[int, int, int, int, int, int]
 _ComposerAtom = tuple[list[_Matcher], int]
 
 
-def _composer_parse(text: str) -> tuple[_ComposerVersion, int] | None:
-    """Parse a Composer version; also return how many numeric segments it states."""
+@dataclass(frozen=True)
+class _ComposerBound:
+    """A version as a constraint names it.
+
+    ``stated`` is how many numeric segments it states, and ``suffixed`` tells
+    whether it states a stability (``2.0-beta2``, ``1.0-stable``).
+    """
+
+    version: _ComposerVersion
+    stated: int
+    suffixed: bool
+
+    @property
+    def edge(self) -> _ComposerVersion:
+        """The version as the end of a range.
+
+        A version without a stability stands for its lowest build, which is
+        how ``>=1.0`` admits and ``<2.0`` excludes the prereleases of each.
+        """
+        return self.version if self.suffixed else _composer_floor(self.version[:4])
+
+
+def _composer_bound(text: str) -> _ComposerBound | None:
     match = _COMPOSER_VERSION_RE.fullmatch(text.strip())
     if match is None or _has_oversized_number(text):
         return None
     numbers = [int(part) for part in match.group(1, 2, 3, 4) if part is not None]
-    stability = _COMPOSER_STABILITY[(match.group(5) or "stable").lower()]
-    return _composer_build(numbers, stability, int(match.group(6) or 0)), len(numbers)
+    suffix = match.group(5)
+    stability = _COMPOSER_STABILITY[(suffix or "stable").lower()]
+    version = _composer_build(numbers, stability, int(match.group(6) or 0))
+    return _ComposerBound(version, stated=len(numbers), suffixed=suffix is not None)
 
 
 def _composer_build(numbers: Iterable[int], stability: int, number: int) -> _ComposerVersion:
@@ -563,8 +591,8 @@ def _composer_build(numbers: Iterable[int], stability: int, number: int) -> _Com
 
 def composer_version(text: str) -> _ComposerVersion | None:
     """Parse a Composer version (``1.2.3``, ``v2.0.0-beta1``); None for a branch."""
-    parsed = _composer_parse(text)
-    return None if parsed is None else parsed[0]
+    parsed = _composer_bound(text)
+    return None if parsed is None else parsed.version
 
 
 def _composer_is_prerelease(version: _ComposerVersion) -> bool:
@@ -581,8 +609,11 @@ def _composer_bumped(numbers: list[int], index: int) -> _ComposerVersion:
     return _composer_floor([*numbers[:index], numbers[index] + 1])
 
 
-def _composer_atom(atom: str) -> _ComposerAtom | None:
-    """Read one comparator: a wildcard, ``^`` / ``~``, a comparison, or a bare version."""
+def _composer_atom(atom: str, flag: int) -> _ComposerAtom | None:
+    """Read one comparator: a wildcard, ``^`` / ``~``, a comparison, or a bare version.
+
+    ``flag`` is the stability its ``@flag`` names, stable without one.
+    """
     if _has_oversized_number(atom):
         return None
     wildcard = _COMPOSER_WILDCARD_RE.fullmatch(atom)
@@ -593,39 +624,39 @@ def _composer_atom(atom: str) -> _ComposerAtom | None:
         upper = _composer_bumped(prefix, len(prefix) - 1)
         return [_compare(">=", _composer_floor(prefix)), _compare("<", upper)], _COMPOSER_STABLE
     op = next((o for o in _COMPOSER_OPERATORS if atom.startswith(o)), "")
-    parsed = _composer_parse(atom[len(op) :])
-    if parsed is None:
+    bound = _composer_bound(atom[len(op) :])
+    if bound is None:
         return None
-    version, stated = parsed
-    numbers = list(version[:stated])
-    named = min(version[4], _COMPOSER_STABLE)
-    # A bound that names a stable version stands for its lowest build, which
-    # is how ``>=1.0`` admits and ``<2.0`` excludes the prereleases of each.
-    edge = _composer_floor(version[:4]) if version[4] == _COMPOSER_STABLE else version
+    numbers = list(bound.version[: bound.stated])
+    named = min(bound.version[4], _COMPOSER_STABLE)
     if op == "^":
         # The first non-zero segment may not change.
-        index = min(next((i for i, n in enumerate(numbers) if n), stated - 1), 2)
-        return [_compare(">=", edge), _compare("<", _composer_bumped(numbers, index))], named
+        index = min(next((i for i, n in enumerate(numbers) if n), bound.stated - 1), 2)
+        return [_compare(">=", bound.edge), _compare("<", _composer_bumped(numbers, index))], named
     if op == "~":
         # The last stated segment may grow.
-        upper = _composer_bumped(numbers, max(stated - 2, 0))
-        return [_compare(">=", edge), _compare("<", upper)], named
-    if op in (">=", "<"):
-        return [_compare(op, edge)], named
-    return [_compare(op or "==", version)], named
+        upper = _composer_bumped(numbers, max(bound.stated - 2, 0))
+        return [_compare(">=", bound.edge), _compare("<", upper)], named
+    if op in ("", "=", "=="):
+        return [_compare("==", bound.version)], named
+    if flag < _COMPOSER_STABLE and bound.version[4] == _COMPOSER_STABLE:
+        # ``<=2.0@beta`` is ``<=2.0-beta``: 2.0 itself is above it.
+        return [_compare(op, _composer_build(bound.version[:4], flag, 0))], named
+    return [_compare(op, bound.edge if op in (">=", "<") else bound.version)], named
 
 
 def _composer_hyphen(low: str, high: str) -> _ComposerAtom | None:
     """``1.0 - 2.0``: inclusive, a partial upper bound covering all it prefixes."""
-    lower, upper = _composer_parse(low), _composer_parse(high)
+    lower, upper = _composer_bound(low), _composer_bound(high)
     if lower is None or upper is None:
         return None
-    tests = [_compare(">=", _composer_floor(lower[0][:4]))]
-    if upper[1] < 3:
-        tests.append(_compare("<", _composer_bumped(list(upper[0][: upper[1]]), upper[1] - 1)))
+    if upper.suffixed or upper.stated > 2:
+        ceiling = _compare("<=", upper.version)
     else:
-        tests.append(_compare("<=", upper[0]))
-    return tests, min(lower[0][4], upper[0][4], _COMPOSER_STABLE)
+        numbers = list(upper.version[: upper.stated])
+        ceiling = _compare("<", _composer_bumped(numbers, upper.stated - 1))
+    named = min(lower.version[4], upper.version[4], _COMPOSER_STABLE)
+    return [_compare(">=", lower.edge), ceiling], named
 
 
 def _composer_matcher(constraint: str) -> _Matcher | None:
@@ -643,11 +674,11 @@ def _composer_matcher(constraint: str) -> _Matcher | None:
                 continue
             version, _, flag = words[index].partition("@")
             index += 1
-            if flag:
-                if flag.lower() not in _COMPOSER_STABILITY_FLAGS:
-                    return None
-                floor = min(floor, _COMPOSER_STABILITY[flag.lower()])
-            atoms.append(_composer_atom(version or "*"))
+            if flag and flag.lower() not in _COMPOSER_STABILITY_FLAGS:
+                return None
+            stability = _COMPOSER_STABILITY[flag.lower() or "stable"]
+            floor = min(floor, stability)
+            atoms.append(_composer_atom(version or "*", stability))
         tests: list[_Matcher] = []
         for parsed in atoms:
             if parsed is None:
