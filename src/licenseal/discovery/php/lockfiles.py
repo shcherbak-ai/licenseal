@@ -285,7 +285,7 @@ def parse_composer_lockfile(
 
     ``stand_ins`` are what the lockfile covers without a row: each name that
     no entry has and a locked package replaces or provides, at the version
-    it is replaced or provided in.
+    it is replaced or provided in, with that package as its ancestor.
 
     ``scan_root`` is the scanned directory, the lockfile's own directory when
     omitted. A path entry that the scan reads gets no row.
@@ -299,7 +299,8 @@ def parse_composer_lockfile(
             edges.setdefault(entry.key, set()).update(entry.requires)
         for name, version in entry.stands_in.items():
             if package_key(name) not in locked:
-                stand_ins.append(_php_dependency(name, version))
+                stand_in = _php_dependency(name, version)
+                stand_ins.append(replace(stand_in, direct_ancestors=(entry.name,)))
                 # What requires the name leads to the package in its place.
                 edges.setdefault(package_key(name), set()).add(entry.key)
 

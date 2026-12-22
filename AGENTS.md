@@ -127,7 +127,7 @@ The ecosystem pages (`docs/ecosystems/<ecosystem>.md`) are the specification for
 **Direct deps and lock coverage.**
 
 - `discover_all_dependencies` keeps one direct dep per `(ecosystem, registry identity, version constraint)`, and per `(ecosystem, registry identity, origin)` for an off-registry dependency, so a package can have several direct deps. Code that needs the direct deps of a package groups them with `transitive._declarations`, never with a name-keyed map.
-- A lockfile covers a declaration only at a version that satisfies it and from the source the declaration names. `transitive._covers` is the one comparison (`_meets` for versions, `_origin.same_source` for origins), and `False` is its only answer that means not covered (`None`, for a pair that cannot be compared, counts as covered).
+- A lockfile covers a declaration only at a version that satisfies it, from the source the declaration names, and for its group: a row for development only covers no production declaration. `transitive._covers` is the one comparison (`_serves` for groups, `_meets` for versions, `_origin.same_source` for origins), and `False` is its only answer that means not covered (`None`, for a pair that cannot be compared, counts as covered).
 - The uncovered declarations go through the registry walk, with a missing-lockfile diagnostic on their manifests.
 
 **Estimates.** Neither flag is a diagnostic, and neither plays a part in `cli._should_fail`.
@@ -298,7 +298,7 @@ A new ecosystem (e.g. Swift PM) touches every list below. Partial wiring silentl
    - Add `_<ECO>_*_KEEP` frozensets in `resolvers/http.py` listing every field the resolver and the registry walk read, write a `_trim_<eco>(...)` helper, and dispatch on the URL host in `_trim_for_cache`.
    - Resolver unit tests bypass `_trim_for_cache`; also add a test that exercises the resolver through `RegistryCache.fetch` so the keep-set is verified end-to-end.
    - A trim reduces well-formed values only: a dependency field of the wrong type is cached as it is, never as an empty list or map, or the registry walk reads a response it could not use as a package without dependencies.
-7. **Transitive resolution.** In `transitive.resolve_transitive`, add a lockfile-first branch mirroring existing ecosystems (parse lock → `_stamp_sources` → `_walk_uncovered` for the direct deps the lockfile does not cover).
+7. **Transitive resolution.** In `transitive.resolve_transitive`, add a lockfile-first branch mirroring existing ecosystems (parse lock → `_settle` → `_walk_uncovered` for the direct deps the lockfile does not cover).
    - Register the ecosystem's grammar in `version_selection._GRAMMARS`, which lock coverage reads.
    - Gate the branch on the lockfile being found, not on `ecosystems_present`, and make the parser keep its packages as PROD when none of them is a discovered direct dep (never drop the whole file).
    - Add ecosystem branches in `_resolve_version` and `_walk_one_inner`.

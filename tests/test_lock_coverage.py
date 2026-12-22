@@ -16,6 +16,7 @@ requirement that the resolved version satisfies.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -602,6 +603,7 @@ _FLAT = {"dotnet-paket": "paket.lock", "dotnet-paket-range": "paket.lock", "java
 
 def _write_files(root: Path, files: dict[str, str]) -> None:
     for relative, content in files.items():
+        (root / relative).parent.mkdir(exist_ok=True)
         (root / relative).write_text(content, encoding="utf-8", newline="\n")
 
 
@@ -727,6 +729,58 @@ class TestDotnetLockedAndWalkedRows:
         assert len(shape) == 4
 
 
+# --------------------------------------------- rows for development only
+
+
+class TestDevelopmentOnlyRows:
+    """What a lockfile holds for development covers no production declaration."""
+
+    _FILES = {
+        "Pipfile": '[dev-packages]\nshared = "*"\n',
+        "Pipfile.lock": json.dumps(
+            {"_meta": {}, "default": {}, "develop": {"shared": {"version": "==1.0"}}}
+        ),
+    }
+
+    @respx.mock
+    @pytest.mark.parametrize("constraint", ["==1.0", ">=1.0", "==2.0"])
+    def test_production_declaration_of_another_project(self, tmp_path, constraint):
+        _write_files(tmp_path, {**self._FILES, "service/requirements.txt": f"shared{constraint}\n"})
+        _mock_pypi("shared", {"1.0": ["below"], "2.0": []})
+        _mock_pypi("below", {"1.0": []})
+        _refuse_everything_else()
+
+        prod_only, missing = _scan(tmp_path, include_dev=False)
+        with_dev, missing_with_dev = _scan(tmp_path)
+
+        # The service has no lockfile, whatever the other project locks.
+        assert missing == missing_with_dev == ["service/requirements.txt"]
+        production = {k: d for k, d in with_dev.items() if d.group == DependencyGroup.PROD}
+        assert production.keys() == prod_only.keys()
+        assert ("below", "==1.0") in production or constraint != "==1.0"
+        for key, row in prod_only.items():
+            assert (row.depth, row.source) == (production[key].depth, production[key].source)
+        # At another version the locked row is one of its own.
+        assert with_dev["shared", "==1.0"].group == (
+            DependencyGroup.PROD if constraint == "==1.0" else DependencyGroup.DEV
+        )
+
+    @respx.mock
+    def test_production_row_covers_a_dev_declaration(self, tmp_path):
+        lock = {"_meta": {}, "default": {"shared": {"version": "==1.0"}}, "develop": {}}
+        files = {
+            "Pipfile": '[packages]\nshared = "*"\n',
+            "Pipfile.lock": json.dumps(lock),
+            "tools/Pipfile": '[dev-packages]\nshared = ">=1.0"\n',
+        }
+        _write_files(tmp_path, files)
+
+        rows, missing = _scan(tmp_path)
+
+        assert _shape(rows) == {("shared", "==1.0"): (0, "Pipfile", False, ())}
+        assert (missing, respx.calls.call_count) == ([], 0)
+
+
 # ---------------------------------------------------- unresolved requirements
 
 
@@ -738,11 +792,13 @@ def _dep(
     ecosystem: Ecosystem = Ecosystem.PYTHON,
     origin: str = "",
     name: str = "shared",
+    group: DependencyGroup = DependencyGroup.PROD,
 ) -> Dependency:
     return Dependency(
         name=name,
         version_constraint=constraint,
         ecosystem=ecosystem,
+        group=group,
         depth=depth,
         direct_ancestors=ancestors,
         origin=origin,
@@ -1008,6 +1064,20 @@ class TestCoverageRule:
         assert _uncovered_by(rows, [met, unmet, unnamed, own], {"own-code"}) == [unmet, unnamed]
         # Another ecosystem's row of the same name covers nothing.
         assert _uncovered_by([self._locked("==1.5.0", Ecosystem.NPM)], [met]) == [met]
+
+    def test_dev_row_covers_no_production_declaration(self):
+        production = self._declared(">=1.2,<2")
+        dev = replace(production, group=DependencyGroup.DEV)
+        shipped = self._locked("==1.5.0", group=DependencyGroup.PROD)
+        dev_only = replace(shipped, group=DependencyGroup.DEV)
+
+        assert _uncovered_by([shipped], [production, dev]) == []
+        assert _uncovered_by([dev_only], [production, dev]) == [production]
+        # Nor one that cannot be compared with it.
+        unread = replace(production, version_constraint="@ branch")
+        assert _uncovered_by([dev_only], [unread]) == [unread]
+        assert _declaration_for(dev_only, _declarations([production, dev])) is dev
+        assert _declaration_for(dev_only, _declarations([production])) is None
 
     def test_declaration_for_prefers_a_met_declaration_then_an_uncomparable_one(self):
         unread = self._declared("@ branch")

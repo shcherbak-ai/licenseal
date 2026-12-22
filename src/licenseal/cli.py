@@ -547,9 +547,10 @@ def _merge_duplicate_rows(license_infos: list[LicenseInfo]) -> list[LicenseInfo]
     identity, resolved version (an empty one included), and origin are one
     row, which a reader of the table could not tell apart anyway: the row
     of the first declaration among them (the first result at the lowest
-    depth, with its ``source``), PROD when any of them is, with the extras
-    of all. A merged transitive lists the direct ancestors of all; a direct
-    dep has none. Its version is an estimate only when every one is.
+    depth, a PROD one before a DEV one, with its ``source``), PROD when any
+    of them is, with the extras of all. A merged transitive lists the direct
+    ancestors of all; a direct dep has none. Its version is an estimate only
+    when every one is.
 
     The first result of each row keeps its place in the list.
     """
@@ -562,13 +563,18 @@ def _merge_duplicate_rows(license_infos: list[LicenseInfo]) -> list[LicenseInfo]
     out: list[LicenseInfo] = []
     for same in rows.values():
         deps = [info.dependency for info in same]
-        depth = min(dep.depth for dep in deps)
-        first = next(info for info in same if info.dependency.depth == depth)
+        first = min(
+            same,
+            key=lambda info: (
+                info.dependency.depth,
+                info.dependency.group == DependencyGroup.DEV,
+            ),
+        )
         if len(same) == 1:
             out.append(first)
             continue
         ancestors = first.dependency.direct_ancestors
-        if depth:
+        if first.dependency.depth:
             ancestors = tuple(sorted({name for dep in deps for name in dep.direct_ancestors}))
         merged = replace(
             first.dependency,

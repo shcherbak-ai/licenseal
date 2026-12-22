@@ -689,6 +689,114 @@ class TestWithoutALockfile:
         assert _registry_requests() == []
 
 
+class TestRegistryRowBesideADeclaredRepository:
+    """A lockfile that has a package from two sources has two rows for it."""
+
+    _GIT = "git+https://git.example.org/team/shared.git"
+
+    @staticmethod
+    def _shared(data: dict) -> set[tuple[str, str, str, str, str]]:
+        return {
+            (d["resolved_version"], d["origin"], d["license"], d["group"], d["source"])
+            for d in data["dependencies"]
+            if d["name"] == "shared"
+        }
+
+    @respx.mock
+    @pytest.mark.parametrize("version", ["1.0.0", "1.1.0"])
+    def test_package_lock(self, tmp_path, version):
+        # host requires the published shared, the project a repository's.
+        manifest = {"dependencies": {"shared": self._GIT, "host": "1.0.0"}}
+        packages = {
+            "": manifest,
+            "node_modules/shared": {"version": version, "resolved": f"{self._GIT}#{_SHA}"},
+            "node_modules/host": {"version": "1.0.0", "dependencies": {"shared": "^1.0.0"}},
+            "node_modules/host/node_modules/shared": {"version": "1.0.0"},
+        }
+        _write(tmp_path / "package.json", json.dumps({"license": "MIT", **manifest}))
+        lock = {"lockfileVersion": 3, "packages": packages}
+        _write(tmp_path / "package-lock.json", json.dumps(lock))
+        _mock_npm("shared", _GPL)
+        _mock_npm("host", "MIT")
+
+        _, data = _check_json(tmp_path)
+
+        assert self._shared(data) == {
+            (version, f"{self._GIT}@{_SHA}", "UNKNOWN", "prod", "package.json"),
+            ("1.0.0", "", _GPL, "prod", ""),
+        }
+
+    @respx.mock
+    def test_uv_lock(self, tmp_path):
+        _write(
+            tmp_path / "pyproject.toml",
+            f"""\
+            [project]
+            name = "app"
+            version = "0.1.0"
+            license = "MIT"
+            dependencies = ["shared @ {self._GIT}", "host"]
+            """,
+        )
+        _write(
+            tmp_path / "uv.lock",
+            f"""\
+            version = 1
+
+            [[package]]
+            name = "app"
+            version = "0.1.0"
+            source = {{ virtual = "." }}
+            dependencies = [{{ name = "shared" }}, {{ name = "host" }}]
+
+            [[package]]
+            name = "host"
+            version = "1.0.0"
+            source = {{ registry = "https://pypi.org/simple" }}
+            dependencies = [{{ name = "shared" }}]
+
+            [[package]]
+            name = "shared"
+            version = "1.0.0"
+            source = {{ registry = "https://pypi.org/simple" }}
+
+            [[package]]
+            name = "shared"
+            version = "1.0.0"
+            source = {{ git = "https://git.example.org/team/shared.git#{_SHA}" }}
+            """,
+        )
+        _mock_pypi("shared", _GPL)
+        _mock_pypi("host", "MIT")
+
+        _, data = _check_json(tmp_path)
+
+        assert self._shared(data) == {
+            ("1.0.0", f"{self._GIT}@{_SHA}", "UNKNOWN", "prod", "pyproject.toml"),
+            ("1.0.0", "", _GPL, "prod", ""),
+        }
+
+    @respx.mock
+    def test_stale_row_takes_the_source_its_own_group_declares(self, tmp_path):
+        # The lockfile still has the release that the dev dependency was. The
+        # other project ships another repository's package of the name.
+        other = "git+https://git.example.org/other/shared.git"
+        manifest = {"devDependencies": {"shared": self._GIT}}
+        entry = {"version": "1.0.0", "dev": True}
+        lock = {"lockfileVersion": 3, "packages": {"": {}, "node_modules/shared": entry}}
+        _write(tmp_path / "package.json", json.dumps({"license": "MIT", **manifest}))
+        _write(tmp_path / "package-lock.json", json.dumps(lock))
+        _write(tmp_path / "sub" / "package.json", json.dumps({"dependencies": {"shared": other}}))
+
+        for mode in ("--no-dev", "--dev"):
+            _, data = _check_json(tmp_path, mode, "--no-require-lockfile")
+            production = {row for row in self._shared(data) if row[3] == "prod"}
+            assert {(row[1], row[4]) for row in production} == {(other, "sub/package.json")}
+            dev = {(row[1], row[4]) for row in self._shared(data) - production}
+            assert dev == ({(self._GIT, "package.json")} if mode == "--dev" else set())
+        assert _registry_requests() == []
+
+
 class TestLockfileAndManifestDisagree:
     @respx.mock
     def test_registry_row_stands_for_one_declared_repository(self, tmp_path):

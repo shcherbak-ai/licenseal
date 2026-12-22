@@ -292,7 +292,7 @@ def _lockfile_stands_for(
 
 
 # The direct deps that declare each package, by (ecosystem, registry identity),
-# in discovery order. Manifests that ask for different versions of one package
+# in the order given. Manifests that ask for different versions of one package
 # each declare it.
 _Declarations = dict[tuple[Ecosystem, str], list[Dependency]]
 
@@ -303,6 +303,16 @@ def _declarations(direct_deps: list[Dependency]) -> _Declarations:
     for dep in direct_deps:
         declared.setdefault((dep.ecosystem, dep.registry_identity), []).append(dep)
     return declared
+
+
+def _serves(row: Dependency, declared: Dependency) -> bool:
+    """Whether a lockfile installs ``row`` for the group ``declared`` is in.
+
+    Production gets nothing from a row that its lockfile marks as
+    development-only, by the section that lists it or by what reaches it. A
+    dev dependency can be given what production ships.
+    """
+    return row.group == DependencyGroup.PROD or declared.group == DependencyGroup.DEV
 
 
 def _meets(row: Dependency, declared: Dependency) -> bool | None:
@@ -350,31 +360,33 @@ def _same_source(
 def _covers(row: Dependency, declared: Dependency, declarations: list[Dependency]) -> bool | None:
     """Whether a lockfile's row is the package a declaration of its name asks for.
 
-    ``declarations`` are all the direct deps that declare the package,
-    ``declared`` among them. None when the two cannot be told apart.
+    ``row`` has the origin its manifests declare, where the lockfile gives
+    none (:func:`_with_declared_origins`). ``declarations`` are all the
+    direct deps that declare the package, ``declared`` among them. None when
+    the two cannot be told apart.
 
+    * A row that its lockfile marks as development-only is no production
+      declaration's (:func:`_serves`), whatever its version and source: the
+      lockfile of one project says nothing of what another one ships.
     * A registry row and a registry declaration are compared by version
-      (:func:`_meets`).
+      (:func:`_meets`). A registry row is never a declaration's with an
+      origin.
     * A row with an origin and a declaration with an origin are compared by
       source (:func:`_same_source`): one repository, URL, or path, whatever
       commit or hash each names.
-    * A registry row is a registry declaration's when the package has one.
-      When it has none, the lockfile is stale or does not say where the
-      package came from, and the row stands for the first source declared
-      (:func:`_keep_declared_origins`), never for another one.
     * A row with an origin is the declaration's that names its source when
       the package has one. When it has none, the lockfile says where a
       registry declaration's package came from, and the two are compared by
       version.
     """
-    if row.origin and declared.origin:
-        return _same_source(row, declared, declarations)
-    sourced = [d for d in declarations if d.origin]
+    if not _serves(row, declared):
+        return False
     if declared.origin:
-        if len(sourced) < len(declarations):
-            return False
-        return False if _same_source(sourced[0], declared, declarations) is False else None
-    if row.origin and any(_same_source(row, d, declarations) is not False for d in sourced):
+        return _same_source(row, declared, declarations) if row.origin else False
+    if row.origin and any(
+        d.origin and _serves(row, d) and _same_source(row, d, declarations) is not False
+        for d in declarations
+    ):
         return False
     return _meets(row, declared)
 
@@ -404,6 +416,48 @@ def _stamped(row: Dependency, declared: Dependency | None) -> Dependency:
     if declared is None or not declared.source:
         return row
     return replace(row, source=declared.source)
+
+
+def _with_declared_origins(
+    rows: Iterable[Dependency], declarations: _Declarations
+) -> list[Dependency]:
+    """Give a lockfile's row for a direct dep the origin its manifests declare.
+
+    ``rows`` are those of every lockfile of one format or tool. A dependency
+    that every manifest declares from a git repository, a URL, or a path is
+    not a registry package, whatever a lockfile records under its name. A
+    lockfile that is stale, or that does not say where a package came from,
+    must not turn the UNKNOWN row the manifest calls for into a registry
+    lookup: a direct row without an origin takes the declared one, the first
+    when manifests declare several sources, and stands for no other source.
+
+    Such a row is the registry package after all, beside the declared one:
+
+    * when a manifest also requires the package from the registry;
+    * when a lockfile has a row with an origin for the package. It then tells
+      the two apart: another package requires the registry's;
+    * when the row is production's and only dev dependencies declare the
+      source, or the other way round.
+
+    What decides for a production row is never a row that a scan without the
+    dev dependencies leaves out (:func:`_serves`).
+    """
+    rows = list(rows)
+    located: dict[tuple[Ecosystem, str], list[Dependency]] = {}
+    for row in rows:
+        if row.origin:
+            located.setdefault((row.ecosystem, row.registry_identity), []).append(row)
+
+    def _origin(row: Dependency) -> str:
+        key = (row.ecosystem, row.registry_identity)
+        if row.depth or row.origin or any(_serves(other, row) for other in located.get(key, ())):
+            return row.origin
+        declared = [d for d in declarations.get(key, ()) if _serves(row, d)]
+        if any(not d.origin for d in declared):
+            return ""
+        return next((d.origin for d in declared if d.group == row.group), "")
+
+    return [replace(row, origin=_origin(row)) for row in rows]
 
 
 def _with_declared_source(row: Dependency, declarations: _Declarations) -> Dependency:
@@ -443,10 +497,10 @@ def _uncovered_by(
     root lockfile whose ``shared`` is 1.0, and a manifest is not covered by
     a lockfile it has moved ahead of.
 
-    Holding the package from another source is not coverage either
-    (:func:`_covers`). A registry row does not cover a declaration from a
-    repository when a manifest requires the registry package, a row from a
-    repository does not cover a registry requirement when a manifest
+    Holding the package from another source, or for development only when
+    production declares it, is not coverage either (:func:`_covers`). A
+    registry row does not cover a declaration from a repository, a row from
+    a repository does not cover a registry requirement when a manifest
     declares that repository, and a row from one repository does not cover
     a declaration from another. An uncovered registry requirement is
     resolved through the registry; an uncovered declaration with an origin
@@ -528,6 +582,10 @@ def resolve_transitive(
     fetcher so popular URLs (``/pypi/numpy/json`` etc.) are pulled once even
     when many sibling deps reference them. Default is plain HTTPS.
     """
+    # Production first. What several declarations come to is reported, sourced,
+    # and located as the first of them, which must not be a dev one that a
+    # scan without the dev dependencies does not see.
+    direct_deps = sorted(direct_deps, key=lambda d: d.group == DependencyGroup.DEV)
     ecosystems_present = {dep.ecosystem for dep in direct_deps}
 
     def names_by_group(eco: Ecosystem, group: DependencyGroup) -> set[str]:
@@ -543,8 +601,10 @@ def resolve_transitive(
     # manifest that asks for the version the row holds.
     declarations = _declarations(direct_deps)
 
-    def _stamp_sources(deps: list[Dependency]) -> list[Dependency]:
-        return [_with_declared_source(d, declarations) for d in deps]
+    def _settle(rows: list[Dependency]) -> list[Dependency]:
+        """Settle the rows of an ecosystem's lockfiles against the declarations."""
+        located = _with_declared_origins(rows, declarations)
+        return [_with_declared_source(d, declarations) for d in located]
 
     def _scopes(
         ecosystem: Ecosystem, seeds: list[Dependency]
@@ -635,16 +695,15 @@ def resolve_transitive(
         locked: list[Dependency] = []
         for py_lock in py_locks:
             locked.extend(
-                _stamp_sources(
-                    parse_python_lockfile(
-                        py_lock,
-                        prod_root_names=names_by_group(Ecosystem.PYTHON, DependencyGroup.PROD),
-                        dev_root_names=names_by_group(Ecosystem.PYTHON, DependencyGroup.DEV),
-                        include_dev=include_dev,
-                        scan_root=project_path,
-                    )
+                parse_python_lockfile(
+                    py_lock,
+                    prod_root_names=names_by_group(Ecosystem.PYTHON, DependencyGroup.PROD),
+                    dev_root_names=names_by_group(Ecosystem.PYTHON, DependencyGroup.DEV),
+                    include_dev=include_dev,
+                    scan_root=project_path,
                 )
             )
+        locked = _settle(locked)
         out.extend(locked)
         out.extend(_walk_uncovered(Ecosystem.PYTHON, locked, set()))
         handled.add(Ecosystem.PYTHON)
@@ -654,16 +713,15 @@ def resolve_transitive(
         locked = []
         for npm_lock in npm_locks:
             locked.extend(
-                _stamp_sources(
-                    parse_npm_lockfile(
-                        npm_lock,
-                        prod_root_names=names_by_group(Ecosystem.NPM, DependencyGroup.PROD),
-                        dev_root_names=names_by_group(Ecosystem.NPM, DependencyGroup.DEV),
-                        include_dev=include_dev,
-                        scan_root=project_path,
-                    )
+                parse_npm_lockfile(
+                    npm_lock,
+                    prod_root_names=names_by_group(Ecosystem.NPM, DependencyGroup.PROD),
+                    dev_root_names=names_by_group(Ecosystem.NPM, DependencyGroup.DEV),
+                    include_dev=include_dev,
+                    scan_root=project_path,
                 )
             )
+        locked = _settle(locked)
         out.extend(locked)
         out.extend(_walk_uncovered(Ecosystem.NPM, locked, set()))
         handled.add(Ecosystem.NPM)
@@ -703,7 +761,7 @@ def resolve_transitive(
                 origins=sourceless,
                 scanned=cargo.crates,
             )
-            locked.extend(_stamp_sources(lock_deps))
+            locked.extend(lock_deps)
             # A crate of the scan is in the lockfile of its workspace whether
             # or not something requires it. It stands for a declaration of
             # that workspace only: another one that asks for the name by
@@ -716,6 +774,7 @@ def resolve_transitive(
                 if row.identity not in cargo.crates
                 or any(d.identity == row.identity and _meets(row, d) is not False for d in asked)
             )
+        locked = _settle(locked)
         out.extend(locked)
         # A crate built from an unrecorded path is covered by name: crates.io
         # is not asked about it, whatever version its declaration asks for.
@@ -792,8 +851,26 @@ def resolve_transitive(
                 include_dev=include_dev,
                 scan_root=project_path,
             )
-            locked.extend(_stamp_sources(lock_deps))
+            locked.extend(lock_deps)
             stand_ins.extend(lock_stand_ins)
+        locked = _settle(locked)
+        stand_ins = _settle(stand_ins)
+        # The manifest whose requirement a locked package meets in the place
+        # of the package it names.
+        required_in: dict[str, str] = {}
+        for stand_in in stand_ins:
+            if stand_in.source:
+                for provider in stand_in.direct_ancestors:
+                    required_in.setdefault(Ecosystem.PHP.identity(provider), stand_in.source)
+
+        def _with_requiring_source(row: Dependency) -> Dependency:
+            if row.depth or (Ecosystem.PHP, row.registry_identity) in declarations:
+                return row
+            if row.identity in required_in:
+                return replace(row, source=required_in[row.identity])
+            return replace(row, depth=1)
+
+        locked = [_with_requiring_source(d) for d in locked]
         out.extend(locked)
         out.extend(_walk_uncovered(Ecosystem.PHP, [*locked, *stand_ins], set()))
         handled.add(Ecosystem.PHP)
@@ -823,10 +900,10 @@ def resolve_transitive(
             # Drop workspace-internal lockfile entries: monorepo siblings
             # (one in-tree gem referencing another). An entry from the
             # registry is the published gem, whatever is in the tree.
-            lock_deps = [
+            locked.extend(
                 d for d in lock_deps if not is_own_by_name(d.identity, d.origin, ruby_workspace)
-            ]
-            locked.extend(_stamp_sources(lock_deps))
+            )
+        locked = _settle(locked)
         out.extend(locked)
         out.extend(_walk_uncovered(Ecosystem.RUBY, locked, set()))
         handled.add(Ecosystem.RUBY)
@@ -846,38 +923,31 @@ def resolve_transitive(
             [d for d in direct_deps if d.ecosystem == Ecosystem.HEX]
         )
 
-        def _attach_and_filter(lock_deps: list[Dependency]) -> list[Dependency]:
-            # Drop workspace-internal entries (umbrella siblings), then stamp
-            # manifest sources. An entry from hex.pm is the published
-            # package, whatever is in the tree.
-            return _stamp_sources(
-                [d for d in lock_deps if not is_own_by_name(d.identity, d.origin, hex_workspace)]
-            )
-
         locked = []
         for mix_lock in mix_locks:
             locked.extend(
-                _attach_and_filter(
-                    parse_mix_lock(
-                        mix_lock,
-                        direct_names=direct_hex_names,
-                        dev_direct_names=dev_direct_hex_names,
-                        include_dev=include_dev,
-                        scan_root=project_path,
-                    )
+                parse_mix_lock(
+                    mix_lock,
+                    direct_names=direct_hex_names,
+                    dev_direct_names=dev_direct_hex_names,
+                    include_dev=include_dev,
+                    scan_root=project_path,
                 )
             )
         for rebar_lock in rebar_locks:
             locked.extend(
-                _attach_and_filter(
-                    parse_rebar_lock(
-                        rebar_lock,
-                        dev_direct_names=dev_direct_hex_names,
-                        include_dev=include_dev,
-                        scan_root=project_path,
-                    )
+                parse_rebar_lock(
+                    rebar_lock,
+                    dev_direct_names=dev_direct_hex_names,
+                    include_dev=include_dev,
+                    scan_root=project_path,
                 )
             )
+        # Drop workspace-internal entries (umbrella siblings). An entry from
+        # hex.pm is the published package, whatever is in the tree.
+        locked = _settle(
+            [d for d in locked if not is_own_by_name(d.identity, d.origin, hex_workspace)]
+        )
         out.extend(locked)
 
         def _mix_path_dep_is_locked(dep: Dependency) -> bool:
@@ -921,7 +991,7 @@ def resolve_transitive(
         # Drop workspace-internal entries (siblings of a multi-package
         # repository). An entry from CRAN is the published package, whatever
         # is in the tree.
-        locked = _stamp_sources(
+        locked = _settle(
             [
                 d
                 for d in locked
@@ -970,48 +1040,7 @@ def resolve_transitive(
         _record_missing_lockfiles(project_path, seeds)
         out.extend(_walk(ecosystem, seeds))
 
-    return _dedupe(_keep_declared_origins(out, direct_deps))
-
-
-def _keep_declared_origins(
-    deps: list[Dependency], direct_deps: list[Dependency]
-) -> list[Dependency]:
-    """Give a lockfile's row for a direct dep the origin its manifests declare.
-
-    A dependency that every manifest declares from a git repository, a URL,
-    or a path is not a registry package, whatever a lockfile records under
-    its name. A lockfile that is stale, or that does not say where a package
-    came from, must not turn the UNKNOWN row the manifest calls for into a
-    registry lookup: a direct row without an origin takes the declared one,
-    the first when manifests declare several sources.
-    A name that some manifest also declares as a registry requirement is
-    left as the lockfile has it: that row is the registry requirement's, and
-    the off-registry declaration is reported beside it
-    (:func:`_uncovered_by`), as is a declaration from another source than
-    the one the row takes. A row that takes an origin is not a version
-    estimate: no registry is asked about it.
-    """
-    declared: dict[tuple[Ecosystem, str], str] = {}
-    registry_names: set[tuple[Ecosystem, str]] = set()
-    for dep in direct_deps:
-        key = (dep.ecosystem, dep.registry_identity)
-        if dep.origin:
-            declared.setdefault(key, dep.origin)
-        else:
-            registry_names.add(key)
-    for key in registry_names:
-        declared.pop(key, None)
-    if not declared:
-        return deps
-    out: list[Dependency] = []
-    for dep in deps:
-        origin = declared.get((dep.ecosystem, dep.registry_identity), "")
-        out.append(
-            replace(dep, origin=origin, version_estimated=False)
-            if origin and dep.depth == 0 and not dep.origin
-            else dep
-        )
-    return out
+    return _dedupe(out)
 
 
 _GO_PROXY_URL = "https://proxy.golang.org"
@@ -1335,8 +1364,6 @@ def _resolve_dotnet_transitive(
         version = dep.version_constraint
         return replace(dep, version_constraint=f"=={version}") if version else dep
 
-    out: list[Dependency] = []
-
     # ---- NuGet lockfile path ----
     # Each lockfile is attributed on its own edges, against the direct deps of
     # the whole scan. A workspace-local entry stays in the graph the parser
@@ -1347,6 +1374,7 @@ def _resolve_dotnet_transitive(
     # case. An ancestor has the name of the row it stands for.
     project_names = {d.identity: d.name for d in direct_dotnet_deps if d.origin}
     nuget_locks = find_nuget_lockfiles(project_path, exclude_paths=exclude_paths)
+    listed: list[Dependency] = []
     for nuget_lock in nuget_locks:
         for dep in parse_nuget_lockfile(
             nuget_lock,
@@ -1358,7 +1386,11 @@ def _resolve_dotnet_transitive(
                 continue
             ancestors = (project_names.get(_dotnet_key(a), a) for a in dep.direct_ancestors)
             dep = replace(dep, direct_ancestors=tuple(sorted(ancestors)))
-            out.append(_with_declared_source(_as_locked(dep), declarations))
+            listed.append(_as_locked(dep))
+    out = [
+        _with_declared_source(row, declarations)
+        for row in _with_declared_origins(listed, declarations)
+    ]
 
     # ---- Paket lockfile path ----
     # Every entry is a row, at its pinned version and in its own group. The
@@ -1367,14 +1399,20 @@ def _resolve_dotnet_transitive(
     # lists its packages without telling direct from transitive, so a row
     # stays as listed, with the lockfile as its source, unless a declaration
     # in ``paket.dependencies`` (or a project file) admits its version.
+    listed = []
     for paket_lock in find_paket_lockfiles(project_path, exclude_paths=exclude_paths):
         for dep in parse_paket_lock(paket_lock, project_path=project_path):
             if dep.identity in workspace_local_lower:
                 continue
             if not include_dev and dep.group == DependencyGroup.DEV:
                 continue
-            row = _as_locked(dep)
-            out.append(_stamped(row, _declaration_for(row, declarations)))
+            listed.append(_as_locked(dep))
+    # Two groups that declare a package in the same words are one declaration,
+    # production's: it names the source of a development group's pin as well.
+    out.extend(
+        _stamped(row, _declaration_for(replace(row, group=DependencyGroup.PROD), declarations))
+        for row in _with_declared_origins(listed, declarations)
+    )
 
     # ---- nuspec walk for the directs no lockfile covers ----
     direct_uncovered = [
@@ -2011,17 +2049,20 @@ def _resolve_java_transitive(
 
     declarations = _declarations(direct_java_deps)
 
-    out: list[Dependency] = []
-
     # ---- Gradle lockfile path ----
     # The file lists coordinates without telling direct from transitive, so
     # a row stays as listed unless a declaration admits its version, and
     # then takes that declaration's build file as its source.
-    for lockfile in find_gradle_lockfiles(project_path, exclude_paths=exclude_paths):
-        for dep in parse_gradle_lockfile(lockfile, include_dev=include_dev):
-            if dep.name in workspace_local:
-                continue
-            out.append(_stamped(dep, _declaration_for(dep, declarations)))
+    listed = [
+        dep
+        for lockfile in find_gradle_lockfiles(project_path, exclude_paths=exclude_paths)
+        for dep in parse_gradle_lockfile(lockfile, include_dev=include_dev)
+        if dep.name not in workspace_local
+    ]
+    out = [
+        _stamped(row, _declaration_for(row, declarations))
+        for row in _with_declared_origins(listed, declarations)
+    ]
 
     # ---- deps.dev :dependencies path for uncovered directs ----
     direct_uncovered = [
@@ -2634,6 +2675,8 @@ def _dedupe(deps: list[Dependency]) -> list[Dependency]:
     winner is PROD, whichever entry came first. Two lockfiles can attribute
     the same package differently (dev-only in one subproject, shipped by
     another), and the result must not depend on the order they were read in.
+    Of two entries at one depth, the PROD one is the winner, so that its
+    manifest is the source.
 
     A version is estimated only when every duplicate is: a lockfile entry or
     an exact pin for the same version fixes it, whichever entry came first.
@@ -2647,6 +2690,9 @@ def _dedupe(deps: list[Dependency]) -> list[Dependency]:
     """
     filtered = _drop_phantom_unresolved(deps)
 
+    def _rank(dep: Dependency) -> tuple[int, bool]:
+        return (dep.depth, dep.group == DependencyGroup.DEV)
+
     chosen: dict[tuple[Ecosystem, str, str, str], Dependency] = {}
     merged: dict[tuple[Ecosystem, str, str, str], set[str]] = {}
     prod_keys: set[tuple[Ecosystem, str, str, str]] = set()
@@ -2654,7 +2700,7 @@ def _dedupe(deps: list[Dependency]) -> list[Dependency]:
     for dep in filtered:
         key = (dep.ecosystem, dep.registry_identity, dep.version_constraint, dep.origin)
         existing = chosen.get(key)
-        if existing is None or existing.depth > dep.depth:
+        if existing is None or _rank(existing) > _rank(dep):
             chosen[key] = dep
         merged.setdefault(key, set()).update(dep.direct_ancestors)
         if dep.group == DependencyGroup.PROD:

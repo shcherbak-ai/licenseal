@@ -763,6 +763,26 @@ class TestScan:
 
     @respx.mock
     @pytest.mark.parametrize(
+        ("constraint", "expected"),
+        [("^1.0", (0, "app/composer.json", [])), ("^2.0", (1, "", []))],
+        ids=["met", "not-met"],
+    )
+    def test_package_that_stands_in_for_a_required_one_names_its_manifest(
+        self, tmp_path, constraint, expected
+    ):
+        manifest = {"license": "MIT", "require": {"parts/support": constraint}}
+        _write(tmp_path / "composer.json", json.dumps({"license": "MIT"}))
+        _write(tmp_path / "app" / "composer.json", json.dumps(manifest))
+        replaced = {"parts/other": "self.version", "parts/support": "self.version"}
+        whole = _entry("acme/whole", "1.2.0", replace=replaced)
+        _write(tmp_path / "app" / "composer.lock", json.dumps({"packages": [whole]}))
+        respx.route(url__regex=r"https://.*").mock(return_value=httpx.Response(404))
+        _, data = _check_json(tmp_path)
+        (row,) = [d for d in data["dependencies"] if d["name"] == "acme/whole"]
+        assert (row["depth"], row["source"], row["direct_ancestors"]) == expected
+
+    @respx.mock
+    @pytest.mark.parametrize(
         ("constraint", "covered"), [("^1.0", True), ("*", True), ("^2.0", False)]
     )
     def test_requirement_on_a_replaced_name_is_covered_at_its_version(

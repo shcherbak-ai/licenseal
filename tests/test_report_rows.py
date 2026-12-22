@@ -108,10 +108,9 @@ class TestTwoDeclarationsThatDoNotResolve:
             _assert_one_row_per_key(data)
             (row,) = [dep for dep in data["dependencies"] if dep["name"] == "unpublished"]
             assert row["group"] == "prod"
-        # With --dev the dev manifest's declaration comes first, and the row
-        # is production because the other declaration is.
-        (row,) = [dep for dep in with_dev["dependencies"] if dep["name"] == "unpublished"]
-        assert row["source"] == "apps/one/package.json"
+            # The production declaration's manifest, though with --dev the dev
+            # one is read first.
+            assert row["source"] == "apps/two/package.json"
 
     @respx.mock
     @pytest.mark.parametrize("output_format", ["markdown", "table"])
@@ -268,13 +267,13 @@ class TestMergeDuplicateRows:
         )
 
         assert _shape(merged) == [
-            ("shared", "2.0.0", _PROD),
+            ("Shared", "2.0.0", _PROD),
             ("other", "1.0.0", _PROD),
             ("shared", "1.0.0", _DEV),
         ]
-        # The first declaration is the one reported.
+        # The production declaration is the one reported.
         first = merged[0].dependency
-        assert (first.version_constraint, first.source) == (">=1.0", "a")
+        assert (first.version_constraint, first.source) == (">=1.5", "b")
 
     def test_declarations_that_resolve_to_no_version_are_one_row(self):
         merged = _merge_duplicate_rows(
@@ -325,8 +324,8 @@ class TestMergeDuplicateRows:
 
         (row,) = merged
         dep = row.dependency
-        # The lowest depth, and the first declaration at it.
-        assert (dep.depth, dep.source, dep.version_constraint) == (0, "first-manifest", ">=1")
+        # The lowest depth, and the production declaration at it.
+        assert (dep.depth, dep.source, dep.version_constraint) == (0, "second-manifest", ">=2")
         assert dep.group == _PROD
         # A direct dependency lists no ancestors.
         assert dep.direct_ancestors == ()
