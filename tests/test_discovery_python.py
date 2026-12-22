@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import textwrap
 from pathlib import Path
-from unittest.mock import patch
 
 from licenseal.discovery import ProjectLicense, detect_project_license, discover_all_dependencies
 from licenseal.discovery._read import collect_read_diagnostics
-from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.python import parse_pep508_dep
 from licenseal.discovery.python.pipfile import discover_pipfile_dependencies
 from licenseal.discovery.python.pyproject import (
@@ -538,24 +536,6 @@ class TestPythonMonorepoDiscovery:
         )
         deps, _ = discover_pyproject_dependencies(tmp_path)
         assert {d.name for d in deps} == {"fastapi"}
-
-    def test_oserror_on_walk_returns_empty(self, tmp_path):
-        # Defensive: os.walk raises OSError (e.g. EACCES at the root). Walker
-        # must return empty rather than crash the scan.
-        with patch("licenseal.discovery._walk.os.walk", side_effect=OSError("denied")):
-            assert walk_project_files(tmp_path, "pyproject.toml") == []
-
-    def test_permission_error_during_walk_returns_partial(self, tmp_path):
-        # Defensive: PermissionError mid-iteration short-circuits the walk.
-        class BrokenWalk:
-            def __iter__(self):
-                return self
-
-            def __next__(self):
-                raise PermissionError("denied")
-
-        with patch("licenseal.discovery._walk.os.walk", return_value=BrokenWalk()):
-            assert walk_project_files(tmp_path, "pyproject.toml") == []
 
 
 class TestUvWorkspaceMembers:

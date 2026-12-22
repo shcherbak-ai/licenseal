@@ -52,6 +52,7 @@ import contextlib
 import contextvars
 import json
 import re
+import stat
 import tomllib
 from collections.abc import Generator
 from dataclasses import dataclass
@@ -67,6 +68,7 @@ __all__ = [
     "collect_read_diagnostics",
     "decode_lockfile_text",
     "decode_text",
+    "is_link",
     "load_json",
     "load_toml",
     "load_yaml",
@@ -207,6 +209,25 @@ def root_table(path: Path, data: object) -> dict[str, Any] | None:
     return None
 
 
+# The bit of a Windows reparse tag that marks a reparse point as standing for
+# another path: a symbolic link, a directory junction, a mount point. Without
+# it the reparse point is the file or directory itself, kept elsewhere by a
+# filesystem driver (a cloud-storage placeholder, a deduplicated file).
+_NAME_SURROGATE = 0x20000000
+
+
+def is_link(path: Path) -> bool:
+    """True when ``path`` is a symbolic link, or on Windows a directory junction.
+
+    What the link points at is not touched. Raises ``OSError`` when ``path``
+    does not exist or cannot be examined. (``Path.is_junction`` exists from
+    Python 3.12 on only.)
+    """
+    status = path.stat(follow_symlinks=False)
+    reparse_tag = getattr(status, "st_reparse_tag", 0)
+    return stat.S_ISLNK(status.st_mode) or bool(reparse_tag & _NAME_SURROGATE)
+
+
 # The leading integer of a declared version: ``3``, ``"9.0"``, ``5.4``. Bounded,
 # so a run of digits no interpreter will convert is simply not a version.
 _VERSION_MAJOR_RE = re.compile(r"(\d{1,9})(?!\d)")
@@ -334,16 +355,14 @@ def record_unread_dependencies(manifest: Path, name: str, version: str) -> None:
     )
 
 
-def record_walk_error(exc: OSError) -> None:
-    """Record a directory that couldn't be traversed (a gap).
+def record_walk_error(directory: Path, exc: OSError) -> None:
+    """Record that ``directory`` couldn't be traversed (a gap).
 
-    Wired as ``os.walk(onerror=...)``: a permission-denied / unreadable subtree
-    is otherwise skipped silently, hiding any manifests it contains.
+    A permission-denied / unreadable subtree is otherwise skipped silently,
+    hiding any manifests it contains.
     """
-    filename = getattr(exc, "filename", None)
-    path = Path(filename) if filename else Path(".")
     _record(
-        path,
+        directory,
         f"directory could not be traversed ({type(exc).__name__}); "
         "manifests under it were not scanned",
         is_gap=True,

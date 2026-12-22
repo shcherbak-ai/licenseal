@@ -8,11 +8,19 @@ is used here only as a convenient target filename.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
-from unittest.mock import patch
+import os
+import stat
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from licenseal.discovery import discover_all_dependencies
 from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery._walk import walk_project_files
 from tests._helpers import _deny_listing
@@ -29,26 +37,120 @@ class TestPackageJsonEdgeCases:
         results = walk_project_files(tmp_path, "package.json")
         assert deep / "package.json" in results
 
-    def test_permission_error(self, tmp_path):
-        """PermissionError during directory iteration should be handled."""
+    def test_unlistable_root_is_a_gap(self, tmp_path, monkeypatch):
         (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"a": "1.0"}}))
-        with patch("licenseal.discovery._walk.os.walk", side_effect=PermissionError):
-            results = walk_project_files(tmp_path, "package.json")
-            assert results == []
+        _deny_listing(monkeypatch, tmp_path.name)
+        with collect_read_diagnostics() as diags:
+            assert walk_project_files(tmp_path, "package.json") == []
+        assert [(d.path, d.reason) for d in diags] == [(tmp_path, _NOT_TRAVERSED)]
 
-    def test_permission_error_during_walk_iteration(self, tmp_path):
-        """PermissionError from the walk iterator should be handled."""
 
-        class BrokenWalk:
-            def __iter__(self):
-                return self
+_NOT_TRAVERSED = (
+    "directory could not be traversed (PermissionError); manifests under it were not scanned"
+)
 
-            def __next__(self):
-                raise PermissionError("denied")
 
-        with patch("licenseal.discovery._walk.os.walk", return_value=BrokenWalk()):
-            results = walk_project_files(tmp_path, "package.json")
-            assert results == []
+def _patch_stat(
+    monkeypatch: pytest.MonkeyPatch, answer: Callable[[Path, os.stat_result | None], object]
+) -> None:
+    """Let ``answer`` replace what ``Path.stat`` gives when it does not follow links.
+
+    ``answer`` gets the path and its real status (``None`` when there is no
+    such file) and returns a status, returns ``None`` to leave the call as it
+    is, or raises.
+    """
+    real_stat = Path.stat
+
+    def stat(self: Path, *, follow_symlinks: bool = True) -> object:
+        if not follow_symlinks:
+            try:
+                real = real_stat(self, follow_symlinks=False)
+            except FileNotFoundError:
+                real = None
+            answered = answer(self, real)
+            if answered is not None:
+                return answered
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", stat)
+
+
+class TestDirectoryThatCannotBeLookedInto:
+    """A directory of another owner (a container's data volume) is a gap, never a crash.
+
+    The refusal is simulated where it differs between Python versions: a stat
+    of something in the directory, which some answer with an exception.
+    """
+
+    @staticmethod
+    def _tree(root: Path) -> Path:
+        (root / "package.json").write_text(json.dumps({"name": "root"}))
+        (root / "z-last").mkdir()
+        (root / "z-last" / "package.json").write_text(json.dumps({"name": "last"}))
+        locked = root / "data"
+        locked.mkdir()
+        (locked / "package.json").write_text(json.dumps({"name": "unseen"}))
+        return locked
+
+    @staticmethod
+    def _refuse(monkeypatch: pytest.MonkeyPatch, refused: Callable[[Path], bool]) -> None:
+        def answer(path: Path, _real: object) -> None:
+            if refused(path):
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+        _patch_stat(monkeypatch, answer)
+
+    def test_no_search_permission(self, tmp_path, monkeypatch):
+        locked = self._tree(tmp_path)
+        self._refuse(monkeypatch, lambda path: locked in path.parents)
+        with collect_read_diagnostics() as diags:
+            found = walk_project_files(tmp_path, "package.json")
+        assert found == [tmp_path / "package.json", tmp_path / "z-last" / "package.json"]
+        assert [(d.path, d.reason, d.is_gap) for d in diags] == [(locked, _NOT_TRAVERSED, True)]
+
+    def test_directory_itself_cannot_be_examined(self, tmp_path, monkeypatch):
+        locked = self._tree(tmp_path)
+        self._refuse(monkeypatch, lambda path: path == locked)
+        with collect_read_diagnostics() as diags:
+            found = walk_project_files(tmp_path, "package.json")
+        assert found == [tmp_path / "package.json", tmp_path / "z-last" / "package.json"]
+        assert [(d.path, d.reason) for d in diags] == [(locked, _NOT_TRAVERSED)]
+
+    def test_excluded_directory_is_not_a_gap(self, tmp_path, monkeypatch):
+        # ``--exclude-dirs`` is what the user has to say that it does not matter.
+        locked = self._tree(tmp_path)
+        self._refuse(monkeypatch, lambda path: locked in path.parents)
+        with collect_read_diagnostics() as diags:
+            found = walk_project_files(
+                tmp_path, "package.json", exclude_paths=frozenset({locked.resolve()})
+            )
+        assert len(found) == 2
+        assert diags == []
+
+    def test_scan_goes_on_and_reports_the_gap(self, tmp_path, monkeypatch):
+        locked = self._tree(tmp_path)
+        (tmp_path / "requirements.txt").write_text("alpha==1.0\n")
+        self._refuse(monkeypatch, lambda path: locked in path.parents)
+        with collect_read_diagnostics() as diags:
+            deps, _ = discover_all_dependencies(tmp_path)
+        assert [d.name for d in deps] == ["alpha"]
+        assert {(d.path, d.reason) for d in diags} == {(locked, _NOT_TRAVERSED)}
+
+    @pytest.mark.skipif(
+        sys.platform == "win32" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+        reason="needs POSIX permissions, which root is not subject to",
+    )
+    @pytest.mark.parametrize("mode", [0o000, 0o400])
+    def test_real_permissions(self, tmp_path, mode):  # pragma: no cover - POSIX only
+        locked = self._tree(tmp_path)
+        locked.chmod(mode)
+        try:
+            with collect_read_diagnostics() as diags:
+                found = walk_project_files(tmp_path, "package.json")
+        finally:
+            locked.chmod(0o700)
+        assert found == [tmp_path / "package.json", tmp_path / "z-last" / "package.json"]
+        assert [(d.path, d.reason) for d in diags] == [(locked, _NOT_TRAVERSED)]
 
 
 _TOOL_CACHES = (
@@ -114,35 +216,80 @@ class TestSymlinkSkip:
         names = [str(r) for r in results]
         assert not any("linked" in n for n in names)
 
-    def test_symlink_skipped_via_mock_when_os_does_not_support_symlinks(self, tmp_path):
-        """Cover the symlink-skip branch deterministically on platforms (Windows
-        without Developer Mode, restricted CI runners) where ``Path.symlink_to``
-        raises and the real-OS test above is skipped. Patch ``Path.is_symlink``
-        to return True for a specific subdirectory so the walker takes the
-        ``continue`` branch without depending on filesystem capabilities.
-        """
-        from pathlib import Path
-
-        (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"real-pkg": "1.0"}}))
-        fake_link = tmp_path / "fake-link"
-        fake_link.mkdir()
-        (fake_link / "package.json").write_text(
-            json.dumps({"dependencies": {"behind-link": "1.0"}})
+    @pytest.mark.parametrize(
+        ("mode", "reparse_tag"),
+        [
+            pytest.param(stat.S_IFLNK | 0o777, 0, id="symlink"),
+            # What Windows gives for a directory junction: a directory, whose
+            # reparse tag marks it as standing for another path.
+            pytest.param(stat.S_IFDIR | 0o777, 0xA0000003, id="junction"),
+        ],
+    )
+    def test_directory_that_stands_for_another_is_not_entered(
+        self, tmp_path, monkeypatch, mode, reparse_tag
+    ):
+        # Simulated, for the systems that have no junctions and those that
+        # need a privilege for a symbolic link.
+        self._tree(tmp_path)
+        _patch_stat(
+            monkeypatch,
+            lambda path, _real: (
+                SimpleNamespace(st_mode=mode, st_reparse_tag=reparse_tag)
+                if path.name == "linked"
+                else None
+            ),
         )
+        with collect_read_diagnostics() as diags:
+            assert walk_project_files(tmp_path, "package.json") == [tmp_path / "package.json"]
+        assert diags == []
 
-        real_is_symlink = Path.is_symlink
+    def test_other_reparse_points_are_entered(self, tmp_path, monkeypatch):
+        # A directory a cloud-storage client keeps online is a reparse point
+        # too, and is the directory itself.
+        self._tree(tmp_path)
+        _patch_stat(
+            monkeypatch,
+            lambda path, _real: (
+                SimpleNamespace(st_mode=stat.S_IFDIR | 0o777, st_reparse_tag=0x9000701A)
+                if path.name == "linked"
+                else None
+            ),
+        )
+        assert walk_project_files(tmp_path, "package.json") == [
+            tmp_path / "package.json",
+            tmp_path / "linked" / "package.json",
+        ]
 
-        def fake_is_symlink(self):
-            if self.name == "fake-link":
-                return True
-            return real_is_symlink(self)
+    @staticmethod
+    def _tree(root: Path) -> None:
+        (root / "package.json").write_text(json.dumps({"name": "root"}))
+        (root / "linked").mkdir()
+        (root / "linked" / "package.json").write_text(json.dumps({"name": "linked"}))
 
-        with patch.object(Path, "is_symlink", fake_is_symlink):
-            results = walk_project_files(tmp_path, "package.json")
-        names = [str(r) for r in results]
-        # Root manifest is found; the symlink subtree is pruned.
-        assert any("package.json" in n for n in names)
-        assert not any("fake-link" in n for n in names)
+    @pytest.mark.skipif(sys.platform != "win32", reason="directory junctions are Windows only")
+    def test_real_junction_is_not_entered(self, tmp_path):  # pragma: no cover - Windows only
+        import _winapi
+
+        project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+        for directory in (project, elsewhere):
+            directory.mkdir()
+            (directory / "package.json").write_text(json.dumps({"name": directory.name}))
+        _winapi.CreateJunction(str(elsewhere), str(project / "linked"))
+        assert walk_project_files(project, "package.json") == [project / "package.json"]
+
+    def test_what_a_link_points_at_is_not_looked_at(self, tmp_path, monkeypatch):
+        # On Windows the mere question whether a link leads to a directory
+        # opens its target, which can be a network share.
+        entry = SimpleNamespace(name="linked", followed=[])
+
+        def is_dir(*, follow_symlinks: bool = True) -> bool:
+            entry.followed.append(follow_symlinks)
+            return False
+
+        entry.is_dir = is_dir
+        monkeypatch.setattr(os, "scandir", lambda _path: contextlib.nullcontext(iter([entry])))
+        assert walk_project_files(tmp_path, "package.json") == []
+        assert entry.followed == [False]
 
 
 class TestNestedGitAndExclude:

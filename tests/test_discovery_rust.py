@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import textwrap
 from pathlib import Path
-from unittest.mock import patch
 
 from licenseal.discovery import ProjectLicense, detect_project_license
-from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.rust.cargo_toml import (
     cargo_sources,
     detect_project_license_cargo_toml,
@@ -882,21 +880,6 @@ class TestRustWorkspaceDiscovery:
         assert detect_project_license(tmp_path) == ProjectLicense()
         # Scanned on its own, the member crate has its license.
         assert detect_project_license(tmp_path / "crate-a").license == "Apache-2.0"
-
-    def test_oserror_on_walk_returns_empty(self, tmp_path):
-        with patch("licenseal.discovery._walk.os.walk", side_effect=OSError("denied")):
-            assert walk_project_files(tmp_path, "Cargo.toml") == []
-
-    def test_permission_error_during_walk_returns_empty(self, tmp_path):
-        class BrokenWalk:
-            def __iter__(self):
-                return self
-
-            def __next__(self):
-                raise PermissionError("denied")
-
-        with patch("licenseal.discovery._walk.os.walk", return_value=BrokenWalk()):
-            assert walk_project_files(tmp_path, "Cargo.toml") == []
 
     def test_license_detection_survives_malformed_toml(self, tmp_path):
         # The root file is broken TOML: it declares nothing, and detection

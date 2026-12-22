@@ -244,7 +244,7 @@ A direct dependency must resolve to one version in both modes: the registry walk
 - A requirements include and a `file:` directive (`requirements.referenced_requirements`) are followed only when they resolve to a file inside the scanned directory, and a URL is refused on its text.
 - Any new parser that follows a content-derived path must use the same guard.
 
-**Directory walk.** Discovery uses `discovery._walk.walk_project_files`, which skips the directory names listed in `docs/concepts/discovery.md`, any directory with a `pyvenv.cfg` or its own `.git`, symlinked directories, and `--exclude-dirs` paths.
+**Directory walk.** Discovery uses `discovery._walk.walk_project_files`, which skips the directory names listed in `docs/concepts/discovery.md`, any directory with a `pyvenv.cfg` or its own `.git`, symlinked directories (on Windows, directory junctions as well), and `--exclude-dirs` paths. It looks at a link itself and never at what the link points at, which can be a network share.
 
 ## Adding a new ecosystem
 

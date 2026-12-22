@@ -15,7 +15,6 @@ import pytest
 
 from licenseal.discovery import ProjectLicense, detect_project_license, discover_all_dependencies
 from licenseal.discovery._read import collect_read_diagnostics
-from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.python.setup_py import (
     detect_project_license_setup_py,
     discover_setup_py_dependencies,
@@ -438,21 +437,6 @@ class TestSetupPyEdgeCases:
             # return their empty result.
             assert discover_setup_py_dependencies(tmp_path) == []
             assert detect_project_license_setup_py(tmp_path / "setup.py") == ""
-
-    def test_oserror_on_walk_returns_empty(self, tmp_path):
-        with patch("licenseal.discovery._walk.os.walk", side_effect=OSError("denied")):
-            assert walk_project_files(tmp_path, "setup.py") == []
-
-    def test_permission_error_during_walk_returns_empty(self, tmp_path):
-        class BrokenWalk:
-            def __iter__(self):
-                return self
-
-            def __next__(self):
-                raise PermissionError("denied")
-
-        with patch("licenseal.discovery._walk.os.walk", return_value=BrokenWalk()):
-            assert walk_project_files(tmp_path, "setup.py") == []
 
     def test_malformed_sibling_deps_file_is_skipped(self, tmp_path):
         # Bad sibling deps-table file must not abort setup.py extraction.

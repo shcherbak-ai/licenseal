@@ -90,7 +90,7 @@ def _write(path: Path, content: str) -> Path:
 
 
 def _deny_listing(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    """Make ``os.walk`` fail to list every directory called ``name``.
+    """Make the walk fail to list every directory called ``name``.
 
     The walk lists a directory with ``os.scandir``; the refusal is what Windows
     answers for a folder whose deletion waits on a handle another process holds.

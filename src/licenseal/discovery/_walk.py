@@ -17,7 +17,7 @@ from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import ParamSpec, TypeVar, cast
 
-from licenseal.discovery._read import record_walk_error
+from licenseal.discovery._read import is_link, record_walk_error
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
@@ -145,22 +145,43 @@ def with_scan_exclusions(func: Callable[_P, _T]) -> Callable[_P, _T]:
     return wrapper
 
 
+def _holds(directory: Path, name: str) -> bool:
+    """True when ``directory`` has an entry at ``name``; a link there is not followed.
+
+    ``Path.exists`` would do, but what it makes of a directory it may not
+    look into depends on the Python version: some answer False, some raise.
+    Here every error but "not found" is raised.
+    """
+    try:
+        (directory / name).stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _is_skipped(child: Path, exclude_paths: frozenset[Path]) -> bool:
     """True when a walk does not enter the directory ``child``.
 
-    Skipped: a name in ``BASE_SKIP_DIRS``; a symlinked directory; a
-    directory with its own ``.git`` (file or dir: a nested repository or a
-    submodule, which scanned as part of the parent almost always produces
-    noise); a directory with a ``pyvenv.cfg`` (the PEP 405 marker every
-    virtualenv carries at its root, so ``.venv/``, ``venv/``, ``env-3.11/``
-    are caught by marker rather than by name); and a directory whose
-    resolved path is in ``exclude_paths``.
+    Skipped: a name in ``BASE_SKIP_DIRS``; a symlinked directory or a
+    Windows directory junction; a directory whose resolved path is in
+    ``exclude_paths``; a directory with its own ``.git`` (file or dir: a
+    nested repository or a submodule, which scanned as part of the parent
+    almost always produces noise); and a directory with a ``pyvenv.cfg``
+    (the PEP 405 marker every virtualenv carries at its root, so ``.venv/``,
+    ``venv/``, ``env-3.11/`` are caught by marker rather than by name).
+
+    A directory that cannot be looked into is skipped too, and recorded as a
+    gap unless it is skipped for its name or excluded by the user.
     """
-    if child.name in BASE_SKIP_DIRS or child.is_symlink():
+    if child.name in BASE_SKIP_DIRS:
         return True
-    if (child / ".git").exists() or (child / "pyvenv.cfg").exists():
+    try:
+        if is_link(child) or (exclude_paths and child.resolve() in exclude_paths):
+            return True
+        return _holds(child, ".git") or _holds(child, "pyvenv.cfg")
+    except OSError as exc:
+        record_walk_error(child, exc)
         return True
-    return bool(exclude_paths) and child.resolve() in exclude_paths
 
 
 def is_walked_directory(directory: Path, project_path: Path) -> bool:
@@ -214,38 +235,38 @@ def _walk(
 ) -> list[Path]:
     """Walk ``project_path`` returning every file whose name matches ``predicate``.
 
-    Does not enter the directories :func:`_is_skipped` names:
-    ``BASE_SKIP_DIRS``, symlinked directories, any subdirectory that
-    contains its own ``.git`` or a ``pyvenv.cfg``, and any directory whose
-    resolved path is in ``exclude_paths``. ``exclude_paths`` must contain
-    pre-resolved absolute paths; the CLI handler is responsible for
-    resolving relative user input against ``--path``.
+    Does not enter the directories :func:`_is_skipped` names. A symbolic link
+    is listed among the files, by its own name: whether it leads to one that
+    may be read is settled when it is read. ``exclude_paths`` must contain
+    pre-resolved absolute paths; the CLI handler is responsible for resolving
+    relative user input against ``--path``.
     """
     if exclude_paths and project_path.resolve() in exclude_paths:
         return []
 
     results: list[Path] = []
-    try:
-        walk = os.walk(project_path, topdown=True, followlinks=False, onerror=record_walk_error)
-    except OSError:
-        return results
-    while True:
+    pending = [project_path]
+    while pending:
+        directory = pending.pop()
+        # ``os.walk`` would do, but it looks at what a symbolic link points at
+        # to tell whether it is a directory, and a link can point at a network
+        # share. Listing order is filesystem-dependent (hash order on ext4,
+        # stable on APFS): sorted, so first-match-wins consumers
+        # (project-license detection) and reports are deterministic.
         try:
-            dirpath, dirnames, filenames = next(walk)
-        except StopIteration:
-            break
-        except PermissionError:
-            break
-
-        kept = [name for name in dirnames if not _is_skipped(Path(dirpath, name), exclude_paths)]
-        dirnames[:] = sorted(kept)
-        # readdir order is filesystem-dependent (hash order on ext4, stable on
-        # APFS) — sort so first-match-wins consumers (project-license
-        # detection) and reports are deterministic across filesystems.
-        for fname in sorted(filenames):
-            if predicate(fname):
-                results.append(Path(dirpath) / fname)
-
+            with os.scandir(directory) as entries:
+                listed = sorted((e.name, e.is_dir(follow_symlinks=False)) for e in entries)
+        except OSError as exc:
+            record_walk_error(directory, exc)
+            continue
+        entered: list[Path] = []
+        for name, is_directory in listed:
+            if not is_directory:
+                if predicate(name):
+                    results.append(directory / name)
+            elif not _is_skipped(directory / name, exclude_paths):
+                entered.append(directory / name)
+        pending.extend(reversed(entered))
     return results
 
 
@@ -260,7 +281,7 @@ def walk_project_files(
     Exact-match form. For glob-style matching (e.g. ``requirements*.txt``)
     use :func:`walk_project_files_matching` with a predicate.
 
-    Returns paths in ``os.walk`` order (root first, then depth-first, files
+    Returns paths in top-down order (root first, then depth-first, files
     within each directory sorted by name), so the root manifest — if
     present — sorts ahead of nested ones and ties resolve deterministically
     on every filesystem.

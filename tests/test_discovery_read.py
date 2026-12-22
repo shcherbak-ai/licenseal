@@ -455,19 +455,11 @@ class TestRecordHelpers:
         assert len(diags) == 1
         assert diags[0].is_gap and "not valid XML" in diags[0].reason
 
-    def test_record_walk_error_with_filename(self):
-        exc = OSError("denied")
-        exc.filename = "/some/dir"
+    def test_record_walk_error(self, tmp_path: Path):
         with collect_read_diagnostics() as diags:
-            record_walk_error(exc)
-        assert len(diags) == 1
-        assert diags[0].is_gap
-        assert "could not be traversed" in diags[0].reason
-
-    def test_record_walk_error_without_filename(self):
-        with collect_read_diagnostics() as diags:
-            record_walk_error(OSError("no filename"))
-        assert len(diags) == 1 and diags[0].is_gap
+            record_walk_error(tmp_path / "data", PermissionError("denied"))
+        assert [(d.path, d.is_gap) for d in diags] == [(tmp_path / "data", True)]
+        assert "could not be traversed (PermissionError)" in diags[0].reason
 
 
 class TestRejectedPathReference:
