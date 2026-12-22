@@ -150,6 +150,11 @@ def _is_read(manifest: Path, pattern: str, scan_root: Path) -> bool:
     return path_origin("/".join(literal), manifest.parent, scan_root) is None
 
 
+def _directory(manifest: Path, project_path: Path) -> str:
+    """The directory of a manifest, relative to the scanned directory."""
+    return manifest.parent.relative_to(project_path).as_posix()
+
+
 @dataclass(frozen=True)
 class _Sources:
     """What a composer.json, and the composer.lock beside it, say of where packages come from."""
@@ -158,8 +163,9 @@ class _Sources:
     # Package key → origin of every package they locate: ``None`` for the
     # project's own, empty for a registry package.
     origins: dict[str, str | None]
-    # The directories of the packages its ``path`` repositories hold.
-    holds: frozenset[Path]
+    # The directories of the packages its ``path`` repositories hold, relative
+    # to the scanned directory.
+    holds: frozenset[str]
     # Types of the repositories that provide packages it does not name, each
     # once, in declaration order.
     unmapped: tuple[str, ...]
@@ -168,15 +174,15 @@ class _Sources:
 def _read_sources(
     manifest: Path,
     data: dict[str, Any],
-    names_by_dir: dict[Path, str],
+    names_by_dir: dict[str, str],
     project_path: Path,
     lockfiles_read: bool,
 ) -> _Sources:
     """Read the ``repositories`` of a composer.json, and the composer.lock beside it.
 
     ``names_by_dir`` maps the directory of each composer.json in the scanned
-    tree to the name it declares: a ``path`` repository holds those its URL
-    matches.
+    tree, relative to the scanned directory, to the name it declares: a
+    ``path`` repository holds those its URL matches.
 
     A version-control repository and an ``artifact`` repository (a directory
     of archives) say nothing about what they hold, and neither does a
@@ -184,18 +190,15 @@ def _read_sources(
     all of them.
     """
     repositories = composer_repositories(manifest, data)
-    base = manifest.parent.relative_to(project_path).as_posix()
-    held: set[Path] = set()
+    held: set[str] = set()
     unmapped: dict[str, None] = {}
     for kind, repository in repositories:
         if kind == "path":
             for pattern in _path_patterns(manifest, repository_url(manifest, repository)):
-                located = posixpath.normpath(posixpath.join(base, pattern))
-                held.update(
-                    directory
-                    for directory in names_by_dir
-                    if _is_match(directory.relative_to(project_path).as_posix(), located)
+                located = posixpath.normpath(
+                    posixpath.join(_directory(manifest, project_path), pattern)
                 )
+                held.update(d for d in names_by_dir if _is_match(d, located))
                 if not _is_read(manifest, pattern, project_path):
                     unmapped[kind] = None
         elif kind in VCS_REPOSITORY_TYPES or kind == "artifact":
@@ -250,7 +253,7 @@ def discover_composer_dependencies(
         if (data := root_table(manifest, load_json(manifest))) is not None
     ]
     names_by_dir = {
-        manifest.parent: name
+        _directory(manifest, project_path): name
         for manifest, data in parsed
         if (name := typed_field(manifest, data, "name", str, '"name"'))
     }
@@ -263,7 +266,8 @@ def discover_composer_dependencies(
     filtered = 0
     unanswered: set[Path] = set()
     for (manifest, data), own in zip(parsed, sources, strict=True):
-        consulted = [own, *(s for s in sources if s is not own and manifest.parent in s.holds)]
+        directory = _directory(manifest, project_path)
+        consulted = [own, *(s for s in sources if s is not own and directory in s.holds)]
         for field_name, group in (
             ("require", DependencyGroup.PROD),
             ("require-dev", DependencyGroup.DEV),
