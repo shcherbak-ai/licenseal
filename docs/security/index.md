@@ -30,7 +30,7 @@ licenseal's input is **manifests and lockfiles on disk** plus **HTTPS reads from
 
 Four manifest constructs name other files to read. Each is followed only when its value is a relative path:
 
-- An MSBuild `<Import Project="…">` in `Directory.Build.props` / `.targets`, and a `go.work` `use` directory, are followed through `..`, so the file read can be outside the scanned directory.
+- An MSBuild `<Import Project="…">` in `Directory.Build.props` / `.targets` and `Directory.Packages.props` (a path from the directory of the importing file counts as relative), and a `go.work` `use` directory, are followed through `..`, so the file read can be outside the scanned directory.
 - A `-r` / `--requirement` line in a requirements file, and a setuptools `file:` directive in `setup.cfg` or `pyproject.toml`, are followed only when they resolve to a file inside the scanned directory. A URL is never fetched, and `-c` / `--constraint` files are never read.
 
 A rooted, drive-qualified, UNC, or device path is rejected by a lexical check before any filesystem call (on Windows, the first call on such a path can open a connection to a network share), and the manifest that contains it is reported as an [analysis gap](../concepts/check-failures.md#analysis-gaps).

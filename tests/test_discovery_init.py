@@ -190,9 +190,8 @@ class TestPolyglotDiscovery:
 class TestDotnetIntegration:
     """Integration tests for the .NET section of ``discover_all_dependencies``.
 
-    The .NET path stitches .csproj-emitted deps against
-    ``Directory.Packages.props`` (CPM) and ``Directory.Build.props`` (MSBuild
-    property scope). These tests exercise that cross-file resolution.
+    A project file takes versions from ``Directory.Packages.props`` (CPM) and
+    properties from ``Directory.Build.props``.
     """
 
     def _write(self, path: Path, text: str) -> None:
@@ -264,10 +263,8 @@ class TestDotnetIntegration:
 
     def test_global_package_reference_materialized_as_dev(self, tmp_path):
         # GlobalPackageReference packages apply implicitly to every project under
-        # the props subtree (analyzers, source-link tooling); the csproj parser
-        # never sees them. The aggregator must materialize each as a direct DEV
-        # dependency so its license still gets checked instead of being silently
-        # dropped.
+        # the props subtree (analyzers, source-link tooling). Each is a direct
+        # DEV dependency, so its license gets checked.
         from licenseal.models import DependencyGroup
 
         self._write(
@@ -289,7 +286,6 @@ class TestDotnetIntegration:
         )
         deps, _ = discover_all_dependencies(tmp_path)
         dotnet = {d.name: d for d in deps if d.ecosystem == Ecosystem.DOTNET}
-        assert "StyleCop.Analyzers" in dotnet  # was silently dropped before
         gpr = dotnet["StyleCop.Analyzers"]
         assert gpr.group == DependencyGroup.DEV
         assert gpr.version_constraint == "1.2.0-beta.556"
@@ -372,8 +368,8 @@ class TestDotnetIntegration:
         assert dotnet[0].version_constraint == "$(MissingProp)"
 
     def test_cpm_and_build_props_stitch_into_choose_branch_references(self, tmp_path):
-        # References inside <Choose> branches go through the same two
-        # passes as the ones in the project body.
+        # References inside <Choose> branches take their versions as the ones
+        # in the project body do.
         self._write(
             tmp_path / "Directory.Packages.props",
             """<Project>
@@ -441,10 +437,7 @@ class TestDotnetIntegration:
         assert "dotnet" in counts
         assert counts["dotnet"] == 0
 
-    def test_no_cpm_or_build_props_means_no_stitch_pass(self, tmp_path):
-        # When neither file exists, ``_stitch_dotnet_versions`` short-
-        # circuits (no work to do). Just confirm the regular discovery
-        # output flows through unchanged.
+    def test_project_file_alone(self, tmp_path):
         self._write(
             tmp_path / "App.csproj",
             """<Project Sdk="Microsoft.NET.Sdk">
@@ -457,9 +450,7 @@ class TestDotnetIntegration:
         dotnet = [d for d in deps if d.ecosystem == Ecosystem.DOTNET]
         assert dotnet[0].version_constraint == "1.0"
 
-    def test_non_dotnet_deps_passthrough_in_stitcher(self, tmp_path):
-        # Python deps flow through the stitcher unchanged — the function
-        # only touches Ecosystem.DOTNET deps.
+    def test_central_version_beside_a_python_project(self, tmp_path):
         self._write(
             tmp_path / "pyproject.toml",
             """[project]
@@ -490,13 +481,8 @@ dependencies = ["fastapi>=0.110"]
         assert any(d.name == "fastapi" for d in python)
         assert dotnet[0].version_constraint == "13.0.1"
 
-    def test_csproj_dep_without_source_passthrough(self, tmp_path):
-        # Edge case: if a .NET Dependency somehow has empty source (shouldn't
-        # happen with the current parser but the stitcher guards against
-        # it), the stitcher must leave it alone.
-        # Achieved via a Paket dep — its source field is the paket.dependencies
-        # relative path so it's non-empty, but the stitcher skips it because
-        # paket deps don't use CPM/build-props.
+    def test_paket_dependency_takes_no_central_version(self, tmp_path):
+        # Central Package Management is NuGet's own.
         self._write(
             tmp_path / "Directory.Packages.props",
             """<Project>
@@ -514,39 +500,9 @@ dependencies = ["fastapi>=0.110"]
         paket = next(d for d in dotnet if d.source == "paket.dependencies")
         assert paket.version_constraint == ""
 
-    def test_dotnet_dep_with_empty_source_passthrough_in_stitcher(self):
-        # Direct unit test for ``_stitch_dotnet_versions``: a Dependency
-        # carrying ecosystem=DOTNET but empty source skips the stitching
-        # logic (defensive guard against malformed callers).
-        from licenseal.discovery import _stitch_dotnet_versions
-        from licenseal.discovery.dotnet import CpmData
-        from licenseal.models import Dependency, DependencyGroup
-
-        dep_no_source = Dependency(
-            name="X",
-            version_constraint="",
-            ecosystem=Ecosystem.DOTNET,
-            group=DependencyGroup.PROD,
-            source="",
-        )
-        # Provide non-empty cpm_files so the early-exit short-circuit
-        # doesn't fire; the loop must reach the per-dep guard and
-        # passthrough.
-        cpm_files = {
-            Path("/somewhere"): CpmData(versions={"x": "1.0"}),
-        }
-        out = _stitch_dotnet_versions(
-            [dep_no_source],
-            project_path=Path("/project"),
-            cpm_files=cpm_files,
-            build_props_files={},
-        )
-        assert out == [dep_no_source]
-
     def test_cpm_present_but_package_not_declared_keeps_empty(self, tmp_path):
         # The CPM file exists but doesn't declare this specific package's
-        # version → ``lookup_version`` returns empty and the dep retains
-        # its empty version_constraint.
+        # version.
         self._write(
             tmp_path / "Directory.Packages.props",
             """<Project>
@@ -571,9 +527,8 @@ dependencies = ["fastapi>=0.110"]
         assert target.version_constraint == ""
 
     def test_property_token_with_no_applicable_build_props_stays_literal(self, tmp_path):
-        # A Directory.Build.props exists in a sibling tree (NOT an ancestor),
-        # so ``closest_build_props`` returns empty for our project. The
-        # property token stays literal.
+        # A Directory.Build.props in a sibling tree is not above the project,
+        # so the property token stays literal.
         self._write(
             tmp_path / "unrelated" / "Directory.Build.props",
             """<Project>

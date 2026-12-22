@@ -53,6 +53,6 @@ A lockfile above the scanned directory is not read. When the package's lockfile 
 
 ## Files outside the scanned directory
 
-Two references are followed out of the scanned directory, and only when they are relative paths: an MSBuild `<Import>` in a `Directory.Build` file, and a `go.work` `use` directory. See the [security model](../security/index.md#manifests-and-registries-only).
+Two references are followed out of the scanned directory, and only when they are relative paths: an MSBuild `<Import>` in a `Directory.Build` file or `Directory.Packages.props`, and a `go.work` `use` directory. See the [security model](../security/index.md#manifests-and-registries-only).
 
 A manifest or lockfile that is a symbolic link is read only when it leads to a file inside the scanned directory. Any other is an [analysis gap](check-failures.md#analysis-gaps).

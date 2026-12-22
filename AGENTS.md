@@ -59,10 +59,9 @@ src/licenseal/
       build_gradle.py         build.gradle[.kts], a static parser for the declarations written out; docs/ecosystems/java.md lists what it skips
       gradle_lockfile.py      gradle.lockfile (PROD/DEV split by classpath)
     dotnet/
-      csproj.py               .csproj / .fsproj / .vbproj (SDK-style and legacy); CPM versions and `$(Property)` tokens are stitched in discovery/__init__.py
+      _msbuild.py             Evaluates MSBuild files in the order a build imports them: properties first, then items; conditions and `<Import>`
+      csproj.py               The dependencies of .csproj / .fsproj / .vbproj (SDK-style and legacy), Directory.Build.props / .targets, and Directory.Packages.props (Central Package Management)
       packages_config.py      packages.config (legacy NuGet 2.x)
-      directory_packages_props.py  Directory.Packages.props (Central Package Management)
-      directory_build_props.py     Directory.Build.props / .targets (property inheritance, `<Import>` resolution, their own `<PackageReference>` items)
       paket.py                paket.dependencies and paket.lock; the more-indented lines under a lock package are edges, never packages
       lockfiles.py            packages.lock.json and project.assets.json (edge-aware, unioned across target frameworks)
     php/
@@ -248,7 +247,7 @@ A direct dependency must resolve to one version in both modes: the registry walk
 - **`go.work` `replace`.** `read_go_workspace` returns the directives of the scanned directory's `go.work`, keyed by the `go.mod` of each relative `use` directory. `_replacement` consults them first: one that names the module, at the required version or at every version, overrides that `go.mod`'s own directives. A local path in `go.work` is resolved from the directory of `go.work`. A `go.mod` that `go.work` does not `use` is unaffected.
 - **Workspace-local modules** are not published, so a lookup for one fails. `read_go_workspace` (`discovery/go/go_mod.py`) collects them from every in-tree `go.mod`'s `module <path>` declaration and from the relative `use <dir>` directives of the scanned directory's `go.work`, targets outside the project tree included. The set is applied twice: discovery drops the direct deps whose name matches, and `_resolve_go_transitive` drops matching `go.sum` rows, which a sibling once imported as a versioned requirement can leave behind.
 
-**Paths taken from manifest content.** Four parsers follow a path written inside a manifest: `<Import Project="…">` in `Directory.Build.props` / `.targets`, `go.work` `use`, `-r` / `--requirement` in a requirements file, and a setuptools `file:` directive (`setup.cfg` `install_requires` / `extras_require`, `[tool.setuptools.dynamic]` in `pyproject.toml`).
+**Paths taken from manifest content.** Four parsers follow a path written inside a manifest: `<Import Project="…">` in the shared MSBuild files, `go.work` `use`, `-r` / `--requirement` in a requirements file, and a setuptools `file:` directive (`setup.cfg` `install_requires` / `extras_require`, `[tool.setuptools.dynamic]` in `pyproject.toml`).
 
 - Each passes the raw value to `discovery/_read.py:rejected_path_reference` before joining or resolving it. A rooted, drive-qualified, UNC, or device value is rejected and recorded as a gap on the manifest that contains it.
 - The check is lexical and must stay ahead of every filesystem call: `Path.resolve()` is itself I/O, and on Windows a UNC path reaching it can open an SMB connection.

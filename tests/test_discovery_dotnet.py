@@ -10,106 +10,59 @@ from licenseal.discovery import ProjectLicense, detect_project_license, discover
 from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery.dotnet import (
     detect_project_license_csproj,
-    discover_csproj_dependencies,
+    discover_msbuild_dependencies,
 )
+from licenseal.discovery.dotnet._msbuild import local_name
 from licenseal.discovery.dotnet.csproj import (
-    _CsprojData,
-    _CsprojDep,
     _discover_workspace_local_project_ids,
-    _expand_properties,
-    _is_dev_package_ref,
-    _parse_csproj,
-    _strip_ns,
+    _is_dev_condition,
 )
-from licenseal.models import Dependency, DependencyGroup, Ecosystem
+from licenseal.models import DependencyGroup, Ecosystem
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _read(tmp_path: Path, text: str) -> list[tuple[str, str, DependencyGroup]]:
+    """``(name, version, group)`` of what a project file with this content declares."""
+    _write(tmp_path / "App.csproj", text)
+    deps, _ = discover_msbuild_dependencies(tmp_path)
+    return [(d.name, d.version_constraint, d.group) for d in deps]
+
 
 # ---------------------------------------------------------------------------
-# _strip_ns
+# local_name
 # ---------------------------------------------------------------------------
 
 
-class TestStripNs:
+class TestLocalName:
     def test_strips_msbuild_2003_namespace(self):
-        assert (
-            _strip_ns("{http://schemas.microsoft.com/developer/msbuild/2003}Project") == "Project"
-        )
-        assert (
-            _strip_ns("{http://schemas.microsoft.com/developer/msbuild/2003}PackageReference")
-            == "PackageReference"
-        )
+        namespace = "{http://schemas.microsoft.com/developer/msbuild/2003}"
+        assert local_name(f"{namespace}PackageReference") == "packagereference"
 
-    def test_no_namespace_returns_unchanged(self):
+    def test_name_without_a_namespace(self):
         # SDK-style projects have no XML namespace.
-        assert _strip_ns("Project") == "Project"
-        assert _strip_ns("PackageReference") == "PackageReference"
+        assert local_name("PackageReference") == "packagereference"
 
     def test_unrelated_namespace_left_intact(self):
         # We only strip the canonical MSBuild 2003 namespace; an unrelated
         # namespace is not our concern.
-        assert _strip_ns("{http://example.com/foo}Bar") == "{http://example.com/foo}Bar"
+        assert local_name("{http://example.com/foo}Bar") == "{http://example.com/foo}bar"
 
 
 # ---------------------------------------------------------------------------
-# _expand_properties
+# _is_dev_condition
 # ---------------------------------------------------------------------------
 
 
-class TestExpandProperties:
-    def test_known_property_substituted(self):
-        assert _expand_properties("$(MyVersion)", {"MyVersion": "1.2.3"}) == "1.2.3"
-
-    def test_unknown_property_left_literal(self):
-        # The resolver detects ``$(`` and routes to UNKNOWN, which is the
-        # correct posture for build-time-only properties.
-        assert _expand_properties("$(Unknown)", {"Other": "1.0"}) == "$(Unknown)"
-
-    def test_no_property_returns_unchanged(self):
-        assert _expand_properties("13.0.1", {"Anything": "x"}) == "13.0.1"
-
-    def test_empty_value_returns_unchanged(self):
-        assert _expand_properties("", {"X": "y"}) == ""
-
-    def test_multiple_properties_in_one_value(self):
-        result = _expand_properties("$(Major).$(Minor)", {"Major": "1", "Minor": "2"})
-        assert result == "1.2"
-
-    def test_whitespace_around_property_name_tolerated(self):
-        # MSBuild tolerates ``$( Name )`` with surrounding whitespace.
-        assert _expand_properties("$( MyVersion )", {"MyVersion": "1.0"}) == "1.0"
-
-    def test_no_substitution_token_short_circuits(self):
-        # The function short-circuits when no ``$(`` is present (perf path).
-        assert _expand_properties("just a string", {}) == "just a string"
-
-
-# ---------------------------------------------------------------------------
-# _is_dev_package_ref
-# ---------------------------------------------------------------------------
-
-
-class TestIsDevPackageRef:
-    def test_private_assets_all_marks_dev(self):
-        assert _is_dev_package_ref(None, private_assets="all", condition="") is True
-
-    def test_private_assets_other_value_stays_prod(self):
-        # Only the exact ``all`` value is the dev hint; other values (e.g.
-        # ``compile``, ``analyzers``, comma-lists) flow through as PROD.
-        assert _is_dev_package_ref(None, private_assets="compile", condition="") is False
-
-    def test_debug_configuration_condition_marks_dev(self):
-        cond = "'$(Configuration)' == 'Debug'"
-        assert _is_dev_package_ref(None, private_assets="", condition=cond) is True
-
-    def test_istestproject_condition_marks_dev(self):
-        cond = "'$(IsTestProject)' == 'true'"
-        assert _is_dev_package_ref(None, private_assets="", condition=cond) is True
-
+class TestIsDevCondition:
     def test_unrelated_condition_stays_prod(self):
-        cond = "'$(TargetFramework)' == 'net8.0'"
-        assert _is_dev_package_ref(None, private_assets="", condition=cond) is False
+        assert _is_dev_condition("'$(TargetFramework)' == 'net8.0'") is False
 
-    def test_no_attrs_stays_prod(self):
-        assert _is_dev_package_ref(None, private_assets="", condition="") is False
+    def test_no_condition_stays_prod(self):
+        assert _is_dev_condition("") is False
 
     @pytest.mark.parametrize(
         "cond",
@@ -122,7 +75,7 @@ class TestIsDevPackageRef:
         ],
     )
     def test_whole_dev_condition_ignores_case_and_spacing(self, cond):
-        assert _is_dev_package_ref(None, private_assets="", condition=cond) is True
+        assert _is_dev_condition(cond) is True
 
     @pytest.mark.parametrize(
         "cond",
@@ -142,15 +95,15 @@ class TestIsDevPackageRef:
         ],
     )
     def test_condition_that_only_contains_a_dev_comparison_stays_prod(self, cond):
-        assert _is_dev_package_ref(None, private_assets="", condition=cond) is False
+        assert _is_dev_condition(cond) is False
 
 
 # ---------------------------------------------------------------------------
-# _parse_csproj — SDK-style
+# SDK-style project files
 # ---------------------------------------------------------------------------
 
 
-class TestParseCsprojSdkStyle:
+class TestSdkStyleProject:
     def test_simple_package_reference_attr_version(self, tmp_path):
         text = """<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -160,13 +113,7 @@ class TestParseCsprojSdkStyle:
     <PackageReference Include="Newtonsoft.Json" Version="13.0.1" />
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "MyApp.csproj")
-        assert data is not None
-        assert data.project_id == "MyApp"
-        assert len(data.package_refs) == 1
-        assert data.package_refs[0].package_id == "Newtonsoft.Json"
-        assert data.package_refs[0].version == "13.0.1"
-        assert data.package_refs[0].group == DependencyGroup.PROD
+        assert _read(tmp_path, text) == [("Newtonsoft.Json", "13.0.1", DependencyGroup.PROD)]
 
     def test_nested_version_element(self, tmp_path):
         text = """<Project Sdk="Microsoft.NET.Sdk">
@@ -176,10 +123,7 @@ class TestParseCsprojSdkStyle:
     </PackageReference>
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "App.csproj")
-        assert data is not None
-        assert data.package_refs[0].package_id == "Serilog"
-        assert data.package_refs[0].version == "3.1.1"
+        assert _read(tmp_path, text) == [("Serilog", "3.1.1", DependencyGroup.PROD)]
 
     def test_private_assets_all_classifies_as_dev(self, tmp_path):
         text = """<Project Sdk="Microsoft.NET.Sdk">
@@ -187,24 +131,18 @@ class TestParseCsprojSdkStyle:
     <PackageReference Include="xunit" Version="2.6.1" PrivateAssets="all" />
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "Tests.csproj")
-        assert data is not None
-        assert data.package_refs[0].group == DependencyGroup.DEV
+        assert _read(tmp_path, text) == [("xunit", "2.6.1", DependencyGroup.DEV)]
 
-    def test_project_reference_captured_separately_not_as_dep(self, tmp_path):
-        # ProjectReference is an in-tree project link, NOT a NuGet dep.
+    def test_project_reference_is_not_a_package(self, tmp_path):
+        # A link to a project of the scanned tree is no dependency.
+        (tmp_path / "Other").mkdir()
         text = """<Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
-    <ProjectReference Include="..\\Other\\Other.csproj" />
+    <ProjectReference Include="Other\\Other.csproj" />
     <PackageReference Include="RealDep" Version="1.0" />
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "App.csproj")
-        assert data is not None
-        # Only RealDep is a package; the ProjectReference is captured separately.
-        assert len(data.package_refs) == 1
-        assert data.package_refs[0].package_id == "RealDep"
-        assert "..\\Other\\Other.csproj" in data.project_refs
+        assert _read(tmp_path, text) == [("RealDep", "1.0", DependencyGroup.PROD)]
 
     def test_empty_include_skipped(self, tmp_path):
         # A PackageReference with no Include attribute is malformed; skip it
@@ -215,24 +153,16 @@ class TestParseCsprojSdkStyle:
     <PackageReference Include="ValidDep" Version="2.0" />
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "App.csproj")
-        assert data is not None
-        assert len(data.package_refs) == 1
-        assert data.package_refs[0].package_id == "ValidDep"
+        assert _read(tmp_path, text) == [("ValidDep", "2.0", DependencyGroup.PROD)]
 
     def test_no_version_leaves_constraint_empty(self, tmp_path):
-        # Central Package Management case: the .csproj has no Version
-        # attribute, expecting Directory.Packages.props to supply it.
-        # This parser leaves the field empty for the CPM stitching layer.
+        # Nothing gives the package a version: no Directory.Packages.props.
         text = """<Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Logging" />
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "App.csproj")
-        assert data is not None
-        assert data.package_refs[0].package_id == "Microsoft.Extensions.Logging"
-        assert data.package_refs[0].version == ""
+        assert _read(tmp_path, text) == [("Microsoft.Extensions.Logging", "", DependencyGroup.PROD)]
 
     def test_property_expansion_in_version_attribute(self, tmp_path):
         text = """<Project Sdk="Microsoft.NET.Sdk">
@@ -243,31 +173,17 @@ class TestParseCsprojSdkStyle:
     <PackageReference Include="Newtonsoft.Json" Version="$(NewtonsoftVersion)" />
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "App.csproj")
-        assert data is not None
-        assert data.package_refs[0].version == "13.0.1"
+        assert _read(tmp_path, text) == [("Newtonsoft.Json", "13.0.1", DependencyGroup.PROD)]
 
     def test_unresolved_property_left_literal(self, tmp_path):
-        # When the property isn't declared anywhere this parser can see,
-        # leave the literal token. The resolver detects $( and UNKNOWNs it.
+        # When no file declares the property, the literal token is kept. The
+        # resolver detects $( and UNKNOWNs it.
         text = """<Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <PackageReference Include="ExternalProp" Version="$(NotDeclared)" />
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "App.csproj")
-        assert data is not None
-        assert data.package_refs[0].version == "$(NotDeclared)"
-
-    def test_packageid_property_overrides_filename_for_project_id(self, tmp_path):
-        text = """<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <PackageId>Authored.Package.Name</PackageId>
-  </PropertyGroup>
-</Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "Different.csproj")
-        assert data is not None
-        assert data.project_id == "Authored.Package.Name"
+        assert _read(tmp_path, text) == [("ExternalProp", "$(NotDeclared)", DependencyGroup.PROD)]
 
     def test_unrecognized_root_child_ignored(self, tmp_path):
         # ``<Target>``, ``<Import>``, ``<UsingTask>`` etc. are valid MSBuild
@@ -280,10 +196,7 @@ class TestParseCsprojSdkStyle:
     <PackageReference Include="OnlyOne" Version="1.0" />
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "App.csproj")
-        assert data is not None
-        assert len(data.package_refs) == 1
-        assert data.package_refs[0].package_id == "OnlyOne"
+        assert _read(tmp_path, text) == [("OnlyOne", "1.0", DependencyGroup.PROD)]
 
     def test_unrecognized_itemgroup_child_ignored(self, tmp_path):
         # ItemGroup can carry many item types (Reference, Compile, Content,
@@ -297,23 +210,17 @@ class TestParseCsprojSdkStyle:
     <PackageReference Include="OnlyOne" Version="1.0" />
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "App.csproj")
-        assert data is not None
-        assert len(data.package_refs) == 1
-        assert len(data.project_refs) == 0
+        assert _read(tmp_path, text) == [("OnlyOne", "1.0", DependencyGroup.PROD)]
 
     def test_empty_project_reference_include_skipped(self, tmp_path):
-        # A ProjectReference with whitespace-only Include is malformed and
-        # must not pollute project_refs.
+        # A ProjectReference with whitespace-only Include names no project.
         text = """<Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <ProjectReference Include="   " />
     <ProjectReference Include="..\\Real\\Real.csproj" />
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "App.csproj")
-        assert data is not None
-        assert data.project_refs == ["..\\Real\\Real.csproj"]
+        assert _read(tmp_path, text) == [("Real", "", DependencyGroup.PROD)]
 
     def test_package_reference_with_non_version_children_ignored(self, tmp_path):
         # A nested element that isn't <Version> (e.g. <ExcludeAssets>,
@@ -328,10 +235,7 @@ class TestParseCsprojSdkStyle:
     </PackageReference>
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "App.csproj")
-        assert data is not None
-        assert len(data.package_refs) == 1
-        assert data.package_refs[0].version == "2.0.0"
+        assert _read(tmp_path, text) == [("HasOtherChildren", "2.0.0", DependencyGroup.PROD)]
 
     def test_package_reference_with_empty_version_child_falls_through(self, tmp_path):
         # A <PackageReference><Version></Version></PackageReference> with an
@@ -344,9 +248,7 @@ class TestParseCsprojSdkStyle:
     </PackageReference>
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "App.csproj")
-        assert data is not None
-        assert data.package_refs[0].version == ""
+        assert _read(tmp_path, text) == [("EmptyVersionChild", "", DependencyGroup.PROD)]
 
     def test_private_assets_child_element_classifies_as_dev(self, tmp_path):
         # The element form is the same metadata as the attribute form. An
@@ -366,9 +268,7 @@ class TestParseCsprojSdkStyle:
     <PackageReference Include="AttributeAll" Version="1.0.0" PrivateAssets="all" />
   </ItemGroup>
 </Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "App.csproj")
-        assert data is not None
-        assert {ref.package_id: ref.group for ref in data.package_refs} == {
+        assert {name: group for name, _, group in _read(tmp_path, text)} == {
             "ElementAll": DependencyGroup.DEV,
             "EmptyAttribute": DependencyGroup.DEV,
             "ElementPartial": DependencyGroup.PROD,
@@ -383,9 +283,9 @@ class TestParseCsprojSdkStyle:
 
 class TestChooseBranchesAndReferenceMetadata:
     def test_references_of_every_choose_branch_are_unioned(self, tmp_path):
-        # Branch conditions are not evaluated: each branch's references are
-        # emitted, a nested <Choose> included, with the project's properties
-        # and the per-reference DEV rules applied as outside a <Choose>.
+        # Each branch's references are emitted, a nested <Choose> included,
+        # with the project's properties and the per-reference DEV rules
+        # applied as outside a <Choose>.
         (tmp_path / "Sibling").mkdir()
         _write(
             tmp_path / "App.csproj",
@@ -424,23 +324,17 @@ class TestChooseBranchesAndReferenceMetadata:
         )
         deps, _ = discover_all_dependencies(tmp_path)
         assert [(d.name, d.version_constraint, d.group, d.source) for d in deps] == [
-            ("Plain.Lib", "6.0.0", DependencyGroup.PROD, "App.csproj"),
             ("Legacy.Lib", "1.0.0", DependencyGroup.PROD, "App.csproj"),
             ("Token.Lib", "5.0.0", DependencyGroup.PROD, "App.csproj"),
+            ("Nested.Lib", "2.0.0", DependencyGroup.PROD, "App.csproj"),
             ("Modern.Lib", "3.0.0", DependencyGroup.PROD, "App.csproj"),
             ("Tool.Lib", "4.0.0", DependencyGroup.DEV, "App.csproj"),
-            ("Nested.Lib", "2.0.0", DependencyGroup.PROD, "App.csproj"),
+            ("Plain.Lib", "6.0.0", DependencyGroup.PROD, "App.csproj"),
         ]
-        data = _parse_csproj(
-            (tmp_path / "App.csproj").read_bytes(), source_path=tmp_path / "App.csproj"
-        )
-        assert data is not None
-        assert data.project_refs == ["Sibling\\Sibling.csproj"]
 
-    def test_property_set_inside_a_branch_stays_out_of_the_project_scope(self, tmp_path):
-        # Which branch a build takes is unknown, so a branch's own
-        # <PropertyGroup> neither fills a version token nor renames the
-        # project. The token stays literal for the resolver to report.
+    def test_property_set_in_every_branch_gives_one_version_for_each(self, tmp_path):
+        # Which branch a build takes is unknown, so both values are possible
+        # ones. Neither branch renames the project.
         _write(
             tmp_path / "App.csproj",
             """<Project Sdk="Microsoft.NET.Sdk">
@@ -466,10 +360,12 @@ class TestChooseBranchesAndReferenceMetadata:
 </Project>""",
         )
         deps, _ = discover_all_dependencies(tmp_path)
-        assert {(d.name, d.version_constraint) for d in deps} == {
-            ("Branch.Lib", "$(LibVersion)"),
-            ("Root.Lib", "$(LibVersion)"),
-        }
+        assert [(d.name, d.version_constraint) for d in deps] == [
+            ("Branch.Lib", "1.0.0"),
+            ("Branch.Lib", "2.0.0"),
+            ("Root.Lib", "1.0.0"),
+            ("Root.Lib", "2.0.0"),
+        ]
         assert _discover_workspace_local_project_ids(tmp_path) == {"app"}
 
     def test_choose_nested_past_the_recursion_limit_is_read(self, tmp_path):
@@ -603,41 +499,18 @@ class TestChooseBranchesAndReferenceMetadata:
 
 
 # ---------------------------------------------------------------------------
-# _parse_csproj — legacy MSBuild-namespace project files
+# Robustness
 # ---------------------------------------------------------------------------
 
 
-class TestParseCsprojLegacyNamespace:
-    def test_msbuild_2003_namespace_stripped(self, tmp_path):
-        # Pre-SDK-style legacy projects carry the 2003 MSBuild namespace.
-        text = """<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003"
-                    DefaultTargets="Build" ToolsVersion="14.0">
-  <ItemGroup>
-    <PackageReference Include="Legacy.Lib" Version="0.9.0" />
-  </ItemGroup>
-</Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "Old.csproj")
-        assert data is not None
-        assert len(data.package_refs) == 1
-        assert data.package_refs[0].package_id == "Legacy.Lib"
-
-
-# ---------------------------------------------------------------------------
-# _parse_csproj — robustness
-# ---------------------------------------------------------------------------
-
-
-class TestParseCsprojRobustness:
-    def test_malformed_xml_returns_none(self, tmp_path):
-        assert _parse_csproj("<not closed", source_path=tmp_path / "x.csproj") is None
-
-    def test_empty_xml_returns_none(self, tmp_path):
-        assert _parse_csproj("", source_path=tmp_path / "x.csproj") is None
-
-    def test_billion_laughs_returns_none(self, tmp_path):
-        # defusedxml refuses entity expansion; the parser must surface
-        # the failure as a graceful None, not raise.
-        billion_laughs = """<?xml version="1.0"?>
+class TestUnreadableProjectFile:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "<not closed",
+            "",
+            # defusedxml refuses entity expansion and external entities.
+            """<?xml version="1.0"?>
 <!DOCTYPE lolz [
   <!ENTITY lol "lol">
   <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
@@ -646,16 +519,8 @@ class TestParseCsprojRobustness:
   <ItemGroup>
     <PackageReference Include="&lol2;" Version="1.0" />
   </ItemGroup>
-</Project>"""
-        assert _parse_csproj(billion_laughs, source_path=tmp_path / "x.csproj") is None
-
-    def test_xxe_entity_reference_returns_none(self, tmp_path):
-        # XXE via an entity referencing an external SYSTEM source.
-        # defusedxml refuses to dereference the SYSTEM URL and raises
-        # ExternalReferenceForbidden — the parser surfaces the failure as
-        # a graceful None instead of leaking attacker-controlled content
-        # back into the value of Include.
-        xxe = """<?xml version="1.0"?>
+</Project>""",
+            """<?xml version="1.0"?>
 <!DOCTYPE Project [
   <!ENTITY xxe SYSTEM "file:///etc/passwd">
 ]>
@@ -663,56 +528,24 @@ class TestParseCsprojRobustness:
   <ItemGroup>
     <PackageReference Include="&xxe;" Version="1.0" />
   </ItemGroup>
-</Project>"""
-        assert _parse_csproj(xxe, source_path=tmp_path / "x.csproj") is None
-
-    def test_empty_property_value_not_stored(self, tmp_path):
-        # An empty/whitespace-only PropertyGroup value is dropped so it
-        # doesn't shadow a real value from a parent props file (when CPM
-        # stitching arrives in a follow-up).
-        text = """<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <Version></Version>
-    <RealProp>real</RealProp>
-  </PropertyGroup>
-</Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "x.csproj")
-        assert data is not None
-        assert "Version" not in data.properties
-        assert data.properties.get("RealProp") == "real"
-
-    def test_authored_package_license_expression_captured(self, tmp_path):
-        text = """<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
-  </PropertyGroup>
-</Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "Lib.csproj")
-        assert data is not None
-        assert data.license_expression == "MIT"
-
-    def test_authored_package_license_url_captured(self, tmp_path):
-        text = """<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <PackageLicenseUrl>https://www.apache.org/licenses/LICENSE-2.0</PackageLicenseUrl>
-  </PropertyGroup>
-</Project>"""
-        data = _parse_csproj(text, source_path=tmp_path / "Lib.csproj")
-        assert data is not None
-        assert data.license_url == "https://www.apache.org/licenses/LICENSE-2.0"
+</Project>""",
+        ],
+        ids=["malformed", "empty", "entity-expansion", "external-entity"],
+    )
+    def test_is_a_gap(self, tmp_path, text):
+        with collect_read_diagnostics() as diags:
+            assert _read(tmp_path, text) == []
+        assert {(d.path, d.reason, d.is_gap) for d in diags} == {
+            (tmp_path / "App.csproj", "is not valid XML; skipped", True)
+        }
 
 
 # ---------------------------------------------------------------------------
-# discover_csproj_dependencies — end-to-end
+# discover_msbuild_dependencies
 # ---------------------------------------------------------------------------
 
 
-def _write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-
-
-class TestDiscoverCsprojDependencies:
+class TestDiscoverMsbuildDependencies:
     def test_single_csproj_emits_deps(self, tmp_path):
         _write(
             tmp_path / "MyApp.csproj",
@@ -723,7 +556,7 @@ class TestDiscoverCsprojDependencies:
   </ItemGroup>
 </Project>""",
         )
-        deps, filtered = discover_csproj_dependencies(tmp_path)
+        deps, filtered = discover_msbuild_dependencies(tmp_path)
         assert filtered == 0
         names = {d.name for d in deps}
         assert names == {"Newtonsoft.Json", "Serilog"}
@@ -747,7 +580,7 @@ class TestDiscoverCsprojDependencies:
   </ItemGroup>
 </Project>""",
         )
-        deps, _ = discover_csproj_dependencies(tmp_path)
+        deps, _ = discover_msbuild_dependencies(tmp_path)
         names = {d.name for d in deps}
         assert "FSharp.Core" in names
         assert "Microsoft.VisualBasic" in names
@@ -772,7 +605,7 @@ class TestDiscoverCsprojDependencies:
   </ItemGroup>
 </Project>""",
         )
-        deps, _ = discover_csproj_dependencies(tmp_path)
+        deps, _ = discover_msbuild_dependencies(tmp_path)
         # Two entries because two manifests declared it.
         shared = [d for d in deps if d.name == "Shared.Lib"]
         assert len(shared) == 2
@@ -795,7 +628,7 @@ class TestDiscoverCsprojDependencies:
   </ItemGroup>
 </Project>""",
         )
-        deps, filtered = discover_csproj_dependencies(tmp_path)
+        deps, filtered = discover_msbuild_dependencies(tmp_path)
         assert filtered == 1
         assert all(d.name != "Shared.Lib" for d in deps)
 
@@ -809,12 +642,12 @@ class TestDiscoverCsprojDependencies:
             return original(self, *args, **kwargs)
 
         monkeypatch.setattr(Path, "open", explode)
-        deps, _ = discover_csproj_dependencies(tmp_path)
+        deps, _ = discover_msbuild_dependencies(tmp_path)
         assert deps == []
 
     def test_malformed_csproj_skipped_gracefully(self, tmp_path):
         _write(tmp_path / "A.csproj", "<not closed")
-        deps, filtered = discover_csproj_dependencies(tmp_path)
+        deps, filtered = discover_msbuild_dependencies(tmp_path)
         assert deps == []
         assert filtered == 0
 
@@ -828,7 +661,7 @@ class TestDiscoverCsprojDependencies:
             b"</ItemGroup>"
             b"</Project>"
         )
-        deps, _ = discover_csproj_dependencies(tmp_path)
+        deps, _ = discover_msbuild_dependencies(tmp_path)
         assert len(deps) == 1
         assert deps[0].name == "BomDep"
 
@@ -841,7 +674,7 @@ class TestDiscoverCsprojDependencies:
   </ItemGroup>
 </Project>""",
         )
-        deps, _ = discover_csproj_dependencies(tmp_path)
+        deps, _ = discover_msbuild_dependencies(tmp_path)
         # Source must be POSIX-style relative path for cross-platform stability.
         assert deps[0].source == "src/App/App.csproj"
 
@@ -1025,37 +858,3 @@ class TestDetectProjectLicenseCsproj:
             tmp_path / "Lib.csproj", self._project(f"<PackageLicenseUrl>{url}</PackageLicenseUrl>")
         )
         assert detect_project_license(tmp_path) == ProjectLicense(declared=(("Lib.csproj", url),))
-
-
-# ---------------------------------------------------------------------------
-# Dataclass round-tripping (light sanity)
-# ---------------------------------------------------------------------------
-
-
-class TestCsprojDataclasses:
-    def test_csproj_dep_round_trip(self):
-        dep = _CsprojDep(package_id="X", version="1.0", group=DependencyGroup.PROD)
-        assert dep.package_id == "X"
-        assert dep.version == "1.0"
-        assert dep.group == DependencyGroup.PROD
-
-    def test_csproj_data_defaults(self):
-        data = _CsprojData()
-        assert data.project_id == ""
-        assert data.package_refs == []
-        assert data.project_refs == []
-        assert data.properties == {}
-        assert data.license_expression == ""
-        assert data.license_url == ""
-
-    def test_dependency_built_from_csproj_dep(self):
-        # Confirms the Dependency shape we emit from discover_*.
-        dep = Dependency(
-            name="X",
-            version_constraint="1.0",
-            ecosystem=Ecosystem.DOTNET,
-            group=DependencyGroup.PROD,
-            source="App.csproj",
-        )
-        assert dep.ecosystem == Ecosystem.DOTNET
-        assert dep.name == "X"

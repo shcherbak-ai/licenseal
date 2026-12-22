@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -16,18 +15,12 @@ from licenseal.discovery._walk import (
     with_scan_scope,
 )
 from licenseal.discovery.dotnet import (
-    closest_build_props,
     detect_project_license_csproj,
-    discover_csproj_dependencies,
-    discover_directory_build_dependencies,
+    discover_msbuild_dependencies,
     discover_packages_config_dependencies,
     discover_paket_dependencies,
-    find_directory_build_props,
-    find_directory_packages_props,
-    lookup_version,
 )
 from licenseal.discovery.dotnet.csproj import _PROJECT_EXTENSIONS
-from licenseal.discovery.dotnet.directory_packages_props import _PROPS_FILENAME
 from licenseal.discovery.go.go_mod import discover_go_mod_dependencies
 from licenseal.discovery.hex import (
     detect_project_license_mix_exs,
@@ -78,13 +71,7 @@ from licenseal.discovery.rust.cargo_toml import (
     detect_project_license_cargo_toml,
     discover_cargo_toml_dependencies,
 )
-from licenseal.models import Dependency, DependencyGroup, Ecosystem
-
-# ``$(PropertyName)`` substitution token used by MSBuild — same regex as
-# the csproj parser uses internally, duplicated here so the aggregator
-# can stitch ``Directory.Build.props`` properties into versions after
-# the csproj parser has emitted dep entries.
-_MSBUILD_PROPERTY_RE = re.compile(r"\$\(([^)]+)\)")
+from licenseal.models import Dependency, DependencyGroup
 
 
 @dataclass(frozen=True)
@@ -278,29 +265,11 @@ def _discover_all_dependencies(
     )
     deps.extend(gradle_deps)
 
-    # .NET sources (NuGet + Paket). The csproj parser emits deps with
-    # potentially-empty versions (Central Package Management projects
-    # declare ``<PackageReference Include="X" />`` without a Version
-    # attribute) and potentially-literal ``$(Property)`` tokens (when a
-    # property is supplied by an ancestor ``Directory.Build.props``). We
-    # stitch both layers here so each parser stays self-contained. The
-    # references a ``Directory.Build.props`` / ``.targets`` declares itself
-    # go through the same stitching, after the project files' own.
-    csproj_deps, csproj_filtered = discover_csproj_dependencies(
+    # .NET sources (NuGet + Paket).
+    msbuild_deps, dotnet_filtered = discover_msbuild_dependencies(
         project_path, exclude_paths=exclude_paths
     )
-    build_file_deps, build_file_filtered = discover_directory_build_dependencies(
-        project_path, exclude_paths=exclude_paths
-    )
-    cpm_files = find_directory_packages_props(project_path, exclude_paths=exclude_paths)
-    build_props_files = find_directory_build_props(project_path, exclude_paths=exclude_paths)
-    csproj_deps = _stitch_dotnet_versions(
-        csproj_deps + build_file_deps,
-        project_path=project_path,
-        cpm_files=cpm_files,
-        build_props_files=build_props_files,
-    )
-    deps.extend(csproj_deps)
+    deps.extend(msbuild_deps)
     packages_config_deps, _ = discover_packages_config_dependencies(
         project_path, exclude_paths=exclude_paths
     )
@@ -405,122 +374,10 @@ def _discover_all_dependencies(
         "rust": rust_filtered,
         "go": go_filtered,
         "java": maven_filtered,
-        "dotnet": csproj_filtered + build_file_filtered,
+        "dotnet": dotnet_filtered,
         "php": php_filtered,
         "ruby": ruby_filtered,
         "hex": hex_filtered,
         "r": r_filtered,
     }
     return unique, local_filter_counts
-
-
-def _expand_with_scope(value: str, scope: dict[str, str]) -> str:
-    """Expand ``$(Name)`` tokens in ``value`` against the property ``scope``."""
-
-    def _replace(match: re.Match[str]) -> str:
-        return scope.get(match.group(1).strip(), match.group(0))
-
-    return _MSBUILD_PROPERTY_RE.sub(_replace, value)
-
-
-def _stitch_dotnet_versions(
-    deps: list[Dependency],
-    *,
-    project_path: Path,
-    cpm_files: dict,
-    build_props_files: dict,
-) -> list[Dependency]:
-    """Fill in versions for .NET deps that need cross-file resolution.
-
-    Two passes:
-
-    1. **Central Package Management (CPM) stitching.** Deps with an empty
-       ``version_constraint`` come from ``<PackageReference Include="X" />``
-       (no Version attribute). Walk to the closest-ancestor
-       ``Directory.Packages.props`` and adopt its declared
-       ``<PackageVersion>``.
-
-    2. **MSBuild property expansion.** Deps whose ``version_constraint``
-       still contains a literal ``$(PropertyName)`` token (because the
-       csproj parser couldn't resolve it against its own ``<PropertyGroup>``)
-       get a second resolution pass against the closest-ancestor
-       ``Directory.Build.props`` chain. Properties from a closer ancestor
-       override more-distant ones; unresolved tokens remain literal and
-       the resolver routes the dep to UNKNOWN.
-
-    ``deps`` holds the references of project files and of
-    ``Directory.Build.props`` / ``.targets`` files; for the latter both
-    lookups start at the ``Directory.Build`` file's own directory. Deps
-    from the other .NET sources (``packages.config``,
-    ``paket.dependencies``) are never passed in — they don't participate
-    in CPM or Directory.Build.props inheritance.
-    """
-    if not cpm_files and not build_props_files:
-        return deps
-
-    out: list[Dependency] = []
-    for dep in deps:
-        # A project reference (it has an origin) is not a package: it takes
-        # no version from either file.
-        if dep.ecosystem != Ecosystem.DOTNET or not dep.source or dep.origin:
-            out.append(dep)
-            continue
-        # Reconstruct the declaring file's absolute path from the dep's
-        # source field (relative posix path).
-        csproj_path = project_path / dep.source
-        new_version = dep.version_constraint
-
-        if not new_version and cpm_files:
-            cpm_version = lookup_version(dep.name, csproj_path, cpm_files)
-            if cpm_version:
-                new_version = cpm_version
-
-        if "$(" in new_version and build_props_files:
-            scope = closest_build_props(csproj_path, build_props_files)
-            if scope:
-                new_version = _expand_with_scope(new_version, scope)
-
-        if new_version == dep.version_constraint:
-            out.append(dep)
-        else:
-            out.append(
-                Dependency(
-                    name=dep.name,
-                    version_constraint=new_version,
-                    ecosystem=dep.ecosystem,
-                    group=dep.group,
-                    source=dep.source,
-                    depth=dep.depth,
-                    direct_ancestors=dep.direct_ancestors,
-                    extras=dep.extras,
-                )
-            )
-
-    # 3. Materialize GlobalPackageReference entries. A Directory.Packages.props
-    #    can declare packages applied implicitly to every project under its
-    #    subtree — as if each carried an explicit
-    #    <PackageReference PrivateAssets="all" /> — most commonly analyzers and
-    #    source-link tooling. The csproj parser never sees them, so without this
-    #    they'd be silently dropped and never license-checked. Emit one direct
-    #    DEV row per (props file, package); the aggregator's dedupe collapses a
-    #    package shared across props files, and an explicit PROD reference to the
-    #    same package still wins over this DEV row.
-    for props_dir, data in cpm_files.items():
-        if not data.global_package_refs:
-            continue
-        # props_dir is always under project_path (find_directory_packages_props
-        # walks within it), so relative_to can't raise.
-        source = (props_dir / _PROPS_FILENAME).relative_to(project_path).as_posix()
-        for name, version in data.global_package_refs.items():
-            out.append(
-                Dependency(
-                    name=name,
-                    version_constraint=version,
-                    ecosystem=Ecosystem.DOTNET,
-                    group=DependencyGroup.DEV,
-                    source=source,
-                    depth=0,
-                    direct_ancestors=(),
-                )
-            )
-    return out

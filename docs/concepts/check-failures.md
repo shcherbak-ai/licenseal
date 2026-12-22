@@ -35,7 +35,8 @@ An **analysis gap** is something the scan could not read, so a dependency may be
     - A JavaScript lockfile that is read except for an entry or a line of it is a gap as well, and the rest of it is reported.
     - These three checks are not made for `packages.lock.json`, `project.assets.json`, `paket.lock`, or `rebar.lock`: an entry of one of those that cannot be read is skipped without a diagnostic;
 - a reference to another file that is not followed:
-    - an MSBuild `<Import>` or `go.work` `use` that is not a relative path, or a `use` that leaves the scanned directory through a link;
+    - an MSBuild `<Import>` that is [not followed](../ecosystems/dotnet.md#what-is-read) or whose file is not there;
+    - a `go.work` `use` that is not a relative path, or that leaves the scanned directory through a link;
     - a requirements `-r` include or setuptools `file:` directive that is a URL, is not a relative path, is not a file, or leaves the scanned directory;
     - a Cargo `workspace = true` or `package.workspace` whose workspace root is not in the scanned directory (see [Rust](../ecosystems/rust.md#what-is-read));
 - a package whose dependency list the registry did not return during a [registry walk](dependency-resolution.md): the package is reported, and what it requires may be missing. `--no-require-lockfile` does not waive this one;

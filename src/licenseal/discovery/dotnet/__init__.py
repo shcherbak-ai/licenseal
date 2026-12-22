@@ -5,7 +5,7 @@ produce .NET artifacts pulled from the same registry (``api.nuget.org``).
 The distinction matters only at discovery time:
 
 * **NuGet** is the canonical package manager. Direct dependencies live in
-  ``.csproj`` / ``.fsproj`` / ``.vbproj`` files (modern SDK-style XML), in
+  ``.csproj`` / ``.fsproj`` / ``.vbproj`` files (modern SDK-style XML) and in
   the ``Directory.Build.props`` / ``.targets`` files above them, or in
   legacy ``packages.config`` XML. Versions can be centralized via
   ``Directory.Packages.props`` (Central Package Management). Resolved
@@ -32,18 +32,7 @@ from __future__ import annotations
 
 from licenseal.discovery.dotnet.csproj import (
     detect_project_license_csproj,
-    discover_csproj_dependencies,
-)
-from licenseal.discovery.dotnet.directory_build_props import (
-    closest_build_props,
-    discover_directory_build_dependencies,
-    find_directory_build_props,
-)
-from licenseal.discovery.dotnet.directory_packages_props import (
-    CpmData,
-    closest_cpm_data,
-    find_directory_packages_props,
-    lookup_version,
+    discover_msbuild_dependencies,
 )
 from licenseal.discovery.dotnet.lockfiles import (
     find_nuget_lockfiles,
@@ -61,19 +50,12 @@ from licenseal.discovery.dotnet.paket import (
 )
 
 __all__ = [
-    "CpmData",
-    "closest_build_props",
-    "closest_cpm_data",
     "detect_project_license_csproj",
-    "discover_csproj_dependencies",
-    "discover_directory_build_dependencies",
+    "discover_msbuild_dependencies",
     "discover_packages_config_dependencies",
     "discover_paket_dependencies",
-    "find_directory_build_props",
-    "find_directory_packages_props",
     "find_nuget_lockfiles",
     "find_paket_lockfiles",
-    "lookup_version",
     "parse_nuget_lockfile",
     "parse_packages_lock_json",
     "parse_paket_lock",

@@ -13,9 +13,10 @@ What licenseal reads in a .NET project. The rules that hold for every ecosystem 
 
 ## What is read
 
-- A `<PackageVersion>` of Central Package Management is read as the version of a versionless `<PackageReference>`, and `$(Property)` version tokens are expanded from the project file and the `Directory.Build` files above it.
-- References in every branch of a `<Choose>` block are included, and the graphs of all target frameworks are merged, so a dependency of one framework only is still reported.
-- `<Import>` chains in `Directory.Build` files are followed for relative paths only.
+- The version of a `<PackageReference>` is its `VersionOverride`, else its `Version`, else the `<PackageVersion>` of Central Package Management.
+- `$(Property)` tokens are filled in as a build does it: all properties are read before any item, from the nearest `Directory.Build.props`, the nearest `Directory.Packages.props`, the project file, and the nearest `Directory.Build.targets`, in this order, and a later definition wins.
+- References are included whatever their condition or `<Choose>` branch, and the graphs of all target frameworks are merged, so a dependency of one framework only is still reported. A version that depends on such a condition gives one row for each version it can be.
+- An `<Import>` in the `Directory.Build` files and in `Directory.Packages.props` is followed when its path is relative, or starts at the directory of a file (`$(MSBuildThisFileDirectory)`, `GetPathOfFileAbove`). Any other one is an [analysis gap](../concepts/check-failures.md#analysis-gaps), unless it is a file of the .NET SDK or Visual Studio.
 - A package whose ID is that of a project in the scanned tree is not reported.
 
 ## Dev dependencies
@@ -33,7 +34,7 @@ A `<ProjectReference>` to a project the scan does not read is reported as an [of
 
 ## Not evaluated
 
-- `<Choose>` conditions.
+- A `Condition` that is more than one `==` or `!=` comparison.
 - A `.nuspec` license given as a file (`<license type="file">`), which is not read.
 - `nuget.config` `<packageSources>`: no NuGet source other than `api.nuget.org` is queried.
 - A project file's own `<Import>`.

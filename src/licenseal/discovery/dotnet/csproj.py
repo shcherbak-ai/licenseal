@@ -1,132 +1,102 @@
-"""Parse .NET project files into direct ``Dependency`` entries.
+"""Read the dependencies that MSBuild files declare.
 
-A .NET project declares its direct dependencies in ``<PackageReference>``
-elements inside ``<ItemGroup>`` blocks of its project file. Three file
-extensions share the same schema:
+A .NET project declares its direct dependencies as ``<PackageReference>``
+items of its project file (``.csproj``, ``.fsproj``, ``.vbproj``; SDK-style
+or legacy, with or without the MSBuild XML namespace):
 
-* ``.csproj`` — C# projects (the common case)
-* ``.fsproj`` — F# projects
-* ``.vbproj`` — VB.NET projects
+.. code-block:: xml
 
-Two project-file flavors exist:
+    <Project Sdk="Microsoft.NET.Sdk">
+        <ItemGroup>
+            <PackageReference Include="Newtonsoft.Json" Version="13.0.1" />
+            <PackageReference Include="Serilog"><Version>3.1.1</Version></PackageReference>
+            <PackageReference Include="Central.Lib" />
+            <ProjectReference Include="..\\Other.Project\\Other.csproj" />
+        </ItemGroup>
+    </Project>
 
-1. **SDK-style** (``.NET Core`` 1.0+ / ``.NET 5``+ / modern .NET Framework
-   migrations). The root element carries an ``Sdk="…"`` attribute
-   (``Microsoft.NET.Sdk``, ``Microsoft.NET.Sdk.Web``, ``Microsoft.NET.Sdk.Razor``,
-   etc.) and the XML has NO namespace. Dependencies look like:
+Three more files take part, each the nearest of its name in the directory of
+the project or above it. MSBuild imports them into the project in this order,
+and :mod:`._msbuild` evaluates them in it:
 
-   .. code-block:: xml
+1. ``Directory.Build.props``;
+2. ``Directory.Packages.props`` (Central Package Management): the versions of
+   packages that the projects reference without one, as ``<PackageVersion>``
+   items, and ``<GlobalPackageReference>`` items, which every project gets;
+3. the project file;
+4. ``Directory.Build.targets``.
 
-       <Project Sdk="Microsoft.NET.Sdk">
-           <PropertyGroup>
-               <TargetFramework>net8.0</TargetFramework>
-           </PropertyGroup>
-           <ItemGroup>
-               <PackageReference Include="Newtonsoft.Json" Version="13.0.1" />
-               <PackageReference Include="Serilog">
-                   <Version>3.1.1</Version>
-               </PackageReference>
-               <PackageReference Include="xunit" Version="2.6.1" PrivateAssets="all" />
-               <ProjectReference Include="..\\Other.Project\\Other.csproj" />
-           </ItemGroup>
-       </Project>
+**Version** of a reference: its ``VersionOverride``, else its ``Version``
+(the one a ``<PackageReference Update="…">`` sets, if there is one), else the
+central one. A version that depends on a ``Condition`` that cannot be
+evaluated gives one row for each value it can have. One that holds a property
+no file sets keeps the ``$(…)`` and is reported as UNKNOWN.
 
-2. **Legacy** (.NET Framework, pre-SDK-style). The root carries the
-   MSBuild 2003 namespace (``http://schemas.microsoft.com/developer/msbuild/2003``)
-   and dependencies historically lived in ``packages.config`` (separate
-   file, parsed by :mod:`.packages_config`). Some hybrid projects still
-   carry ``<PackageReference>`` elements; we handle both shapes by namespace-
-   stripping every tag before matching.
+**Conditions** decide which definition of a property or a version applies.
+They never leave out a reference: the references of every ``<When>`` /
+``<Otherwise>`` branch and of every target framework are reported.
 
-Coordinate format on ``Dependency.name``: ``"Package.Name"`` (case-preserved
-during discovery; lowercased only for canonical-name / review-key matching
-because NuGet package IDs are case-insensitive per spec).
+**Group.** DEV for a ``<GlobalPackageReference>``, for a reference with
+``PrivateAssets="all"`` (an analyzer, a test framework: not passed on to
+consumers), and for one whose ``Condition``, or that of its ``<ItemGroup>``,
+is as a whole a Debug / Test configuration or ``IsTestProject`` comparison.
+PROD otherwise, also when the condition only contains such a comparison
+(``… Or '$(Configuration)' == 'Release'``).
 
-Group attribution heuristics (the .NET equivalents of Maven's scope
-mapping):
+**Source.** A row names the file that MSBuild takes the reference from by
+itself: the project file, or one of the three others. That is also the source
+of a reference in a file it imports.
 
-* Plain ``<PackageReference Include="X" Version="Y" />`` → PROD
-* ``PrivateAssets="all"`` (won't be propagated to consumers, typically
-  analyzers + test frameworks), written as an
-  attribute or as a ``<PrivateAssets>all</PrivateAssets>`` child element
-  → DEV
-* A ``Condition`` that is, as a whole, a Debug / Test configuration or an
-  IsTestProject comparison (``'$(Configuration)' == 'Debug'``) → DEV
-  (heuristic — full MSBuild condition evaluation is out of scope, the same
-  trade-off other manifest scanners make). A condition that only
-  contains such a comparison (``… Or '$(Configuration)' == 'Release'``)
-  is PROD. The ``Condition`` of the reference and the one of its enclosing
-  ``<ItemGroup>`` are each tested this way: the reference is included only
-  when both hold, so either one being a DEV condition makes it DEV.
-* ``IncludeAssets="all"`` and other normal usage attributes → PROD
-
-``<Choose>`` blocks: the items of every ``<When>`` / ``<Otherwise>`` branch
-are read, nested ``<Choose>`` blocks included. Branch conditions are not
-evaluated, so the references of all branches are unioned (the posture the
-lockfile parsers take for target frameworks). A ``<PropertyGroup>`` inside
-a branch is not read: which branch a build takes is unknown, so its values
-never reach the project's property scope.
-
-``<ProjectReference>`` elements point at other project files and are NOT
-NuGet dependencies: nothing is looked up for them. One that points into a
-directory of the scanned tree that the scan walks is the project's own code
-and is no row (the project IDs of the in-tree project files are
-workspace-local sentinels). Any other one (outside the scanned directory,
-under a directory the walk skips, or not there) is a ``Dependency`` named
-after the referenced project file, with the path as written as its origin.
-A path that cannot be
-located, because it holds a ``$(Property)`` the project file does not
-define, is the project's own code when the scanned tree has a project file
-of that name. An ``Include`` with wildcards (``tests/**/*.csproj``) is
-judged by the directory its literal part names, and a row for it is named
-by the pattern, never by a file stem cut out of it.
-
-MSBuild property expansion (``$(PropertyName)``) is performed in a single
-locally-resolvable pass against the project's own ``<PropertyGroup>``
-blocks. ``Directory.Build.props`` and ``Directory.Packages.props`` from
-ancestor directories are NOT consulted in this initial parser — that is
-the responsibility of :mod:`.directory_packages_props` and
-:mod:`.directory_build_props` in follow-up iterations. Unresolved tokens
-stay literal (the resolver routes them to UNKNOWN, which is the correct
-posture: a missing property means the build pipeline supplies the value
-elsewhere and licenseal cannot fabricate it).
+``<ProjectReference>`` items point at other project files and are not NuGet
+dependencies: nothing is looked up for them. One that points into a directory
+of the scanned tree that the scan walks is the project's own code and is no
+row (the project IDs of the in-tree project files are workspace-local
+sentinels). Any other one (outside the scanned directory, under a directory
+the walk skips, or not there) is a ``Dependency`` named after the referenced
+project file, with the path as written as its origin. A path that cannot be
+located, because it holds a property no file sets, is the project's own code
+when the scanned tree has a project file of that name. An ``Include`` with
+wildcards (``tests/**/*.csproj``) is judged by the directory its literal part
+names, and a row for it is named by the pattern, never by a file stem cut out
+of it.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import re
-from collections import deque
-from dataclasses import dataclass, field
+from collections.abc import Iterator
 from itertools import takewhile
 from pathlib import Path, PureWindowsPath
 from xml.etree.ElementTree import Element  # nosec B405
 
-from defusedxml import ElementTree as DefusedET
-
 from licenseal.discovery._origin import path_origin
-from licenseal.discovery._read import read_xml_bytes, record_parse_failure
+from licenseal.discovery._read import record_unread_declaration
 from licenseal.discovery._walk import walk_project_files_matching
+from licenseal.discovery.dotnet._msbuild import (
+    SCAN_ROOT,
+    Evaluation,
+    Files,
+    Item,
+    add_reading,
+    local_name,
+    read_document,
+    split_list,
+)
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
-
-# Legacy .NET Framework project files use this MSBuild 2003 namespace.
-# SDK-style projects have no namespace. We strip the prefix off every tag
-# before matching so both shapes route through the same parser.
-_MSBUILD_NS_PREFIX_RE = re.compile(r"^\{http://schemas\.microsoft\.com/developer/msbuild/2003\}")
-
-# ``$(Property)`` substitution token. Captures the inner name. Unlike
-# Maven's ``${…}`` syntax, MSBuild uses parentheses.
-_PROPERTY_RE = re.compile(r"\$\(([^)]+)\)")
 
 # File extensions we treat as .NET project files. All three share the
 # MSBuild schema; ``.vcxproj`` (C++) and ``.shproj`` (shared) are
 # intentionally NOT included — they don't carry NuGet PackageReferences.
 _PROJECT_EXTENSIONS = (".csproj", ".fsproj", ".vbproj")
 
+# The files MSBuild imports by itself, ahead of the project file and behind it.
+_IMPORTED_BEFORE = ("Directory.Build.props", "Directory.Packages.props")
+_IMPORTED_AFTER = ("Directory.Build.targets",)
+
 # MSBuild ``Condition="…"`` values that mark a package as DEV-only, in the
-# form they are compared in: lowercased, spaces removed. The full MSBuild
-# condition grammar is out of scope; we recognize the common test/debug
-# comparisons and conservatively leave everything else PROD. The match is on
-# the whole condition — one of these combined with anything else (``Or``,
+# form they are compared in: lowercased, spaces removed. The match is on the
+# whole condition — one of these combined with anything else (``Or``,
 # ``And``, a second comparison) is not a DEV condition.
 _DEV_CONDITIONS = frozenset(
     {
@@ -137,55 +107,15 @@ _DEV_CONDITIONS = frozenset(
     }
 )
 
+# What a package name holds when it is not written out: a property, an item
+# list or its metadata, a pattern, the place of a file.
+_NOT_A_NAME_RE = re.compile(rf"[$@%]\(|[*?{SCAN_ROOT}]")
+_UNNAMED = "a package item whose name is not written out"
 
-def _strip_ns(tag: str) -> str:
-    """Remove the MSBuild XML namespace prefix from a tag name."""
-    return _MSBUILD_NS_PREFIX_RE.sub("", tag)
+# The wildcard characters of an item ``Include`` (``**`` is two of the first).
+_WILDCARDS = frozenset("*?")
 
-
-@dataclass
-class _CsprojDep:
-    """One ``<PackageReference>`` entry extracted from a project file."""
-
-    package_id: str
-    version: str
-    group: DependencyGroup
-
-
-@dataclass
-class _CsprojData:
-    """Structured project-file content used by the discovery path."""
-
-    project_id: str = ""
-    """The ``<PackageId>`` (when authoring a package) or root project name
-    fallback (file stem). Used by the workspace-local filter to mark
-    in-tree projects."""
-
-    package_refs: list[_CsprojDep] = field(default_factory=list)
-    project_refs: list[str] = field(default_factory=list)
-    properties: dict[str, str] = field(default_factory=dict)
-    license_expression: str = ""
-    license_url: str = ""
-
-
-def _expand_properties(value: str, properties: dict[str, str]) -> str:
-    """Substitute ``$(name)`` tokens with values from ``properties``.
-
-    Unknown property names stay literal in the output. Single-pass — no
-    nested-property resolution at this layer. The version-extractor in
-    the resolver detects any remaining ``$(…)`` token and routes the dep
-    to UNKNOWN, which is the correct posture for build-time-only
-    properties (CI version stamps, MSBuild tasks, etc.) that licenseal
-    cannot fabricate from manifest content alone.
-    """
-    if not value or "$(" not in value:
-        return value
-
-    def replace(match: re.Match[str]) -> str:
-        name = match.group(1).strip()
-        return properties.get(name, match.group(0))
-
-    return _PROPERTY_RE.sub(replace, value)
+_identity = Ecosystem.DOTNET.identity
 
 
 def _is_dev_condition(condition: str) -> bool:
@@ -193,167 +123,19 @@ def _is_dev_condition(condition: str) -> bool:
     return condition.lower().replace(" ", "") in _DEV_CONDITIONS
 
 
-def _is_dev_package_ref(
-    package_ref_el: Element | None,
-    *,
-    private_assets: str,
-    condition: str,
-) -> bool:
-    """Classify a ``<PackageReference>`` as DEV or PROD via attribute hints.
+def _own_properties(root: Element) -> dict[str, str]:
+    """The properties of a file's own ``<PropertyGroup>`` elements, as written.
 
-    ``PrivateAssets="all"`` is the canonical signal for analyzer +
-    test-framework packages that don't flow to consumers. A ``Condition``
-    that is exactly one of the Debug / Test / IsTestProject comparisons
-    also marks DEV; everything else is PROD.
+    They are read whatever their ``Condition``, the last definition of each;
+    those in a branch of a ``<Choose>`` are not. The names are in lower case.
     """
-    del package_ref_el  # placeholder; structural hints currently only via attrs
-    if private_assets.strip().lower() == "all":
-        return True
-    return _is_dev_condition(condition)
-
-
-def _parse_property_group(group_el: Element, into: dict[str, str]) -> None:
-    """Merge ``<PropertyGroup>`` child elements into ``into``.
-
-    MSBuild's last-write-wins semantics applies for multi-PropertyGroup
-    files; we honor that by allowing later writes to overwrite earlier.
-    Empty / whitespace-only values are skipped (they would otherwise
-    mask a meaningful inherited value at the resolver layer).
-    """
-    for child in group_el:
-        name = _strip_ns(child.tag)
-        value = (child.text or "").strip()
-        if value:
-            into[name] = value
-
-
-def _read_metadata(item_el: Element, name: str) -> str:
-    """Return item metadata ``name`` from its attribute or its child element.
-
-    Two shapes are allowed by MSBuild for any metadata of an item:
-
-    1. ``<PackageReference Include="X" Version="1.2.3" />`` — attribute form.
-    2. ``<PackageReference Include="X"><Version>1.2.3</Version></PackageReference>``
-       — nested-element form (used when a property must be expanded across
-       multiple lines, or to keep a stable XML for diff-friendly history).
-
-    Both are tried in order. Returns the empty string when neither carries
-    a value.
-    """
-    attr = (item_el.get(name) or "").strip()
-    if attr:
-        return attr
-    for child in item_el:
-        if _strip_ns(child.tag) == name:
-            text = (child.text or "").strip()
-            if text:
-                return text
-    return ""
-
-
-def _read_version(
-    package_ref_el: Element,
-    *,
-    properties: dict[str, str],
-) -> str:
-    """Extract the ``Version`` for a ``<PackageReference>``.
-
-    Property tokens are expanded against the project's own
-    ``<PropertyGroup>`` blocks; ancestor ``Directory.Build.props``
-    properties are handled separately.
-
-    Returns the empty string when no version is declared — that's the
-    Central Package Management case (a sibling ``Directory.Packages.props``
-    supplies the version). The CPM stitching layer fills the gap; this
-    parser intentionally leaves it for that layer to handle.
-    """
-    return _expand_properties(_read_metadata(package_ref_el, "Version"), properties)
-
-
-def _parse_item_group(group_el: Element, data: _CsprojData) -> None:
-    """Collect the package and project references of one ``<ItemGroup>``."""
-    # An item is included only when the group's ``Condition`` and its own both
-    # hold, so a DEV-only condition on the group makes every reference in it
-    # DEV, whatever the reference's own condition says.
-    group_is_dev = _is_dev_condition(group_el.get("Condition") or "")
-    for item in group_el:
-        item_local = _strip_ns(item.tag)
-        if item_local == "PackageReference":
-            pkg_id = (item.get("Include") or "").strip()
-            if not pkg_id:
-                continue
-            group = (
-                DependencyGroup.DEV
-                if group_is_dev
-                or _is_dev_package_ref(
-                    item,
-                    private_assets=_read_metadata(item, "PrivateAssets"),
-                    condition=item.get("Condition") or "",
-                )
-                else DependencyGroup.PROD
-            )
-            data.package_refs.append(
-                _CsprojDep(
-                    package_id=pkg_id,
-                    version=_read_version(item, properties=data.properties),
-                    group=group,
-                )
-            )
-        elif item_local == "ProjectReference":
-            ref = (item.get("Include") or "").strip()
-            if ref:
-                data.project_refs.append(ref)
-
-
-def _parse_csproj(raw: str | bytes, *, source_path: Path) -> _CsprojData | None:
-    """Parse one project-file XML into a :class:`_CsprojData`.
-
-    Accepts raw bytes (preferred — the XML prolog / BOM picks the encoding)
-    or already-decoded text. Returns ``None`` on malformed XML /
-    billion-laughs-style entity expansion / empty file. Defensive: this runs
-    on attacker-controlled input (the scanned project's own files).
-    """
-    try:
-        root = DefusedET.fromstring(raw)
-    except Exception:  # noqa: BLE001 - defusedxml raises many entity classes
-        return None
-
-    data = _CsprojData()
-    # The file stem is the project-ID fallback (used by the workspace-local
-    # filter when ``<PackageId>`` is absent — the common case for non-library
-    # projects).
-    data.project_id = source_path.stem
-
-    # The root's children first, in document order, then the ``<When>`` /
-    # ``<Otherwise>`` branches of each ``<Choose>`` (a branch can nest another
-    # ``<Choose>``). A queue rather than recursion: nesting depth comes from
-    # the file. Every branch is read, so the references of all of them are
-    # unioned; only the root's own ``<PropertyGroup>`` blocks set properties.
-    containers = deque([root])
-    while containers:
-        container = containers.popleft()
-        for child in container:
-            local = _strip_ns(child.tag)
-            if local == "PropertyGroup" and container is root:
-                _parse_property_group(child, data.properties)
-            elif local == "ItemGroup":
-                _parse_item_group(child, data)
-            elif local == "Choose":
-                containers.extend(child)
-
-    # Promote authored-package license metadata from PropertyGroup into
-    # explicit fields. Only ``<PackageLicenseExpression>`` carries SPDX
-    # directly; ``<PackageLicenseUrl>`` is the legacy URL form (mapped
-    # later via ``analysis/spdx.spdx_from_license_url``).
-    data.license_expression = data.properties.get("PackageLicenseExpression", "")
-    data.license_url = data.properties.get("PackageLicenseUrl", "")
-
-    # ``<PackageId>`` overrides the file-stem project_id when present (an
-    # authored-package project may use a different ID than its file name).
-    if "PackageId" in data.properties:
-        data.project_id = data.properties["PackageId"]
-
-    return data
+    return {
+        local_name(element.tag): value
+        for group in root
+        if local_name(group.tag) == "propertygroup"
+        for element in group
+        if (value := (element.text or "").strip())
+    }
 
 
 def _discover_workspace_local_project_ids(
@@ -361,9 +143,10 @@ def _discover_workspace_local_project_ids(
     *,
     exclude_paths: frozenset[Path] = frozenset(),
 ) -> set[str]:
-    """Collect ``project_id`` for every in-tree .NET project file, as identity keys.
+    """Collect the package ID of every in-tree .NET project file, as identity keys.
 
-    NuGet ids are compared without regard to case, so the ids are returned
+    It is the ``<PackageId>`` that the project file writes out, else the file
+    stem. NuGet ids are compared without regard to case, so the ids are returned
     as ``Ecosystem.identity`` keys, and a package id is looked up in the set
     by its own key.
 
@@ -373,25 +156,14 @@ def _discover_workspace_local_project_ids(
     migration-state codebases). The primary filtering happens via
     ``<ProjectReference>`` which is structurally a different element;
     this set guards the corner-case overlap.
-
-    Mirrors the Java workspace-local pattern. Test-fixture project files
-    are NOT excluded here yet — that filter is a follow-up if the .NET
-    stress-test surfaces analogous issues (other ecosystems exclude the
-    conventional test-fixture dirs: the JVM's ``src/test/``, Go's
-    ``testdata/``).
     """
     local: set[str] = set()
     for project_file in _walk_project_files(project_path, exclude_paths=exclude_paths):
-        raw = read_xml_bytes(project_file)
-        if raw is None:
+        root = read_document(project_file)
+        if root is None:
             continue
-        data = _parse_csproj(raw, source_path=project_file)
-        if data is None:
-            record_parse_failure(project_file, "XML")
-            continue
-        # ``project_id`` defaults to the file stem (always non-empty), so a
-        # successfully-parsed project file always contributes an id.
-        local.add(Ecosystem.DOTNET.identity(data.project_id))
+        package_id = _own_properties(root).get("packageid", "$(")
+        local.add(_identity(project_file.stem if "$(" in package_id else package_id))
     return local
 
 
@@ -408,18 +180,6 @@ def _walk_project_files(
     return walk_project_files_matching(project_path, _match, exclude_paths=exclude_paths)
 
 
-# MSBuild properties that name the directory of the project file itself.
-# The first two end in a path separator.
-_PROJECT_DIR_PROPERTIES = {
-    "MSBuildThisFileDirectory": "",
-    "ProjectDir": "",
-    "MSBuildProjectDirectory": ".",
-}
-
-# The wildcard characters of an item ``Include`` (``**`` is two of the first).
-_WILDCARDS = frozenset("*?")
-
-
 def _literal_prefix(pattern: str) -> str:
     """The directory a wildcard ``Include`` names before its first wildcard segment.
 
@@ -431,151 +191,247 @@ def _literal_prefix(pattern: str) -> str:
 
 
 def _file_name_matcher(file_name: str) -> re.Pattern[str]:
-    """Matcher for a referenced file name, in which ``*`` and ``?`` are wildcards."""
-    return re.compile(re.escape(file_name).replace(r"\*", ".*").replace(r"\?", "."))
+    """Matcher for a referenced file name, in which ``*`` and ``?`` are wildcards.
+
+    The expression that ``fnmatch`` builds does not go back over what a ``*``
+    has matched, so many of them cost no more than one.
+    """
+    return re.compile(fnmatch.translate(file_name.replace("[", "[[]")))
+
+
+def _is_own_project(
+    path: str, project_file: Path, scan_root: Path, local_file_names: set[str]
+) -> bool:
+    """Whether the scan reads the project, or the projects, that ``path`` names.
+
+    ``path`` is read from ``project_file``. With wildcards
+    (``tests/**/*.csproj``) it names many project files and is judged by the
+    directory its literal part names, the part before the first segment that
+    holds a wildcard: when the scan walks that directory, the projects the
+    pattern matches are ones it reads.
+
+    A path that still holds a ``$(…)`` token cannot be located: it is the
+    project's own code when ``local_file_names`` (the lowercased names of the
+    project files of the scanned tree) has a name the file name matches.
+    """
+    if "$(" in path:
+        matcher = _file_name_matcher(PureWindowsPath(path).name.lower())
+        return any(matcher.fullmatch(name) for name in local_file_names)
+    wildcard = not _WILDCARDS.isdisjoint(path)
+    directory = _literal_prefix(path) if wildcard else str(PureWindowsPath(path).parent)
+    base = project_file.parent
+    if path.startswith(SCAN_ROOT):
+        base, directory = scan_root, directory[1:]
+    return path_origin(directory, base, scan_root) is None
 
 
 def _project_reference_dependencies(
-    data: _CsprojData,
+    evaluation: Evaluation,
     project_file: Path,
     scan_root: Path,
-    source: str,
     local_file_names: set[str],
 ) -> list[Dependency]:
     """One dependency per ``<ProjectReference>`` to a project the scan does not read.
 
-    A referenced project file in a directory of ``scan_root`` that the scan
-    walks is the project's own code and is skipped. The path is read with
-    the project's own ``$(Property)`` values filled in. An ``Include`` can
-    list several paths, separated by ``;``; each is judged by itself.
-
-    A path with wildcards (``tests/**/*.csproj``) names many project files.
-    It is judged by the directory its literal part names, the part before
-    the first segment that holds a wildcard: when the scan walks that
-    directory, the projects the pattern matches are ones it reads.
-
-    A path that still holds a ``$(…)`` token cannot be located: it is the
-    project's own code when ``local_file_names`` (the lowercased names of the
-    project files of the scanned tree) has a name the referenced file name
-    matches, and is reported otherwise.
-
-    The dependency is named after the referenced project file, or is named
-    by the pattern as written when the path has wildcards, and carries the
-    path as written as its origin.
+    An ``Include`` can list several paths, separated by ``;``; each is judged
+    by itself. The dependency is named after the referenced project file, or
+    is named by the pattern as written when the path has wildcards, and
+    carries the path as written as its origin.
     """
-    properties = {**_PROJECT_DIR_PROPERTIES, **data.properties}
     out: list[Dependency] = []
-    for include in data.project_refs:
-        for written in filter(None, (part.strip() for part in include.split(";"))):
-            expanded = _expand_properties(written, properties)
-            wildcard = not _WILDCARDS.isdisjoint(expanded)
-            if "$(" in expanded:
-                matcher = _file_name_matcher(PureWindowsPath(expanded).name.lower())
-                inside = any(matcher.fullmatch(name) for name in local_file_names)
-            else:
-                # The scan reads the referenced projects when it walks the
-                # directory that holds them.
-                directory = (
-                    _literal_prefix(expanded) if wildcard else str(PureWindowsPath(expanded).parent)
-                )
-                inside = path_origin(directory, project_file.parent, scan_root) is None
-            if inside:
+    for item in evaluation.items:
+        if item.kind != "projectreference" or item.file.source != project_file or item.is_update:
+            continue
+        for written in split_list(item.spec):
+            path = next(
+                (
+                    path
+                    for value in evaluation.expand(written, item)
+                    for path in split_list(value)
+                    if not _is_own_project(path, project_file, scan_root, local_file_names)
+                ),
+                None,
+            )
+            if path is None:
                 continue
+            wildcard = not _WILDCARDS.isdisjoint(path)
             out.append(
                 Dependency(
-                    name=written if wildcard else PureWindowsPath(expanded).stem or written,
+                    name=written if wildcard else PureWindowsPath(path).stem or written,
                     version_constraint="",
                     ecosystem=Ecosystem.DOTNET,
                     group=DependencyGroup.PROD,
-                    source=source,
+                    source=project_file.relative_to(scan_root).as_posix(),
                     origin=written,
                 )
             )
     return out
 
 
-def _dependencies_from_refs(
-    refs: list[_CsprojDep],
-    *,
-    source: str,
-    workspace_local: set[str],
-) -> tuple[list[Dependency], int]:
-    """Turn the ``<PackageReference>`` items of one file into ``Dependency`` rows.
+def _package_names(evaluation: Evaluation, item: Item) -> list[str]:
+    """The packages that an item names; one it does not write out is a gap."""
+    names = [name for value in evaluation.expand(item.spec, item) for name in split_list(value)]
+    known = [name for name in names if not _NOT_A_NAME_RE.search(name)]
+    if len(known) < len(names):
+        record_unread_declaration(item.file.path, _UNNAMED)
+    return known
 
-    ``source`` is the declaring file's path relative to the scan root.
-    Returns ``(deps, filtered_count)``; a reference whose ID is an in-tree
-    project's is filtered rather than emitted.
+
+def _is_dev(evaluation: Evaluation, item: Item) -> bool:
+    """Whether a reference is a development dependency.
+
+    It is included only when its own condition and that of its group both
+    hold, so either one being a DEV condition makes it one.
     """
-    out: list[Dependency] = []
-    filtered = 0
-    for ref in refs:
-        if Ecosystem.DOTNET.identity(ref.package_id) in workspace_local:
-            filtered += 1
+    if item.kind == "globalpackagereference" or any(map(_is_dev_condition, item.conditions)):
+        return True
+    assets = evaluation.metadata(item, "privateassets")
+    return bool(assets) and all(value.lower() == "all" for value in assets)
+
+
+def _package_versions(
+    evaluation: Evaluation,
+) -> Iterator[tuple[Path, str, bool, list[str]]]:
+    """The packages that the items of an evaluation reference.
+
+    Yields the source, the name, whether it is a development dependency, and
+    the versions. What several references of one package have in common, the
+    versions other items give it, comes with the first of them only.
+    """
+    references: list[tuple[Item, str]] = []
+    givers: list[tuple[Item, str]] = []
+    for item in evaluation.items:
+        if item.kind != "projectreference":
+            gives = item.kind == "packageversion" or item.is_update
+            named = ((item, name) for name in _package_names(evaluation, item))
+            (givers if gives else references).extend(named)
+
+    referenced = {_identity(name) for _, name in references}
+    central: dict[str, dict[str, None]] = {}
+    updated: dict[str, dict[str, None]] = {}
+    # The packages whose own version an update replaces.
+    replaced: set[str] = set()
+    for item, name in givers:
+        key = _identity(name)
+        versions = evaluation.metadata(item, "version") if key in referenced else []
+        if not versions:
             continue
-        out.append(
-            Dependency(
-                name=ref.package_id,
-                version_constraint=ref.version,
-                ecosystem=Ecosystem.DOTNET,
-                group=ref.group,
-                source=source,
-            )
-        )
-    return out, filtered
+        applies = evaluation.applies(item)
+        if item.kind != "packageversion":
+            add_reading(updated.setdefault(key, {}), versions, applies)
+            if applies:
+                replaced.add(key)
+        elif key in central or not item.is_update:
+            add_reading(central.setdefault(key, {}), versions, applies)
+
+    given: set[tuple[Path, str, bool]] = set()
+    for item, name in references:
+        key = _identity(name)
+        dev = _is_dev(evaluation, item)
+        versions = evaluation.metadata(item, "versionoverride")
+        shared: dict[str, None] = {}
+        if not versions:
+            if key not in replaced:
+                versions = evaluation.metadata(item, "version")
+            shared = updated.get(key) or ({} if versions else central.get(key, {}))
+        if shared and (item.file.source, key, dev) not in given:
+            given.add((item.file.source, key, dev))
+            versions = [*versions, *shared]
+        yield item.file.source, name, dev, versions if versions or shared else [""]
 
 
-def discover_csproj_dependencies(
+def discover_msbuild_dependencies(
     project_path: Path,
     *,
     exclude_paths: frozenset[Path] = frozenset(),
 ) -> tuple[list[Dependency], int]:
-    """Discover direct ``<PackageReference>`` dependencies under ``project_path``.
+    """Discover the direct dependencies that the MSBuild files under ``project_path`` declare.
 
-    Walks every ``.csproj``, ``.fsproj``, and ``.vbproj`` in the tree
-    (subject to the shared ``exclude_paths`` set), parses each, and emits
-    one :class:`Dependency` per ``<PackageReference>``, and one per
-    ``<ProjectReference>`` to a project the scan does not read. Returns
-    ``(deps, filtered_count)`` where ``filtered_count`` is the number of
-    refs dropped because they pointed at an in-tree workspace-local
+    Every project file in the tree (subject to the shared ``exclude_paths``
+    set) is evaluated with the ``Directory.Build`` and
+    ``Directory.Packages.props`` files above it. One of those that no project
+    file takes in (it can be meant for a kind of project that is not read) is
+    evaluated without one, so that its references are reported too.
+
+    Returns ``(deps, filtered_count)`` where ``filtered_count`` is the number
+    of references dropped because they pointed at an in-tree workspace-local
     project ID (the rare corner case where a NuGet package shares a name
     with a sibling project).
-
-    Project files are read as raw bytes and parsed encoding-aware (the XML
-    prolog / BOM picks the encoding), so the UTF-8 / UTF-16 BOMs that Visual
-    Studio and other tools have historically written are handled rather than
-    crashing or dropping the file.
     """
     workspace_local = _discover_workspace_local_project_ids(
         project_path, exclude_paths=exclude_paths
     )
-    out: list[Dependency] = []
-    filtered = 0
-
     project_files = _walk_project_files(project_path, exclude_paths=exclude_paths)
     local_file_names = {project_file.name.lower() for project_file in project_files}
-    for project_file in project_files:
-        raw = read_xml_bytes(project_file)
-        if raw is None:
-            continue
-        data = _parse_csproj(raw, source_path=project_file)
-        if data is None:
-            record_parse_failure(project_file, "XML")
-            continue
-        source = project_file.relative_to(project_path).as_posix()
-        deps, dropped = _dependencies_from_refs(
-            data.package_refs,
-            source=source,
-            workspace_local=workspace_local,
-        )
-        out.extend(deps)
-        out.extend(
-            _project_reference_dependencies(
-                data, project_file, project_path, source, local_file_names
-            )
-        )
-        filtered += dropped
+    shared_names = (*_IMPORTED_BEFORE, *_IMPORTED_AFTER)
+    shared_files = walk_project_files_matching(
+        project_path, shared_names.__contains__, exclude_paths=exclude_paths
+    )
+    walked = set(shared_files)
+    files = Files(project_path)
 
-    return out, filtered
+    # The rows of each file, project files first.
+    rows: dict[Path, list[Dependency]] = {path: [] for path in (*project_files, *shared_files)}
+    seen: set[tuple[Path, str, str, bool]] = set()
+    filtered: set[tuple[Path, str]] = set()
+
+    def add_nearest(evaluation: Evaluation, name: str, directory: Path) -> None:
+        """Add the nearest file called ``name`` in ``directory`` or above it, if there is one."""
+        for parent in (directory, *directory.parents):
+            if parent / name in walked:
+                root = files.document(parent / name)
+                if root is not None:
+                    evaluation.add(parent / name, root)
+                return
+
+    def take_rows(evaluation: Evaluation, only: Path | None = None) -> None:
+        """Add the evaluation's rows, or those that the file ``only`` is the source of."""
+        for path, name, dev, versions in _package_versions(evaluation):
+            key = _identity(name)
+            if only is not None and path != only:
+                continue
+            if key in workspace_local:
+                filtered.add((path, key))
+                continue
+            for version in versions:
+                # Each project under a shared file takes the same reference in.
+                if (path, key, version, dev) in seen:
+                    continue
+                seen.add((path, key, version, dev))
+                rows[path].append(
+                    Dependency(
+                        name=name,
+                        version_constraint=version,
+                        ecosystem=Ecosystem.DOTNET,
+                        group=DependencyGroup.DEV if dev else DependencyGroup.PROD,
+                        source=path.relative_to(project_path).as_posix(),
+                    )
+                )
+
+    taken_in: set[Path] = set()
+    for project_file in project_files:
+        root = read_document(project_file)
+        if root is None:
+            continue
+        evaluation = Evaluation(files, project_file)
+        for name in _IMPORTED_BEFORE:
+            add_nearest(evaluation, name, project_file.parent)
+        evaluation.add(project_file, root, follow_imports=False)
+        for name in _IMPORTED_AFTER:
+            add_nearest(evaluation, name, project_file.parent)
+        taken_in |= evaluation.paths
+        take_rows(evaluation)
+        rows[project_file] += _project_reference_dependencies(
+            evaluation, project_file, project_path, local_file_names
+        )
+    for shared_file in shared_files:
+        if shared_file not in taken_in:
+            evaluation = Evaluation(files)
+            for name in shared_names:
+                add_nearest(evaluation, name, shared_file.parent)
+            take_rows(evaluation, only=shared_file)
+
+    return [row for path in rows for row in rows[path]], len(filtered)
 
 
 def detect_project_license_csproj(project_file: Path) -> str:
@@ -592,11 +448,8 @@ def detect_project_license_csproj(project_file: Path) -> str:
       recognises no other URL.
     * Neither present → the empty string (an application project).
     """
-    raw = read_xml_bytes(project_file)
-    if raw is None:
+    root = read_document(project_file)
+    if root is None:
         return ""
-    data = _parse_csproj(raw, source_path=project_file)
-    if data is None:
-        record_parse_failure(project_file, "XML")
-        return ""
-    return data.license_expression or data.license_url
+    properties = _own_properties(root)
+    return properties.get("packagelicenseexpression") or properties.get("packagelicenseurl", "")
