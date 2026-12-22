@@ -24,7 +24,7 @@ from licenseal.transitive import (
     _resolve_version,
     resolve_transitive,
 )
-from tests._helpers import _java_dep
+from tests._helpers import _java_dep, _resolve
 
 
 def _seed(name: str, ecosystem: Ecosystem, version: str = "") -> Dependency:
@@ -9103,3 +9103,85 @@ class TestRegistryWalkOverUnusableResponses:
         ]
         assert [call.request.url.raw_path for call in missing.calls] == [b"/evil%01child"]
         assert respx.calls.call_count == 3
+
+
+class TestOwnPackageNameInALockfile:
+    """A lock row is one of the project's own packages by its source, not by its name.
+
+    A directory of the project that holds a package of some name (a fork, a
+    template, a copy that was checked in) says nothing about the registry
+    package of that name, which the lockfile installs all the same.
+    """
+
+    _PROJECTS = {
+        "mix": {
+            "mix.exs": 'def project, do: [app: :app]\ndefp deps do\n  [{:base, "~> 1.0"}]\nend\n',
+            "mix.lock": '%{\n  "base": {:hex, :base, "1.0.0", "h", [:mix], [], "hexpm"},\n'
+            '  "same": {:hex, :same, "2.0.0", "h", [:mix], [], "hexpm"},\n'
+            '  "fork": {:git, "https://example.com/fork.git", "abc", []},\n}\n',
+            "tools/same/mix.exs": "def project, do: [app: :same]\n",
+            "tools/fork/mix.exs": "def project, do: [app: :fork]\n",
+        },
+        "rebar3": {
+            "rebar.config": '{deps, [{base, "1.0.0"}]}.\n',
+            "rebar.lock": '{"1.2.0",\n[{<<"base">>,{pkg,<<"base">>,<<"1.0.0">>},0},\n'
+            ' {<<"same">>,{pkg,<<"same">>,<<"2.0.0">>},1},\n'
+            ' {<<"fork">>,{git,"https://example.com/fork.git",{ref,"abc"}},1}]}.\n',
+            "tools/same/mix.exs": "def project, do: [app: :same]\n",
+            "tools/fork/mix.exs": "def project, do: [app: :fork]\n",
+        },
+        "bundler": {
+            "Gemfile": 'source "https://rubygems.org"\ngem "base"\n',
+            "Gemfile.lock": "GIT\n  remote: https://example.com/fork.git\n  revision: abc\n"
+            "  specs:\n    fork (1.0.0)\n\n"
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n"
+            "    base (1.0.0)\n      fork\n      same\n    same (2.0.0)\n\n"
+            "DEPENDENCIES\n  base\n",
+            "tools/same/same.gemspec": 's.name = "same"\n',
+            "tools/fork/fork.gemspec": 's.name = "fork"\n',
+        },
+        "renv": {
+            "DESCRIPTION": "Package: app\nVersion: 0.1\nImports: base1\n",
+            "renv.lock": json.dumps(
+                {
+                    "Packages": {
+                        "base1": {
+                            "Package": "base1",
+                            "Version": "1.0.0",
+                            "Source": "Repository",
+                            "Repository": "CRAN",
+                            "Requirements": ["same", "fork"],
+                        },
+                        "same": {
+                            "Package": "same",
+                            "Version": "2.0.0",
+                            "Source": "Repository",
+                            "Repository": "CRAN",
+                        },
+                        "fork": {
+                            "Package": "fork",
+                            "Version": "1.0.0",
+                            "Source": "GitHub",
+                            "RemoteType": "github",
+                            "RemoteHost": "api.github.com",
+                            "RemoteUsername": "org",
+                            "RemoteRepo": "fork",
+                            "RemoteSha": "abc",
+                        },
+                    }
+                }
+            ),
+            "tools/same/DESCRIPTION": "Package: same\nVersion: 0.1\n",
+            "tools/fork/DESCRIPTION": "Package: fork\nVersion: 0.1\n",
+        },
+    }
+
+    @pytest.mark.parametrize("tool", _PROJECTS)
+    def test_registry_row_is_kept(self, tmp_path, tool):
+        for name, text in self._PROJECTS[tool].items():
+            _write(tmp_path / name, text)
+        rows, _ = _resolve(tmp_path)
+        assert {(name.rstrip("1"), version) for name, version, _ in rows} == {
+            ("base", "==1.0.0"),
+            ("same", "==2.0.0"),
+        }

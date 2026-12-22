@@ -785,10 +785,10 @@ def resolve_transitive(
                 include_dev=include_dev,
                 scan_root=project_path,
             )
-            # Drop workspace-internal lockfile entries — monorepo
-            # siblings (one in-tree gem referencing another) are not
-            # published gems we'd want to look up.
-            lock_deps = [d for d in lock_deps if d.identity not in ruby_workspace]
+            # Drop workspace-internal lockfile entries: monorepo siblings
+            # (one in-tree gem referencing another). An entry from the
+            # registry is the published gem, whatever is in the tree.
+            lock_deps = [d for d in lock_deps if not d.origin or d.identity not in ruby_workspace]
             locked.extend(_stamp_sources(lock_deps))
         out.extend(locked)
         out.extend(_walk_uncovered(Ecosystem.RUBY, locked, set()))
@@ -810,9 +810,12 @@ def resolve_transitive(
         )
 
         def _attach_and_filter(lock_deps: list[Dependency]) -> list[Dependency]:
-            # Drop workspace-internal entries — umbrella siblings aren't
-            # published on hex.pm — then stamp manifest sources.
-            return _stamp_sources([d for d in lock_deps if d.identity not in hex_workspace])
+            # Drop workspace-internal entries (umbrella siblings), then stamp
+            # manifest sources. An entry from hex.pm is the published
+            # package, whatever is in the tree.
+            return _stamp_sources(
+                [d for d in lock_deps if not d.origin or d.identity not in hex_workspace]
+            )
 
         locked = []
         for mix_lock in mix_locks:
@@ -1207,12 +1210,13 @@ def _resolve_r_transitive(
     declarations = _declarations(direct_r_deps)
 
     def _attach_and_filter(lock_deps: list[Dependency]) -> list[Dependency]:
-        # Drop workspace-internal entries — multi-package R repo siblings aren't
-        # published to CRAN — then stamp manifest sources onto direct entries.
+        # Drop workspace-internal entries (multi-package R repo siblings), then
+        # stamp manifest sources onto direct entries. An entry from CRAN is the
+        # published package, whatever is in the tree.
         return [
             _with_declared_source(d, declarations)
             for d in lock_deps
-            if d.identity not in r_workspace
+            if not d.origin or d.identity not in r_workspace
         ]
 
     out: list[Dependency] = []

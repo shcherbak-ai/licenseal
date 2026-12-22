@@ -180,7 +180,7 @@ A direct dependency must resolve to one version in both modes: the registry walk
 
 - A lockfile is parsed whenever it exists, with the two npm exceptions `find_npm_lockfiles` makes. `resolve_transitive` gates each lockfile branch on the lockfile being found, never on discovery having produced a direct dep for that ecosystem.
 - When none of a lockfile's packages is a discovered direct dep, the parser keeps every package as `prod` with no ancestors instead of dropping the whole file as orphans (a format with its own dev/prod split keeps it).
-- A lockfile's entry for one of the project's own packages is never a row.
+- A lockfile's entry for one of the project's own packages is never a row. In the Hex, Ruby, and R branches an entry with a registry source is not one, whatever packages the project holds: never drop it for its name.
 
 **`init-review-file`.** `cli.init_review_file()` runs the same scan as `check` (both call `cli._scan_licenses`), or reads flagged entries from a `--from-report` JSON file, then scaffolds or merges `licenseal.review.toml` entries for the flagged dependencies. Keep the live scaffold on that shared function, never on a resolution path of its own, so that it holds the rows `check` flags under the keys `check` matches reviews on. With `--merge`, existing entries are preserved verbatim and only missing flagged entries are appended.
 
