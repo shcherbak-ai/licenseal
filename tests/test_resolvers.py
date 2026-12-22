@@ -3007,6 +3007,142 @@ class TestPyPIEvalMarkers:
         assert _eval_markers(nodes, extra_value="test") is False
 
 
+class TestPythonPublishedRequirements:
+    """The requirements a release publishes, read through ``RegistryCache.fetch``."""
+
+    @staticmethod
+    def _children(
+        requires_dist: object, *extras: str, name: str = "pkg-a"
+    ) -> tuple[dict[str, str], bool]:
+        """Name and constraint of each child of release 1.0.0, and whether the list is complete."""
+        respx.get(f"https://pypi.org/pypi/{name}/1.0.0/json").mock(
+            return_value=httpx.Response(
+                200, json={"info": {"version": "1.0.0", "requires_dist": requires_dist}}
+            )
+        )
+        with httpx.Client() as client:
+            children, complete = fetch_python_dependencies(
+                name,
+                "1.0.0",
+                client,
+                parent_depth=0,
+                requested_extras=frozenset(extras),
+                fetcher=RegistryCache().fetch,
+            )
+        assert len(children) == len({child.name for child in children})
+        return {child.name: child.version_constraint for child in children}, complete
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        "marker",
+        [
+            'extra == "test-utils"',
+            'extra == "Test_Utils"',
+            'extra == "test.utils"',
+            '"TEST--utils" == extra',
+            # Only the first comparison of a marker is normalized as it is parsed.
+            'python_version >= "3.8" and extra == "Test_Utils"',
+            '(extra == "docs" or extra == "Test_Utils") and os_name == "posix"',
+        ],
+    )
+    @pytest.mark.parametrize("requested", ["test-utils", "test_utils", "Test.Utils"])
+    def test_extra_is_one_extra_in_every_spelling(self, marker, requested):
+        requires = ["plain", f"gated; {marker}"]
+        assert self._children(requires, requested) == ({"plain": "", "gated": ""}, True)
+        assert self._children(requires, "other") == ({"plain": ""}, True)
+        assert self._children(requires) == ({"plain": ""}, True)
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("requires_dist", "extras", "names"),
+        [
+            pytest.param(['pkg-a[x,y]; extra == "all"'], ["all"], {"plain", "x1", "y1"}, id="all"),
+            pytest.param(['pkg-a[x,y]; extra == "all"'], [], {"plain"}, id="not-requested"),
+            pytest.param(['pkg-a[x,y]; extra == "all"'], ["x"], {"plain", "x1"}, id="another"),
+            pytest.param(
+                ['Pkg.A[X]>=0.1; extra == "ALL"'], ["All"], {"plain", "x1"}, id="spellings"
+            ),
+            # The constraint excludes this release, which stays the one at hand.
+            pytest.param(['pkg-a[x]>=2; extra == "all"'], ["all"], {"plain", "x1"}, id="excluded"),
+            pytest.param(
+                ['pkg-a[mid]; extra == "all"', 'pkg-a[x]; extra == "mid"'],
+                ["all"],
+                {"plain", "x1"},
+                id="chain",
+            ),
+            pytest.param(
+                ['pkg-a[x]; extra == "mid"', 'pkg-a[mid]; extra == "all"'],
+                ["all"],
+                {"plain", "x1"},
+                id="chain-listed-backwards",
+            ),
+            pytest.param(
+                ['pkg-a[b,x]; extra == "a"', 'pkg-a[a,y]; extra == "b"'],
+                ["a"],
+                {"plain", "x1", "y1"},
+                id="cycle",
+            ),
+            pytest.param(["pkg-a[x]"], [], {"plain", "x1"}, id="without-a-marker"),
+            pytest.param(
+                ['pkg-a[x]; sys_platform == "linux"'], [], {"plain", "x1"}, id="environment-marker"
+            ),
+            pytest.param(["pkg-a>=0.5"], [], {"plain"}, id="without-extras"),
+            pytest.param(['pkg-a[gone]; extra == "all"'], ["all"], {"plain"}, id="unknown-extra"),
+        ],
+    )
+    def test_requirement_on_itself_requests_more_of_its_extras(self, requires_dist, extras, names):
+        gated = ["plain", 'x1; extra == "x"', 'y1; extra == "y"']
+        children, complete = self._children([*requires_dist, *gated], *extras)
+        assert (set(children), complete) == (names, True)
+
+    @respx.mock
+    def test_requirement_on_itself_from_elsewhere_is_a_child(self):
+        # Another build of the same name is not the release at hand.
+        children, complete = self._children(["pkg-a @ https://dl.example.org/pkg_a-2.0.zip"])
+        assert (children, complete) == ({"pkg-a": ""}, True)
+
+    @respx.mock
+    def test_many_extras_that_name_each_other(self):
+        own = [f'pkg-a[e{n + 1}]; extra == "e{n}"' for n in range(300)]
+        gated = [f'child-{n}; extra == "e{n}"' for n in range(300)]
+        children, complete = self._children([*reversed(own), *gated], "e0")
+        assert (len(children), complete) == (300, True)
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("reference", "origin"),
+        [
+            (
+                "git+https://tok3n@git.example.org/team/fork.git@v1.2#egg=fork",
+                "git+https://git.example.org/team/fork.git@v1.2",
+            ),
+            ("https://dl.example.org/fork-2.0.zip", "https://dl.example.org/fork-2.0.zip"),
+            ("file:///srv/build/fork", "/srv/build/fork"),
+        ],
+    )
+    def test_direct_reference_keeps_its_origin(self, reference, origin):
+        respx.get("https://pypi.org/pypi/pkg-a/1.0.0/json").mock(
+            return_value=httpx.Response(
+                200, json={"info": {"requires_dist": [f'fork[x] @ {reference} ; extra == "a"']}}
+            )
+        )
+        with httpx.Client() as client:
+            children, complete = fetch_python_dependencies(
+                "pkg-a", "1.0.0", client, parent_depth=0, requested_extras=frozenset({"a"})
+            )
+        assert complete is True
+        assert [(c.name, c.version_constraint, c.origin, c.extras) for c in children] == [
+            ("fork", "", origin, frozenset({"x"}))
+        ]
+
+    @respx.mock
+    def test_marker_that_is_no_valid_literal_prints_nothing(self, recwarn):
+        # The unknown escape makes the interpreter warn, quoting the marker.
+        children, complete = self._children([r'child; os_name == "\d"'])
+        assert (children, complete) == ({"child": ""}, True)
+        assert recwarn.list == []
+
+
 class TestNpmLegacyLicensesField:
     @pytest.mark.parametrize(
         ("field", "license_id", "all_apply"),

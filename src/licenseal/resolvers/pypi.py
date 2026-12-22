@@ -17,7 +17,11 @@ from licenseal.analysis.spdx import (
     normalize_license,
     read_license_array,
 )
-from licenseal.discovery.python import REQUIREMENT_PARSE_ERRORS
+from licenseal.discovery.python import (
+    license_classifiers,
+    parse_requirement,
+    published_reference_origin,
+)
 from licenseal.models import Dependency, DependencyGroup, Ecosystem, LicenseInfo
 from licenseal.resolvers.deps_dev import resolve_via_deps_dev_stable_get
 from licenseal.resolvers.http import (
@@ -36,13 +40,6 @@ _PYPI_URL = "https://pypi.org/pypi"
 # text body and route to UNKNOWN per the no-prose-extraction rule. 60 chars is
 # the empirical break point between the two on the PyPI corpus.
 _LEGACY_LICENSE_MAX_LEN = 60
-
-# Trove classifier prefix for license
-_LICENSE_CLASSIFIER_PREFIX = "License :: "
-
-# Classifiers under that prefix that name a category of licenses, not a
-# license.
-_LICENSE_CATEGORY_CLASSIFIERS = frozenset({"License :: OSI Approved", "License :: DFSG approved"})
 
 # Patterns that indicate the license field contains junk, not a license ID
 _JUNK_INDICATORS = ("copyright", "\n", "all rights reserved", "permission is hereby")
@@ -231,7 +228,10 @@ def _extract_raw_license(info: dict) -> tuple[str, list[str]]:
     ):
         return legacy, []
 
-    classifiers = _license_classifiers(info)
+    listed = info.get("classifiers")
+    classifiers = license_classifiers(
+        entry for entry in (listed if isinstance(listed, list) else ()) if isinstance(entry, str)
+    )
     if classifiers:
         return ", ".join(classifiers), classifiers
 
@@ -239,26 +239,6 @@ def _extract_raw_license(info: dict) -> tuple[str, list[str]]:
     # (still surfaces as Proprietary on the next normalize_license call,
     # routing to manual review).
     return raw or (legacy if legacy and not _is_junk_license(legacy) else ""), []
-
-
-def _license_classifiers(info: dict) -> list[str]:
-    """Distinct license classifiers of a PyPI info dict, in the order given.
-
-    Every ``License ::`` classifier counts, the ones outside ``OSI
-    Approved`` (``License :: Other/Proprietary License``) included: skipping
-    one would leave the classifiers beside it to speak for the package.
-    The two category classifiers name no license and are left out.
-    """
-    classifiers = info.get("classifiers")
-    return list(
-        dict.fromkeys(
-            classifier
-            for classifier in (classifiers if isinstance(classifiers, list) else ())
-            if isinstance(classifier, str)
-            and classifier.startswith(_LICENSE_CLASSIFIER_PREFIX)
-            and classifier not in _LICENSE_CATEGORY_CLASSIFIERS
-        )
-    )
 
 
 def _license_readings(raw_license: str, classifiers: list[str]) -> tuple[str, str]:
@@ -580,13 +560,16 @@ def _marker_passes_with_extras(
 ) -> bool:
     """Decide whether to follow a ``requires_dist`` entry given requested extras.
 
+    ``requested_extras`` are names in normalized form.
+
     Policy:
 
     * No marker → include.
     * Marker references no ``extra`` (pure env: ``python_version``,
-      ``sys_platform`` …) → include. License obligations don't depend on
-      where the package runs, so a copyleft dep behind a platform gate
-      still needs reporting on every platform.
+      ``sys_platform`` …) → include, as every term of it counts as ``True``.
+      License obligations don't depend on where the package runs, so a
+      copyleft dep behind a platform gate still needs reporting on every
+      platform.
     * Marker references ``extra`` → walk the marker tree treating any env
       term as ``True`` (preserves the rule above) and evaluating ``extra``
       against each value in ``requested_extras | {""}``. The ``""`` case
@@ -599,8 +582,6 @@ def _marker_passes_with_extras(
     integrations under ``extra ==`` markers).
     """
     if marker is None:
-        return True
-    if "extra" not in str(marker):
         return True
     candidates = {""} | set(requested_extras)
     nodes = marker._markers  # type: ignore[attr-defined]  # noqa: SLF001  (stable across packaging releases)
@@ -628,7 +609,13 @@ def _eval_markers(nodes: list, *, extra_value: str) -> bool:
 
 
 def _eval_leaf(leaf: tuple, *, extra_value: str) -> bool:
-    """A single ``(lhs, op, rhs)`` marker comparison."""
+    """A single ``(lhs, op, rhs)`` marker comparison.
+
+    The names of extras are compared in their normalized form (PEP 685),
+    which ``extra_value`` is in: metadata may spell one ``Test_Utils`` where
+    a requirement asks for ``test-utils``. ``packaging`` normalizes the first
+    comparison of a marker only.
+    """
     lhs, op, rhs = leaf
     # One side is a Variable, the other a Value. Both expose `.value`, so
     # distinguish by the type name (Variable / Value are not in packaging's
@@ -640,8 +627,8 @@ def _eval_leaf(leaf: tuple, *, extra_value: str) -> bool:
         return True
     op_str = getattr(op, "value", "")
     if lhs_is_extra:
-        return _compare_strings(extra_value, op_str, rhs.value)
-    return _compare_strings(lhs.value, op_str, extra_value)
+        return _compare_strings(extra_value, op_str, Ecosystem.PYTHON.identity(rhs.value))
+    return _compare_strings(Ecosystem.PYTHON.identity(lhs.value), op_str, extra_value)
 
 
 def _compare_strings(left: str, op: str, right: str) -> bool:
@@ -658,6 +645,30 @@ def _compare_strings(left: str, op: str, right: str) -> bool:
     # Be conservative: True so the dep isn't silently dropped on a marker
     # shape we don't model.
     return True
+
+
+def _with_required_extras(requested: frozenset[str], own: list[Requirement]) -> frozenset[str]:
+    """The requested extras of a package, and those they make it require of itself.
+
+    ``own`` are its requirements on itself (``all = ["pkg[a,b]"]`` publishes
+    ``pkg[a,b]; extra == "all"``). One that applies adds the extras it names
+    to the release at hand, and these can add more. It is never a requirement
+    on another release.
+    """
+    extras = {Ecosystem.PYTHON.identity(extra) for extra in requested}
+    pending = ["", *extras]
+    while pending:
+        requesting = frozenset((pending.pop(),))
+        waiting: list[Requirement] = []
+        for req in own:
+            if not _marker_passes_with_extras(req.marker, requesting):
+                waiting.append(req)
+                continue
+            added = {Ecosystem.PYTHON.identity(extra) for extra in req.extras} - extras
+            extras |= added
+            pending += added
+        own = waiting
+    return frozenset(extras)
 
 
 def fetch_python_dependencies(
@@ -679,6 +690,11 @@ def fetch_python_dependencies(
     ``"requests[socks]"`` → child has ``extras={"socks"}``) so the walker can
     evaluate the child's own ``extra ==`` markers correctly when it recurses.
 
+    A requirement of the package on itself is no child: it requests more of
+    the package's own extras (see :func:`_with_required_extras`). A direct
+    reference (``name @ git+https://…``) is a child with that origin and no
+    constraint. It is not PyPI's package of its name.
+
     ``complete`` is False when the dependency list could not be determined:
     the fetch failed, ``info`` or ``requires_dist`` is not of the type PyPI
     documents, or an entry is one ``packaging`` does not parse. The entries
@@ -697,28 +713,26 @@ def fetch_python_dependencies(
         return [], True
     if not isinstance(requires, list):
         return [], False
-    complete = True
-    out: list[Dependency] = []
-    for raw in requires:
-        if not isinstance(raw, str):
-            complete = False
-            continue
-        try:
-            req = Requirement(raw)
-        except REQUIREMENT_PARSE_ERRORS:
-            complete = False
-            continue
-        if not _marker_passes_with_extras(req.marker, requested_extras):
-            continue
-        spec = str(req.specifier) if req.specifier else ""
-        out.append(
-            Dependency(
-                name=req.name,
-                version_constraint=spec,
-                ecosystem=Ecosystem.PYTHON,
-                group=parent_group,
-                depth=parent_depth + 1,
-                extras=frozenset(req.extras),
-            )
+    parsed = [parse_requirement(raw) if isinstance(raw, str) else None for raw in requires]
+    read = [req for req in parsed if req is not None]
+    package = Ecosystem.PYTHON.identity(name)
+    own: list[Requirement] = []
+    others: list[Requirement] = []
+    for req in read:
+        on_itself = not req.url and Ecosystem.PYTHON.identity(req.name) == package
+        (own if on_itself else others).append(req)
+    extras = _with_required_extras(requested_extras, own)
+    children = [
+        Dependency(
+            name=req.name,
+            version_constraint=str(req.specifier),
+            ecosystem=Ecosystem.PYTHON,
+            group=parent_group,
+            depth=parent_depth + 1,
+            extras=frozenset(req.extras),
+            origin=published_reference_origin(req.url) if req.url else "",
         )
-    return out, complete
+        for req in others
+        if _marker_passes_with_extras(req.marker, extras)
+    ]
+    return children, len(read) == len(parsed)

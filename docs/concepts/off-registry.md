@@ -5,7 +5,7 @@ description: "How licenseal reports a dependency that comes from a git repositor
 
 # Off-registry dependencies
 
-An **off-registry dependency** is one whose source is a **git repository**, a **direct URL** (a wheel, an sdist, a tarball), or a **path the scan does not read**: it does not come from a package registry. One policy applies in every ecosystem. Which declarations are off-registry is listed on each [ecosystem page](../ecosystems/index.md).
+An **off-registry dependency** is one whose source is a **git repository**, a **direct URL** (a wheel, an sdist, a tarball), or a **path the scan does not read**: it does not come from a package registry. One policy applies in every ecosystem. Which declarations are off-registry is listed on each [ecosystem page](../ecosystems/index.md). A git, URL, or path requirement that a published PyPI or npm package declares is one as well.
 
 ## How it is reported
 

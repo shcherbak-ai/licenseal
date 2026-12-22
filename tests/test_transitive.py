@@ -24,7 +24,7 @@ from licenseal.transitive import (
     _resolve_version,
     resolve_transitive,
 )
-from tests._helpers import _java_dep, _resolve
+from tests._helpers import _check_json, _java_dep, _resolve
 
 
 def _seed(name: str, ecosystem: Ecosystem, version: str = "") -> Dependency:
@@ -3213,6 +3213,33 @@ class TestPythonExtrasPropagation:
     """End-to-end: walker propagates per-edge extras requests through the
     BFS, so a `pkg[feature]` direct dep activates `pkg`'s feature-gated
     transitives while a bare `pkg` doesn't."""
+
+    @respx.mock
+    def test_requirement_of_a_package_on_itself_brings_in_no_other_release(self, tmp_path):
+        # Release 1.0.0 is the one selected. The latest has other requirements.
+        releases = {
+            "1.0.0": ['parent[http2]; extra == "all"', 'h2-old; extra == "HTTP2"'],
+            "2.0.0": ['h2-new; extra == "http2"'],
+        }
+        for version, requires_dist in releases.items():
+            payload = _pypi_version("parent", version, requires_dist)
+            payload["releases"] = {release: [{}] for release in releases}
+            for path in ("parent", f"parent/{version}"):
+                respx.get(f"https://pypi.org/pypi/{path}/json").mock(
+                    return_value=httpx.Response(200, json=payload)
+                )
+        for name in ("h2-old", "h2-new"):
+            payload = _pypi_version(name, "1.0.0") | {"releases": {"1.0.0": [{}]}}
+            for path in (name, f"{name}/1.0.0"):
+                respx.get(f"https://pypi.org/pypi/{path}/json").mock(
+                    return_value=httpx.Response(200, json=payload)
+                )
+        (tmp_path / "requirements.txt").write_text("parent[All]<2\n", encoding="utf-8")
+        _, data = _check_json(tmp_path)
+        assert sorted((d["name"], d["resolved_version"]) for d in data["dependencies"]) == [
+            ("h2-old", "1.0.0"),
+            ("parent", "1.0.0"),
+        ]
 
     @respx.mock
     def test_default_install_skips_extras_gated_transitives(self, tmp_path):

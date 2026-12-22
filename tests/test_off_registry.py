@@ -30,6 +30,7 @@ from licenseal.discovery._origin import (
 from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery._walk import scan_scope
 from licenseal.discovery.npm._specs import npm_spec_origin, published_spec_origin
+from licenseal.discovery.python import published_reference_origin
 from licenseal.discovery.r._remotes import read_remotes
 from licenseal.models import Dependency, Ecosystem, LicenseInfo
 from licenseal.review import (
@@ -2219,6 +2220,77 @@ class TestPythonDirectReferences:
         assert result.exit_code == 0
         assert _rows(data)["Git_Fork"]["license"] == "BSD-3-Clause"
         assert respx.calls.call_count == 0
+
+
+class TestPythonPublishedReferences:
+    """Direct references in the metadata of a package on PyPI."""
+
+    @staticmethod
+    def _project(root: Path, *requires_dist: str) -> None:
+        _write(root / "requirements.txt", "parent>=1\nshared>=1\n")
+        _mock_pypi_release("shared", "1.0.0")
+        info = {
+            "version": "1.0.0",
+            "license_expression": "MIT",
+            "requires_dist": list(requires_dist),
+        }
+        for suffix in ("", "/1.0.0"):
+            respx.get(f"https://pypi.org/pypi/parent{suffix}/json").mock(
+                return_value=httpx.Response(200, json={"info": info, "releases": {"1.0.0": [{}]}})
+            )
+
+    @respx.mock
+    def test_requirement_from_outside_pypi_is_unknown_without_a_lookup(self, tmp_path):
+        self._project(
+            tmp_path,
+            "git-fork[extra] @ git+https://tok3n@git.example.org/team/git-fork.git@v1.2",
+            "wheel-fork @ https://dl.example.org/w/wheel_fork-2.0-py3-none-any.whl",
+            "local-fork @ file:///srv/build/local-fork",
+            "shared @ git+https://git.example.org/team/shared.git@abc",
+        )
+        # PyPI owns every one of these names.
+        for name in ("git-fork", "wheel-fork", "local-fork"):
+            _mock_pypi_release(name, "9.9.9")
+        result, data = _check_json(tmp_path)
+        assert result.exit_code == 1
+        assert sorted(
+            (d["name"], d["origin"], d["license"], d["resolved_version"], d["direct_ancestors"])
+            for d in data["dependencies"]
+        ) == [
+            (
+                "git-fork",
+                "git+https://git.example.org/team/git-fork.git@v1.2",
+                "UNKNOWN",
+                "",
+                ["parent"],
+            ),
+            ("local-fork", "/srv/build/local-fork", "UNKNOWN", "", ["parent"]),
+            ("parent", "", "MIT", "1.0.0", []),
+            ("shared", "", "MIT", "1.0.0", []),
+            (
+                "shared",
+                "git+https://git.example.org/team/shared.git@abc",
+                "UNKNOWN",
+                "",
+                ["parent"],
+            ),
+            (
+                "wheel-fork",
+                "https://dl.example.org/w/wheel_fork-2.0-py3-none-any.whl",
+                "UNKNOWN",
+                "",
+                ["parent"],
+            ),
+        ]
+        assert _requests_mentioning("git-fork", "wheel-fork", "wheel_fork", "local-fork") == []
+        assert "tok3n" not in result.output
+
+    def test_no_path_on_this_machine_is_looked_at(self, monkeypatch):
+        touched = _record_path_io(monkeypatch, "lib")
+        paths = ["../lib", "./lib", "//example.invalid/lib", r"\\example.invalid\lib", "~/lib"]
+        assert [published_reference_origin(path) for path in paths] == paths
+        assert published_reference_origin("file:../lib") == "../lib"
+        assert touched == []
 
 
 class TestPythonSourceTables:

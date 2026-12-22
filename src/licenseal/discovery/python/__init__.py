@@ -10,6 +10,7 @@ the scanned directory, which makes it the project's own code.
 from __future__ import annotations
 
 import re
+import threading
 import warnings
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -20,7 +21,13 @@ from typing import Any, cast
 from packaging.requirements import Requirement
 
 from licenseal.analysis.spdx import read_license_array
-from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin, url_origin
+from licenseal.discovery._origin import (
+    UNRECORDED,
+    git_origin,
+    path_origin,
+    url_origin,
+    written_path,
+)
 from licenseal.discovery._read import (
     record_unexpected_type,
     record_unread_declaration,
@@ -34,7 +41,11 @@ from licenseal.models import Dependency, DependencyGroup, Ecosystem
 # valid literal (a stray backslash, a line break) is a ``SyntaxError``, an
 # embedded NUL a ``SyntaxError`` or ``ValueError`` depending on the
 # interpreter, and parentheses nested too deeply a ``RecursionError``.
-REQUIREMENT_PARSE_ERRORS = (ValueError, SyntaxError, RecursionError)
+_REQUIREMENT_PARSE_ERRORS = (ValueError, SyntaxError, RecursionError)
+# ``warnings.catch_warnings`` changes the filters of the whole process, and the
+# registry walk parses requirements on several threads: two that overlapped
+# could leave the filters of one in place for good.
+_WARNING_FILTERS_LOCK = threading.Lock()
 
 # pip's comment rule: ``#`` starts a comment at the start of a line or after
 # whitespace. A ``#fragment`` glued to a URL (``...repo.git#egg=name``) is not
@@ -118,13 +129,13 @@ def requirement_lines(text: str) -> Iterator[str]:
 
 def parse_requirement(text: str) -> Requirement | None:
     """``text`` as a PEP 508 requirement, or ``None`` when it is not one."""
-    with warnings.catch_warnings():
+    with _WARNING_FILTERS_LOCK, warnings.catch_warnings():
         # A marker value is evaluated as a Python string literal, and one with
         # an unknown escape makes Python print a warning that quotes it.
         warnings.simplefilter("ignore")
         try:
             return Requirement(text)
-        except REQUIREMENT_PARSE_ERRORS:
+        except _REQUIREMENT_PARSE_ERRORS:
             return None
 
 
@@ -168,24 +179,44 @@ def _split_revision(url: str) -> tuple[str, str]:
     return (url[:path_start] + repository, revision) if path_start != -1 and at else (url, "")
 
 
-def direct_reference_origin(
-    location: str, base_dir: Path, scan_root: Path, digest: str = ""
-) -> str | None:
-    """Origin of a requirement's direct reference; ``None`` for the project's own code.
+def _remote_or_path(location: str, digest: str = "") -> tuple[str, str]:
+    """The origin of a direct reference to a repository or a URL, or else the path it is.
 
     ``location`` is what follows ``@`` in a PEP 508 direct reference, or a
     requirement given as a bare URL or path. A VCS URL (``git+https://…@rev``)
     is a repository at that revision. Any other URL is a direct download,
     with ``digest`` (or the hash in its fragment) when one is recorded. A
-    ``file:`` URL and a bare path are a path, relative to ``base_dir``.
+    ``file:`` URL and a bare path are a path. One of the two is empty.
     """
     main, _, fragment = location.strip().partition("#")
     if _VCS_URL_RE.match(main):
-        return git_origin(*_split_revision(main))
+        return git_origin(*_split_revision(main)), ""
     if "://" in main and not main.startswith("file:"):
         recorded = _HASH_FRAGMENT_RE.search(fragment)
-        return url_origin(main, digest or (recorded.group("hash") if recorded else ""))
-    return path_origin(main, base_dir, scan_root)
+        return url_origin(main, digest or (recorded.group("hash") if recorded else "")), ""
+    return "", main
+
+
+def direct_reference_origin(
+    location: str, base_dir: Path, scan_root: Path, digest: str = ""
+) -> str | None:
+    """Origin of a requirement's direct reference; ``None`` for the project's own code.
+
+    A path is relative to ``base_dir``. See :func:`_remote_or_path` for the rest.
+    """
+    remote, path = _remote_or_path(location, digest)
+    return remote or path_origin(path, base_dir, scan_root)
+
+
+def published_reference_origin(location: str) -> str:
+    """Origin of a direct reference in the metadata of a published package.
+
+    A path in it is one on the machine that built the package, never one of
+    the scanned project: it is kept as written, and nothing on this machine
+    is looked up.
+    """
+    remote, path = _remote_or_path(location)
+    return remote or written_path(path)
 
 
 def _unparsed_reference(text: str) -> tuple[str, str, frozenset[str]] | None:
@@ -328,6 +359,21 @@ def with_own_extras(
 _LICENSE_CATEGORIES = ("License :: OSI Approved", "License :: DFSG approved")
 
 
+def license_classifiers(classifiers: Iterable[str]) -> list[str]:
+    """The distinct classifiers that name a license, in the order given.
+
+    Every ``License ::`` classifier counts, the ones outside ``OSI Approved``
+    (``License :: Other/Proprietary License``) included: skipping one would
+    leave the classifiers beside it to speak for the package. The two that
+    name a category of licenses are left out.
+    """
+    return [
+        classifier
+        for classifier in dict.fromkeys(classifiers)
+        if classifier.startswith("License ::") and classifier not in _LICENSE_CATEGORIES
+    ]
+
+
 def classifier_license(classifiers: Iterable[str]) -> str:
     """The license a project's trove classifiers declare, ``""`` when they name none.
 
@@ -335,11 +381,7 @@ def classifier_license(classifiers: Iterable[str]) -> str:
     a choice: they are read as one, which a project's license is judged on by
     the strictest of its arms.
     """
-    named = [
-        classifier
-        for classifier in dict.fromkeys(classifiers)
-        if classifier.startswith("License ::") and classifier not in _LICENSE_CATEGORIES
-    ]
+    named = license_classifiers(classifiers)
     if len(named) > 1:
         return read_license_array(named)[0]
     return named[0].rsplit("::", 1)[-1].strip() if named else ""

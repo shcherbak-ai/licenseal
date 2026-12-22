@@ -36,6 +36,7 @@ One exception: a lockfile's `resolved` tarball URL in the layout registries serv
 ## Not evaluated
 
 - `engines`.
+- Without a lockfile, the peer dependencies that a published package marks as optional (`peerDependenciesMeta`).
 - `overrides`, Yarn `resolutions`, and pnpm `overrides` in `package.json` are not read: see [What is not read](../concepts/off-registry.md#what-is-not-read).
 
 ## See also
