@@ -30,7 +30,7 @@ When a source gives several licenses for one package, the list is read by what t
 
 ## R `+ file LICENSE`
 
-The file is never fetched. After `MIT`, `BSD_2_clause`, or `BSD_3_clause` it is the copyright notice those templates require, and the result is the license alone. After any other license it holds further terms, so `GPL-3 + file LICENSE` is reported as `GPL-3.0-only AND UNKNOWN`.
+The file is never fetched. After `MIT`, `BSD_2_clause`, or `BSD_3_clause` it is the copyright notice those templates require, and the result is the license alone. After any other license it holds further terms, so `GPL-3 + file LICENSE` is reported as `GPL-3.0-only AND UNKNOWN`. Anything else after a `+` applies as well: `MIT + GPL-3` is `GPL-3.0-only AND MIT`.
 
 ## See also
 

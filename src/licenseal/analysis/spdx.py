@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from operator import eq, ge, gt, le, lt, ne
 from string import ascii_lowercase, ascii_uppercase
 from urllib.parse import urlsplit
 
@@ -920,18 +921,22 @@ _FAMILY_AND_VERSION_RE = re.compile(
     re.IGNORECASE,
 )
 _VERSION_WORDS = ("version", "ver", "v")
+_NAME_SEPARATORS = " \t\r\n._-"
 # The abbreviation each license family is listed under, by the family's name.
 _FAMILY_ABBREVIATIONS: dict[str, str] = {
     "affero general public license": "agpl",
     "apache license": "apache",
     "apache software license": "apache",
+    "artistic license": "artistic",
     "common development and distribution license": "cddl",
+    "common public license": "cpl",
     "eclipse public license": "epl",
     "european union public licence": "eupl",
     "european union public license": "eupl",
     "general public license": "gpl",
     "lesser general public license": "lgpl",
     "library general public license": "lgpl",
+    "lucent public license": "lpl",
     "mozilla public license": "mpl",
     "open software license": "osl",
 }
@@ -954,6 +959,34 @@ def is_listed_license(license_id: str) -> bool:
     return license_id == "LicenseRef-Public-Domain" or bool(_listed_license_id(license_id))
 
 
+def _family_abbreviation(name: str) -> str:
+    """The lowercase abbreviation a license family is listed under, by any name of it."""
+    name = name.lower().strip(_NAME_SEPARATORS)
+    name = name.removeprefix("the ").removeprefix("gnu").strip(_NAME_SEPARATORS)
+    return _FAMILY_ABBREVIATIONS.get(" ".join(name.split()), name)
+
+
+def _published_versions() -> dict[str, list[str]]:
+    """The versions SPDX lists of each license family, lowest first, by abbreviation."""
+    versions: dict[str, list[str]] = {}
+    for license_id in KNOWN_SPDX_IDS:
+        family, _, version = license_id.lower().removesuffix("-only").rpartition("-")
+        if re.fullmatch(r"\d+(?:\.\d+)*", version):
+            versions.setdefault(family, []).append(version)
+    return {family: sorted(listed, key=_version_key) for family, listed in versions.items()}
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    """``version`` as numbers to compare; ``2`` and ``2.0`` are the same version."""
+    numbers = [int(number) for number in version.split(".")]
+    while numbers and not numbers[-1]:
+        numbers.pop()
+    return tuple(numbers)
+
+
+_PUBLISHED_VERSIONS = _published_versions()
+
+
 def _family_with_version(text: str) -> str:
     """The listed SPDX ID a license family's name with a version stands for, or ``""``.
 
@@ -965,18 +998,15 @@ def _family_with_version(text: str) -> str:
     match = _FAMILY_AND_VERSION_RE.match(text)
     if not match:
         return ""
-    separators = " \t\r\n._-"
-    name = match["name"].lower().rstrip(separators)
+    name = match["name"].lower().rstrip(_NAME_SEPARATORS)
     for word in _VERSION_WORDS:
         if name.endswith(word):
-            name = name.removesuffix(word).rstrip(separators)
+            name = name.removesuffix(word)
             break
-    name = name.removeprefix("the ").removeprefix("gnu").strip(separators)
-    name = _FAMILY_ABBREVIATIONS.get(" ".join(name.split()), name)
     version = match["version"]
     if "." not in version:
         version += ".0"
-    return _listed_license_id(f"{name}-{version}{match['suffix'] or ''}")
+    return _listed_license_id(f"{_family_abbreviation(name)}-{version}{match['suffix'] or ''}")
 
 
 def _join_version(text: str) -> str:
@@ -1980,45 +2010,41 @@ def _is_license_token(token: str) -> bool:
 #     read: a dependency's license then carries an ``UNKNOWN`` operand beside
 #     the named one. A bare ``file LICENSE`` is opaque to a metadata-only
 #     scanner → UNKNOWN (manual review), per the no-prose-extraction rule.
-#   * ``(>= N)`` / ``(== N)`` version constraints sit in parens after the name.
+#     Anything else after a ``+`` is not R's grammar: it is read as one more
+#     license that applies, never dropped.
+#   * ``(>= N)`` / ``(>= N, < M)`` version bounds sit in parens after the name.
 #   * tokens use R abbreviations (``GPL-2``, ``BSD_3_clause``, ``Unlimited``)
 #     the generic normalizer misses — ``GPL-2`` even looks SPDX-shaped and would
 #     pass straight through ``normalize_license`` unchanged.
 
 _R_FILE_RE = re.compile(r"^file\s+\S+$", re.IGNORECASE)
 
-# GPL / LGPL / AGPL with a parenthesized version range — ``GPL (>= 2)`` →
-# or-later, ``LGPL (== 2.1)`` → that version only. ``AGPL``/``LGPL`` precede
-# ``GPL`` in the alternation so the longer prefixes win.
-_R_GPL_FAMILY_RE = re.compile(
-    r"^(?P<fam>AGPL|LGPL|GPL)\s*\(\s*(?P<op>>=|>|==)\s*(?P<ver>\d+(?:\.\d+)?)\s*\)$",
-    re.IGNORECASE,
-)
+# The ``+`` that joins something to a license. One with nothing behind it is
+# the suffix of the version before it (``GPL-2+``, ``GPL-2+ + file LICENSE``).
+_R_PLUS_RE = re.compile(r"(?<=\s)\+|\+(?=\s*[^\s+])")
 
-# A trailing version-pin paren on a non-GPL name, e.g. ``Apache License (== 2.0)``.
-# The version is captured so it can be folded into the name without a second scan.
-_R_VERSION_PAREN_RE = re.compile(r"\(\s*(?:>=|>|==|<=|<)\s*(\d+(?:\.\d+)?)\s*\)")
+# One bound of a version requirement on a license, ``>= 2``.
+_R_VERSION_BOUND_RE = re.compile(
+    r"^(?P<op>[<>]=?|[!=]=)\s*(?P<version>[0-9]{1,6}(?:\.[0-9]{1,6})*)$"
+)
+_R_VERSION_OPERATORS: dict[str, Callable[[tuple[int, ...], tuple[int, ...]], bool]] = {
+    "<": lt,
+    "<=": le,
+    ">": gt,
+    ">=": ge,
+    "==": eq,
+    "!=": ne,
+}
 
 # R license abbreviations that the generic ``normalize_license`` map misses or
 # would mis-handle.
 _R_LICENSE_ALIASES: dict[str, str] = {
-    "gpl-2": "GPL-2.0-only",
-    "gpl-3": "GPL-3.0-only",
-    "lgpl-2": "LGPL-2.0-only",
-    "lgpl-2.1": "LGPL-2.1-only",
-    "lgpl-3": "LGPL-3.0-only",
-    "agpl-3": "AGPL-3.0-only",
     "bsd_2_clause": "BSD-2-Clause",
     "bsd_3_clause": "BSD-3-Clause",
     # ``Unlimited`` is an R keyword ("unlimited distribution"), not a license —
     # route to scrutiny rather than guessing a permissive verdict.
     "unlimited": "UNKNOWN",
 }
-
-
-def _r_spdx_version(ver: str) -> str:
-    """Normalize an R license version to SPDX's ``X.Y`` shape (``2`` → ``2.0``)."""
-    return ver if "." in ver else f"{ver}.0"
 
 
 # Licenses CRAN ships as templates. ``+ file LICENSE`` after one of them
@@ -2031,42 +2057,59 @@ def _translate_r_operand(operand: str, *, file_terms_bind: bool) -> str:
 
     In ``<license> + file LICENSE`` the license is translated and the file
     is never read. With ``file_terms_bind``, the file's terms are kept as an
-    ``UNKNOWN`` operand beside a license that is not a template license.
+    ``UNKNOWN`` operand beside a license that is not a template license. Any
+    other text after a ``+`` is an operand of its own (``MIT + GPL-3``),
+    ``UNKNOWN`` when it names no license.
     """
-    name, plus, _ = operand.partition("+")
-    license_id = _translate_r_license_name(name.strip())
-    if (
-        plus
-        and file_terms_bind
-        and license_id != "UNKNOWN"
-        and license_id not in _R_TEMPLATE_LICENSES
-    ):
-        return normalize_license(and_join_licenses([license_id, "UNKNOWN"]))
-    return license_id
+    parts = [part.strip() for part in _R_PLUS_RE.split(operand)]
+    terms = [_translate_r_license_name(parts[0])]
+    for part in parts[1:]:
+        if not _R_FILE_RE.match(part):
+            terms.append(_translate_r_license_name(part))
+        elif file_terms_bind and terms[-1] not in _R_TEMPLATE_LICENSES:
+            terms.append("UNKNOWN")
+    return conjoin_licenses(terms)
 
 
 def _translate_r_license_name(operand: str) -> str:
-    """Translate the license name of one R license alternative to an SPDX ID."""
+    """Translate the license name of one R license alternative to an SPDX expression."""
     # Bare ``file LICENSE`` / ``file LICENCE`` (or an empty name) is opaque.
     if not operand or _R_FILE_RE.match(operand):
         return "UNKNOWN"
-    fam_match = _R_GPL_FAMILY_RE.match(operand)
-    if fam_match:
-        fam = fam_match.group("fam").upper()
-        base = _r_spdx_version(fam_match.group("ver"))
-        suffix = "-or-later" if fam_match.group("op") in (">=", ">") else "-only"
-        return f"{fam}-{base}{suffix}"
-    # Fold a trailing version-pin paren into the name so the generic normalizer
-    # recognizes it (``Apache License (== 2.0)`` → ``Apache License 2.0``).
-    paren = _R_VERSION_PAREN_RE.search(operand)
-    if paren:
-        operand = f"{operand[: paren.start()].strip()} {paren.group(1)}".strip()
-    aliased = _R_LICENSE_ALIASES.get(operand.lower())
-    if aliased is not None:
-        return aliased
+    name, paren, bounds = operand.partition("(")
+    matches = [_R_VERSION_BOUND_RE.match(bound.strip()) for bound in bounds[:-1].split(",")]
+    if paren and bounds.endswith(")") and all(matches):
+        return _r_license_versions(name, [(m["op"], m["version"]) for m in matches if m])
     # R separates alternatives with ``|`` only; a comma or slash inside one
     # alternative is not a list R defines.
-    return _normalize_part(operand)
+    return _R_LICENSE_ALIASES.get(operand.lower()) or _normalize_part(operand)
+
+
+def _r_license_versions(name: str, bounds: list[tuple[str, str]]) -> str:
+    """The versions of the license ``name`` that satisfy every version bound.
+
+    The published versions are those of the listed SPDX IDs. A GNU license
+    with nothing but lower bounds is its lowest version in range ``-or-later``
+    (``GPL (> 2)`` is ``GPL-3.0-or-later``). Any other range is a choice of
+    the published versions in it (``MPL (< 2.0)`` is ``MPL-1.0 OR MPL-1.1``),
+    and ``UNKNOWN`` when there is none.
+    """
+    family = _family_abbreviation(name)
+    in_range = [
+        version
+        for version in _PUBLISHED_VERSIONS.get(family, ())
+        if all(
+            _R_VERSION_OPERATORS[op](_version_key(version), _version_key(bound))
+            for op, bound in bounds
+        )
+    ]
+    if not in_range:
+        return "UNKNOWN"
+    if all(op in (">", ">=") for op, _ in bounds):
+        or_later = _LISTED_IDS_BY_LOWERCASE.get(f"{family}-{in_range[0]}-or-later")
+        if or_later:
+            return or_later
+    return _canon(" OR ".join(_listed_license_id(f"{family}-{version}") for version in in_range))
 
 
 def normalize_r_license(raw: str, *, file_terms_bind: bool = False) -> str:

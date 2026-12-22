@@ -14,7 +14,7 @@ What licenseal reads in an R package. The rules that hold for every ecosystem ar
 ## What is read
 
 - `Imports`, `Depends`, and `LinkingTo` in `DESCRIPTION` are read as production.
-- R's license grammar (`GPL (>= 2)`, `MIT + file LICENSE`) is translated to SPDX; a bare `file LICENSE` is `UNKNOWN`. See [License expressions](../concepts/license-expressions.md#r--file-license).
+- R's license grammar (`GPL (>= 2)`, `MIT + file LICENSE`) is translated to SPDX; a bare `file LICENSE` is `UNKNOWN`. A version bound stands for the published versions it admits: `GPL (> 2)` is `GPL-3.0-or-later`, `MPL (< 2.0)` is `MPL-1.0 OR MPL-1.1`, and a bound no version meets is `UNKNOWN`. See [License expressions](../concepts/license-expressions.md#r--file-license).
 
 ## Dev dependencies
 
