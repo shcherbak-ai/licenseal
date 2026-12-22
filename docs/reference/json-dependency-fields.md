@@ -7,7 +7,7 @@ description: "Every field of a dependencies entry in the JSON report."
 
 The fields of each entry of `dependencies` in the [JSON report](json-report.md).
 
-One entry per package, resolved version, and origin: no two entries of `dependencies` have the same `ecosystem`, `name`, `resolved_version`, and `origin`. `name` is compared the way the ecosystem's registry compares names, so in .NET, PHP, Rust, Hex, R, and Python two spellings of one package are one entry. Declarations that resolve to the same version are merged: the entry is `prod` when any of them is, direct when any is, and carries the `source` of the first direct declaration.
+One entry per package, resolved version, and origin: no two entries of `dependencies` have the same `ecosystem`, `name`, `resolved_version`, and `origin`. `name` is compared the way the ecosystem's registry compares names, so in .NET, PHP, Rust, Hex, R, and Python two spellings of one package are one entry. Declarations that resolve to the same version are merged: the entry is `prod` when any of them is, direct when any is, and carries the `source` of the first direct declaration. Where their lookups found different licenses, it has the one found for a declaration that pins the version, else the one with the strictest verdict.
 
 String fields are reported verbatim: the table and Markdown formats escape control characters and markup for display, JSON does not.
 

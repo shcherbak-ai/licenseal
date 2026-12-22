@@ -116,7 +116,7 @@ The ecosystem pages (`docs/ecosystems/<ecosystem>.md`) are the specification for
 **Rows.**
 
 - `Dependency.depth` is 0 for a direct dep and ≥1 for a transitive; `direct_ancestors: tuple[str, ...]` holds the depth-0 deps that pull the entry in. Reports nest a transitive under its alphabetically-first direct ancestor, with an `(also: X, Y)` annotation when it has others; JSON carries the full list.
-- Each result is exactly one row, and no two results of a scan agree on ecosystem, registry identity, resolved version, and origin (`cli._merge_duplicate_rows`).
+- Each result is exactly one row, and no two results of a scan agree on ecosystem, registry identity, resolved version, and origin (`cli._merge_duplicate_rows`). The license of a merged row never depends on the order of the declarations (`cli._license_preference`).
 
 **Off-registry dependencies.** An off-registry dependency is one declared from a git repository, a direct URL, or a path the scan does not read. Its `Dependency.origin` holds the source as one normalized string built by `discovery/_origin.py` (`git_origin`, `url_origin`, `path_origin`), which also strips URL credentials; `origin` is empty for a registry package. `path_origin` returns `None` for a path the scan reads (`_walk.is_walked_directory`): that is the project's own code, and the parser emits no dependency for it.
 

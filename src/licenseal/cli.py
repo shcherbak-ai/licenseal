@@ -30,7 +30,7 @@ from rich.progress import (
 )
 from rich.text import Text
 
-from licenseal.analysis.compatibility import analyze, check_compatibility
+from licenseal.analysis.compatibility import _VERDICT_STRICTNESS, analyze, check_compatibility
 from licenseal.discovery import ProjectLicense, detect_project_license, discover_all_dependencies
 from licenseal.discovery._read import ReadDiagnostic, collect_read_diagnostics, followed_inside
 from licenseal.discovery._walk import shared_walk_cache
@@ -598,7 +598,26 @@ def _off_registry_license_info(dep: Dependency) -> LicenseInfo:
     )
 
 
-def _merge_duplicate_rows(license_infos: list[LicenseInfo]) -> list[LicenseInfo]:
+def _license_preference(info: LicenseInfo, project_license: str) -> tuple[bool, int, bool, str]:
+    """Sort key among the results of one row: the first one's license is reported.
+
+    Two lookups of one version can differ: a range is answered by the package's
+    registry, a pin by the deps.dev batch. The lookup of a declaration that pins
+    the version goes first, then the stricter verdict, so the row does not
+    depend on the order in which the manifests are read.
+    """
+    verdict = check_compatibility(project_license, info).verdict
+    return (
+        info.dependency.version_estimated,
+        -_VERDICT_STRICTNESS[verdict],
+        info.license_estimated,
+        info.license_id,
+    )
+
+
+def _merge_duplicate_rows(
+    license_infos: list[LicenseInfo], project_license: str
+) -> list[LicenseInfo]:
     """Report one row per package, resolved version, and origin.
 
     Every declared constraint is resolved, and walked, on its own. What two
@@ -611,7 +630,7 @@ def _merge_duplicate_rows(license_infos: list[LicenseInfo]) -> list[LicenseInfo]
     depth, a PROD one before a DEV one, with its ``source``), PROD when any
     of them is, with the extras of all. A merged transitive lists the direct
     ancestors of all; a direct dep has none. Its version is an estimate only
-    when every one is.
+    when every one is. Its license is that of :func:`_license_preference`.
 
     The first result of each row keeps its place in the list.
     """
@@ -648,7 +667,15 @@ def _merge_duplicate_rows(license_infos: list[LicenseInfo]) -> list[LicenseInfo]
             extras=frozenset().union(*(dep.extras for dep in deps)),
             version_estimated=all(dep.version_estimated for dep in deps),
         )
-        out.append(replace(first, dependency=merged))
+        # Judged in the group of the row, which decides the verdict with the license.
+        found = min(
+            same,
+            key=lambda info: _license_preference(
+                replace(info, dependency=replace(info.dependency, group=merged.group)),
+                project_license,
+            ),
+        )
+        out.append(replace(found, dependency=merged))
     return out
 
 
@@ -1100,9 +1127,7 @@ def _resolve_license_infos(
                     f"{registry_cache.fetches_attempted} ({by_host})",
                     err=True,
                 )
-            # Only now is it known which declarations resolved to the same
-            # thing, in a transitive scan and in a direct-only one alike.
-            return _merge_duplicate_rows(results)
+            return results
     except _UnlistedHostError as exc:
         raise click.ClickException(
             f"licenseal refused a request to {_printable(str(exc))}, which is not one of "
@@ -1178,6 +1203,9 @@ def _scan_licenses(
         exclude_paths=exclude_paths,
         timings=timings,
     )
+    # Only now is it known which declarations resolved to the same thing, in a
+    # transitive scan and in a direct-only one alike.
+    license_infos = _merge_duplicate_rows(license_infos, project_license.license)
     if not license_infos:
         # Nothing declared in a manifest and nothing in a lockfile —
         # common for stdlib-only libraries or `--no-dev` against a project

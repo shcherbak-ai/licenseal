@@ -10,6 +10,8 @@ and the table never shows one line twice.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from itertools import permutations
 from pathlib import Path
 
 import httpx
@@ -263,7 +265,8 @@ class TestMergeDuplicateRows:
                 _info("shared", ">=1.9", "2.0.0", _DEV, source="c"),
                 # Another version is another row.
                 _info("shared", "==1.0.0", "1.0.0", _DEV),
-            ]
+            ],
+            "MIT",
         )
 
         assert _shape(merged) == [
@@ -281,7 +284,8 @@ class TestMergeDuplicateRows:
                 _info("shared", ">=1.0", "", _DEV, source="a"),
                 _info("shared", ">=2.0", "", _DEV, source="b"),
                 _info("other", ">=1.0", ""),
-            ]
+            ],
+            "MIT",
         )
 
         assert _shape(merged) == [("shared", "", _DEV), ("other", "", _PROD)]
@@ -293,7 +297,7 @@ class TestMergeDuplicateRows:
                 _info("Widget", "^1", "", ecosystem=ecosystem),
                 _info("widget", "^2", "", ecosystem=ecosystem),
             ]
-            return [info.dependency.name for info in _merge_duplicate_rows(infos)]
+            return [info.dependency.name for info in _merge_duplicate_rows(infos, "MIT")]
 
         assert rows(Ecosystem.DOTNET) == ["Widget"]
         assert rows(Ecosystem.NPM) == ["Widget", "widget"]
@@ -308,10 +312,10 @@ class TestMergeDuplicateRows:
             _info("forked", "", "", origin=commit_a),
         ]
 
-        assert _merge_duplicate_rows(infos) == infos
+        assert _merge_duplicate_rows(infos, "MIT") == infos
         # The same commit at the same version, declared twice, is one row.
         again = [*infos, _info("forked", "==1.0.0", "1.0.0", origin=commit_b)]
-        assert _merge_duplicate_rows(again) == infos
+        assert _merge_duplicate_rows(again, "MIT") == infos
 
     def test_direct_declaration_wins_over_a_transitive_requirement(self):
         merged = _merge_duplicate_rows(
@@ -319,7 +323,8 @@ class TestMergeDuplicateRows:
                 _info("shared", ">=3", "", _DEV, depth=2, direct_ancestors=("host",)),
                 _info("shared", ">=1", "", _DEV, source="first-manifest"),
                 _info("shared", ">=2", "", _PROD, source="second-manifest"),
-            ]
+            ],
+            "MIT",
         )
 
         (row,) = merged
@@ -353,7 +358,8 @@ class TestMergeDuplicateRows:
                     extras=frozenset({"y"}),
                     version_estimated=True,
                 ),
-            ]
+            ],
+            "MIT",
         )
 
         (row,) = merged
@@ -368,9 +374,99 @@ class TestMergeDuplicateRows:
             [
                 _info("shared", ">=1.0", "2.0.0", version_estimated=True),
                 _info("shared", "==2.0.0", "2.0.0"),
-            ]
+            ],
+            "MIT",
         )
 
         (row,) = merged
         assert row.dependency.version_estimated is False
         assert row.dependency.version_constraint == ">=1.0"
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize(
+        ("pinned", "ranged", "reported"),
+        [
+            pytest.param("MIT", "GPL-3.0-only", "MIT", id="pin-over-stricter-range"),
+            pytest.param("UNKNOWN", "MIT", "UNKNOWN", id="pin-that-found-nothing"),
+        ],
+    )
+    def test_license_is_that_of_the_declaration_that_pins_the_version(
+        self, reverse, pinned, ranged, reported
+    ):
+        infos = [
+            replace(_info("shared", "==2.0.0", "2.0.0", source="pin"), license_id=pinned),
+            replace(
+                _info("shared", ">=1.0", "2.0.0", source="range", version_estimated=True),
+                license_id=ranged,
+            ),
+        ]
+        if reverse:
+            infos.reverse()
+        (row,) = _merge_duplicate_rows(infos, "MIT")
+        assert row.license_id == reported
+        # The declaration that is reported is the first one all the same.
+        assert row.dependency.source == ("range" if reverse else "pin")
+
+    def test_license_does_not_depend_on_the_order_of_the_declarations(self):
+        infos = [
+            replace(_info("shared", f">={n}", "2.0.0", version_estimated=True), **fields)
+            for n, fields in enumerate(
+                [
+                    {"license_id": "MIT"},
+                    {"license_id": "Apache-2.0"},
+                    {"license_id": "MPL-2.0"},
+                    {"license_id": "UNKNOWN"},
+                    {"license_id": "GPL-3.0-only", "license_estimated": True},
+                    {"license_id": "GPL-3.0-only"},
+                    {"license_id": "AGPL-3.0-only"},
+                ]
+            )
+        ]
+
+        def reported(rows: list[LicenseInfo]) -> set[tuple[str, bool]]:
+            merged = [_merge_duplicate_rows(list(order), "MIT") for order in permutations(rows)]
+            return {(row.license_id, row.license_estimated) for (row,) in merged}
+
+        # The stricter verdict first, then a license read for that release.
+        assert reported(infos[2:5]) == {("GPL-3.0-only", True)}
+        assert reported(infos[4:6]) == {("GPL-3.0-only", False)}
+        assert reported(infos[1:4]) == {("UNKNOWN", False)}
+        assert reported(infos[:3]) == {("MPL-2.0", False)}
+        # Two licenses with one verdict: always the same one.
+        assert reported(infos[:2]) == {("Apache-2.0", False)}
+        assert reported(infos[5:]) == {("AGPL-3.0-only", False)}
+
+
+class TestTwoLookupsOfOneVersionThatDiffer:
+    """The license batch answers for a pin, the package's registry for a range."""
+
+    @pytest.mark.no_default_deps_dev_mock
+    @respx.mock
+    @pytest.mark.parametrize("mode", ["--transitive", "--no-transitive"])
+    @pytest.mark.parametrize("specs", [("1.5.0", "^1.0.0"), ("^1.0.0", "1.5.0")])
+    def test_the_report_is_the_same_in_either_order(self, tmp_path, mode, specs):
+        for folder, spec in zip(("one", "two"), specs, strict=True):
+            _write(
+                tmp_path / folder / "package.json",
+                json.dumps({"name": folder, "dependencies": {"leaf": spec}}),
+            )
+        _write(tmp_path / "package.json", json.dumps({"name": "root", "license": "MIT"}))
+        key = {"system": "NPM", "name": "leaf", "version": "1.5.0"}
+        answer = {"request": {"versionKey": key}, "version": {"licenses": ["MIT"]}}
+        respx.post("https://api.deps.dev/v3alpha/versionbatch").mock(
+            return_value=httpx.Response(200, json={"responses": [answer]})
+        )
+        meta = {"name": "leaf", "version": "1.5.0", "license": "GPL-3.0-only"}
+        respx.get("https://registry.npmjs.org/leaf").mock(
+            return_value=httpx.Response(200, json={"versions": {"1.5.0": meta}})
+        )
+        respx.get("https://registry.npmjs.org/leaf/1.5.0").mock(
+            return_value=httpx.Response(200, json=meta)
+        )
+
+        result, data = _check_json(tmp_path, mode, "--no-require-lockfile")
+
+        assert result.exit_code == 0, result.output
+        (row,) = data["dependencies"]
+        assert (row["license"], row["verdict"], row["estimated"]) == ("MIT", "compatible", [])
+        assert row["source"] == "one/package.json"
