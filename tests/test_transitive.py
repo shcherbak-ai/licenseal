@@ -8954,7 +8954,9 @@ class TestRIndexClosure:
             "c": {"Package": "c", "Version": "1.0", "Imports": "d", "License": "MIT"},
             "d": {"Package": "d", "Version": "1.0", "Imports": "offcran", "License": "MIT"},
         }
-        deps = _r_index_closure([_seed("a", Ecosystem.R)], index, include_dev=True)
+        deps = _r_index_closure(
+            [_seed("a", Ecosystem.R)], index, include_dev=True, own_names=frozenset()
+        )
         by_name = {d.name: d for d in deps}
         assert set(by_name) == {"a", "b", "c", "d", "offcran"}
         assert by_name["a"].depth == 0

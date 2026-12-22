@@ -332,26 +332,60 @@ class TestInitReviewFileSkipsTheMember:
 
 
 class TestRMemberNamedByTheCranIndex:
+    @staticmethod
+    def _mock_index(text: str) -> None:
+        respx.get("https://cran.r-project.org/src/contrib/PACKAGES").mock(
+            return_value=httpx.Response(200, text=text)
+        )
+
     @respx.mock
-    def test_cran_package_depends_on_the_package_of_cran(self, tmp_path):
+    def test_member_that_a_cran_package_depends_on_is_not_a_row(self, tmp_path):
         # The package the project imports depends, by the index, on a name
-        # that is also a package of the scanned tree. The index names CRAN's.
+        # that is a package of the scanned tree, spelled in another case.
         _write(tmp_path / "DESCRIPTION", "Package: app\nLicense: MIT\nImports: published\n")
         _write(tmp_path / "pkgs" / "corelib" / "DESCRIPTION", "Package: corelib\nVersion: 0.1\n")
-        respx.get("https://cran.r-project.org/src/contrib/PACKAGES").mock(
-            return_value=httpx.Response(
-                200,
-                text=(
-                    "Package: published\nVersion: 1.0.0\nLicense: MIT\nImports: CoreLib, leaf\n\n"
-                    "Package: leaf\nVersion: 0.2.0\nLicense: MIT\n\n"
-                    "Package: corelib\nVersion: 9.9.9\nLicense: GPL-3\n"
-                ),
-            )
+        self._mock_index(
+            "Package: published\nVersion: 1.0.0\nLicense: MIT\nImports: CoreLib, leaf\n\n"
+            "Package: leaf\nVersion: 0.2.0\nLicense: MIT\n\n"
+            "Package: corelib\nVersion: 9.9.9\nLicense: GPL-3\n"
         )
         result, data = _check_json(tmp_path, *_FLAGS)
-        assert result.exit_code == 1
+        assert result.exit_code == 0
         assert sorted((d["name"], d["license"]) for d in data["dependencies"]) == [
-            ("corelib", "GPL-3.0-only"),
             ("leaf", "MIT"),
             ("published", "MIT"),
         ]
+
+    @respx.mock
+    def test_package_that_its_own_test_tool_depends_on_is_not_walked(self, tmp_path):
+        # What CRAN's release of the scanned package requires says nothing
+        # about the scanned one.
+        _write(tmp_path / "DESCRIPTION", "Package: own\nLicense: MIT\nSuggests: tool\n")
+        self._mock_index(
+            "Package: tool\nVersion: 1.0.0\nLicense: MIT\nImports: own, leaf\n\n"
+            "Package: leaf\nVersion: 0.2.0\nLicense: MIT\nDepends: own\n\n"
+            "Package: own\nVersion: 2.0.0\nLicense: MIT\nImports: dropped\n\n"
+            "Package: dropped\nVersion: 3.0.0\nLicense: GPL-3\n"
+        )
+        result, data = _check_json(tmp_path, *_FLAGS, "--dev")
+        assert result.exit_code == 0
+        rows = {d["name"]: (d["group"], d["direct_ancestors"]) for d in data["dependencies"]}
+        assert rows == {"tool": ("dev", []), "leaf": ("dev", ["tool"])}
+
+    @respx.mock
+    def test_remote_of_a_members_name_stays_a_row(self, tmp_path):
+        # The declaration names a repository, and the index only a name.
+        _write(
+            tmp_path / "DESCRIPTION",
+            "Package: app\nLicense: MIT\nImports: published, corelib\nRemotes: team/corelib\n",
+        )
+        _write(tmp_path / "pkgs" / "corelib" / "DESCRIPTION", "Package: corelib\nVersion: 0.1\n")
+        self._mock_index(
+            "Package: published\nVersion: 1.0.0\nLicense: MIT\nImports: corelib\n\n"
+            "Package: corelib\nVersion: 9.9.9\nLicense: GPL-3\n"
+        )
+        _, data = _check_json(tmp_path, *_FLAGS)
+        assert {d["name"]: (d["origin"], d["license"]) for d in data["dependencies"]} == {
+            "published": ("", "MIT"),
+            "corelib": ("git+https://github.com/team/corelib", "UNKNOWN"),
+        }

@@ -1249,7 +1249,8 @@ def _resolve_r_transitive(
     uncovered = [
         d
         for d in _uncovered_by(out, direct_r_deps)
-        if include_dev or d.group != DependencyGroup.DEV
+        if (d.origin or d.identity not in r_workspace)
+        and (include_dev or d.group != DependencyGroup.DEV)
     ]
     if uncovered:
         # Manifest-only / lock-uncovered closure walks the CRAN index locally;
@@ -1267,7 +1268,7 @@ def _resolve_r_transitive(
         # A depth-0 row of the closure stands for the uncovered deps it was
         # seeded from, which can be several declarations of one package.
         declared = _declarations(uncovered)
-        for row in _r_index_closure(uncovered, cran_index, include_dev):
+        for row in _r_index_closure(uncovered, cran_index, include_dev, r_workspace):
             if row.depth == 0:
                 out.extend(_declared_r_rows(row, declared[row.ecosystem, row.identity]))
             else:
@@ -1307,6 +1308,7 @@ def _r_index_closure(
     direct_deps: list[Dependency],
     cran_index: CranIndex,
     include_dev: bool,
+    own_names: frozenset[str],
 ) -> list[Dependency]:
     """Walk the transitive closure of ``direct_deps`` over the CRAN index.
 
@@ -1317,6 +1319,8 @@ def _r_index_closure(
     so they surface and resolve to UNKNOWN at the license stage.
     A direct dep with an origin is not a CRAN package: it keeps its origin,
     takes no version from the index, has no edges, and is not an estimate.
+    An edge of the index is a name without a source, so one of ``own_names``
+    is the package of the scanned tree: it has no row and is not walked.
     Attribution reuses :func:`build_lock_dependencies`: direct deps are the
     roots, the Suggests/Enhances subset the dev roots.
     """
@@ -1350,6 +1354,8 @@ def _r_index_closure(
             if record is not None:
                 for child in index_edge_names(record):
                     child_lower = _r_key(child)
+                    if child_lower in own_names and child_lower not in spec_info:
+                        continue
                     _seed(child)
                     children.add(child_lower)
                     if child_lower not in seen:
