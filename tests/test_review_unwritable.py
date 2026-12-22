@@ -282,5 +282,5 @@ class TestFromReport:
         result = _init(tmp_path, "--from-report", str(report))
         assert result.exit_code == 0
         assert (
-            _note(7, *(f"python:pkg{i}\\ud800" for i in range(5)), "… (+2 more)") in result.output
+            _note(7, *(f"python:pkg{i}\\ud800" for i in range(5)), "... (+2 more)") in result.output
         )

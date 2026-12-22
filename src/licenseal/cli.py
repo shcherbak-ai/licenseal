@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import io
+import os
 import sys
 import time
 import urllib.request
@@ -27,10 +28,11 @@ from rich.progress import (
     TextColumn,
     TimeElapsedColumn,
 )
+from rich.text import Text
 
 from licenseal.analysis.compatibility import analyze, check_compatibility
 from licenseal.discovery import ProjectLicense, detect_project_license, discover_all_dependencies
-from licenseal.discovery._read import ReadDiagnostic, collect_read_diagnostics
+from licenseal.discovery._read import ReadDiagnostic, collect_read_diagnostics, followed_inside
 from licenseal.discovery._walk import shared_walk_cache
 from licenseal.discovery.php.lockfiles import read_composer_lock_licenses
 from licenseal.models import (
@@ -161,6 +163,22 @@ _REGISTRY_HOSTS_HINT = (
 @click.version_option(package_name="licenseal")
 def main() -> None:
     """licenseal - License compatibility checker for your project's dependencies."""
+    # Ahead of every command: whatever one writes to stdout goes through it.
+    _replace_unencodable_on_stdout()
+
+
+@contextmanager
+def _file_errors(attempted: str, path: Path) -> Generator[None]:
+    """Turn a file-system error in the enclosed block into an error that names ``path``.
+
+    ``attempted`` says in the infinitive what the block does with the path.
+    """
+    try:
+        yield
+    except OSError as exc:
+        raise click.ClickException(
+            f"Failed to {attempted} {_printable(str(path))}: {_printable(str(exc))}"
+        ) from exc
 
 
 def _package_version() -> str:
@@ -375,7 +393,9 @@ def _resolve_excludes(project_path: Path, exclude_dirs: tuple[str, ...]) -> froz
             candidate = Path(piece)
             if not candidate.is_absolute():
                 candidate = project_path / candidate
-            resolved.add(candidate.resolve())
+            # Not ``Path.resolve``, which before Python 3.13 raises on a loop of links.
+            with _file_errors("find the --exclude-dirs path", candidate):
+                resolved.add(Path(os.path.realpath(candidate)))
     return frozenset(resolved)
 
 
@@ -510,10 +530,10 @@ def _echo_rate_limit_pause(host: str, seconds: float) -> None:
     and the line is printed as it is.
     """
     _STDERR_CONSOLE.print(
-        f"{host} rate limit reached: pausing {host} requests for "
-        f"{max(1, round(seconds))}s until it resets.",
-        markup=False,
-        highlight=False,
+        Text(
+            f"{host} rate limit reached: pausing {host} requests for "
+            f"{max(1, round(seconds))}s until it resets."
+        ),
         soft_wrap=True,
     )
 
@@ -1330,19 +1350,15 @@ def check(
 
     if output_file is not None:
         rendered = _render_report_to_string(report, output_format, project_path)
-        try:
+        with _file_errors("write report to", output_file):
             output_file.parent.mkdir(parents=True, exist_ok=True)
             output_file.write_text(rendered, encoding="utf-8", newline="\n")
-        except OSError as exc:
-            raise click.ClickException(f"Failed to write report to {output_file}: {exc}") from exc
         click.echo(f"Wrote {output_format} report to {output_file}", err=True)
     elif output_format == "table":
-        _replace_unencodable_on_stdout()
         render_table(report, Console(), project_path=project_path)
     elif output_format == "json":
         click.echo(render_json(report))
     elif output_format == "markdown":
-        _replace_unencodable_on_stdout()
         click.echo(render_markdown(report, encoding=sys.stdout.encoding or "utf-8"))
 
     skill_hint = _project_skill_staleness_hint(project_path)
@@ -1355,7 +1371,13 @@ def check(
             # failed; CI logs and pre-commit output would only show the exit code.
             failing = _failing_results(report, strict)
             click.echo(
-                render_check_failure(report, failing, gap_count=gap_count, output_file=output_file),
+                render_check_failure(
+                    report,
+                    failing,
+                    gap_count=gap_count,
+                    output_file=output_file,
+                    encoding=sys.stderr.encoding or "utf-8",
+                ),
                 err=True,
             )
         sys.exit(1)
@@ -1366,9 +1388,11 @@ def _replace_unencodable_on_stdout() -> None:
 
     A redirected stdout takes the locale's code page (cp1252 on a
     Western-locale Windows), which cannot represent every character a package
-    name, a license string, or a review note may hold. The report's own glyphs
-    fall back to ASCII in ``report.py``; anything else the stream cannot encode
-    becomes ``?`` instead of an exception after the whole scan has run.
+    name, a license string, a review note, or the path of the project may
+    hold. The report's own glyphs fall back to ASCII in ``report.py``; anything
+    else the stream cannot encode becomes ``?`` instead of an exception after
+    the whole command has run. Stderr needs none of it: Python writes what its
+    encoding lacks as a ``\\uNNNN`` escape.
     """
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="replace")
@@ -1519,16 +1543,19 @@ def init_review_file(
         _warn_unscaffoldable(unscaffoldable, unwritable)
         return
 
-    if review_file.exists() and not merge:
+    # ``lexists``: a link that leads nowhere is a file that is there, too.
+    review_file_exists = os.path.lexists(review_file)
+    if review_file_exists and not merge:
         raise click.ClickException(
             f"{REVIEW_FILE_NAME} already exists. Use --merge to add new flagged entries, "
             "or delete the file to start fresh."
         )
 
-    if review_file.exists():
+    if review_file_exists:
         existing_contents = load_review_file(project_path)
         # As bytes, in and out: what the file holds, its line endings included, is kept.
-        existing_text = review_file.read_bytes().decode("utf-8")
+        with _file_errors("read", review_file):
+            existing_text = review_file.read_bytes().decode("utf-8")
         merged_text, appended = merge_review_template(
             existing_text, flagged, existing_contents.all_keys
         )
@@ -1536,11 +1563,13 @@ def init_review_file(
             click.echo("No new flagged dependencies to add.", err=True)
             _warn_unscaffoldable(unscaffoldable, unwritable)
             return
-        review_file.write_bytes(merged_text.encode("utf-8"))
+        with _file_errors("write", review_file):
+            review_file.write_bytes(merged_text.encode("utf-8"))
         suffix = "y" if appended == 1 else "ies"
         click.echo(f"Appended {appended} review entr{suffix} to {REVIEW_FILE_NAME}.")
     else:
-        review_file.write_text(render_review_template(flagged), encoding="utf-8", newline="\n")
+        with _file_errors("write", review_file):
+            review_file.write_text(render_review_template(flagged), encoding="utf-8", newline="\n")
         suffix = "y" if len(flagged) == 1 else "ies"
         click.echo(f"Wrote {REVIEW_FILE_NAME} with {len(flagged)} review entr{suffix}.")
     _warn_unscaffoldable(unscaffoldable, unwritable)
@@ -1564,6 +1593,20 @@ def _project_skill_file(project_path: Path) -> Path:
     never globally, so the skill can be committed alongside the code it audits.
     """
     return project_path / ".claude" / "skills" / _SKILL_NAME / _SKILL_FILENAME
+
+
+def _leads_outside(path: Path, project_path: Path) -> bool:
+    """Whether ``path``, a place in the project, is outside it once its links are followed.
+
+    A ``.claude`` folder, or any folder below it, can be a link, or a
+    junction on Windows. Nothing outside the project is looked at.
+    """
+    root = project_path.resolve()
+    try:
+        return followed_inside(root / path.relative_to(project_path), root) is None
+    except FileNotFoundError:
+        # As far as there is anything on the way, it is inside.
+        return False
 
 
 def _render_installed_skill(body: str, skill_version: str) -> str:
@@ -1635,7 +1678,7 @@ def _project_skill_staleness_hint(project_path: Path) -> str | None:
     """
     path = _project_skill_file(project_path)
     try:
-        if not path.is_file():
+        if _leads_outside(path, project_path) or not path.is_file():
             return None
         stamped_version, installed_body, _ = _parse_installed_skill(
             path.read_text(encoding="utf-8")
@@ -1680,36 +1723,44 @@ def install_skill(path: Path, force: bool) -> None:
     rendered = _render_installed_skill(body, current_version)
 
     target_file = _project_skill_file(path)
-    target_file.parent.mkdir(parents=True, exist_ok=True)
-
-    if target_file.exists():
+    existing: str | None = None
+    with _file_errors("read", target_file):
+        if _leads_outside(target_file, path):
+            raise click.ClickException(
+                f"{target_file} leads outside the project through a link, and the skill is "
+                "installed only inside the project. Nothing was written."
+            )
         try:
             existing = target_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            pass
         except UnicodeDecodeError:
             # Not UTF-8, so not a file licenseal wrote: treated like any other
             # hand-modified skill and replaced only with --force.
             existing = ""
+
+    done = f"Installed licenseal skill {current_version} at {target_file}"
+    if existing is not None:
         stamped_version, installed_body, pristine = _parse_installed_skill(existing)
         if installed_body == body and stamped_version == current_version:
             click.echo(f"licenseal skill already up to date ({current_version}).")
             return
-        if pristine or force:
-            target_file.write_text(rendered, encoding="utf-8", newline="\n")
-            if stamped_version and stamped_version != current_version:
-                click.echo(
-                    f"Refreshed licenseal skill {_printable(stamped_version)} → "
-                    f"{current_version} at {target_file}"
-                )
-            else:
-                click.echo(f"Updated licenseal skill at {target_file}")
-            return
-        raise click.ClickException(
-            f"{target_file} already exists and looks hand-modified "
-            "(or predates version stamping). Use --force to overwrite."
-        )
+        if not pristine and not force:
+            raise click.ClickException(
+                f"{target_file} already exists and looks hand-modified "
+                "(or predates version stamping). Use --force to overwrite."
+            )
+        done = f"Updated licenseal skill at {target_file}"
+        if stamped_version and stamped_version != current_version:
+            done = (
+                f"Refreshed licenseal skill {_printable(stamped_version)} to "
+                f"{current_version} at {target_file}"
+            )
 
-    target_file.write_text(rendered, encoding="utf-8", newline="\n")
-    click.echo(f"Installed licenseal skill {current_version} at {target_file}")
+    with _file_errors("write", target_file):
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        target_file.write_text(rendered, encoding="utf-8", newline="\n")
+    click.echo(done)
 
 
 _NO_VERSION_REASON = "no resolved version, usually a manifest typo / yanked release / registry miss"
@@ -1741,7 +1792,7 @@ def _warn_unscaffoldable(unscaffoldable: list[str], unwritable: Sequence[str] = 
             continue
         sample = ", ".join(sorted(_printable(label) for label in labels)[:5])
         if len(labels) > 5:
-            sample += f", … (+{len(labels) - 5} more)"
+            sample += f", ... (+{len(labels) - 5} more)"
         suffix = "y" if len(labels) == 1 else "ies"
         click.echo(
             f"Note: {len(labels)} flagged dependenc{suffix} could not be scaffolded "

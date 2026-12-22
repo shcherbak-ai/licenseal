@@ -946,6 +946,7 @@ def render_check_failure(
     *,
     gap_count: int,
     output_file: Path,
+    encoding: str = "utf-8",
 ) -> str:
     """Explain a failed check whose report went to a file (``--output``).
 
@@ -953,9 +954,14 @@ def render_check_failure(
     output would show only the exit code. ``failing`` holds the unreviewed
     findings that failed the check; ``gap_count`` the manifests that couldn't
     be analyzed (already listed in the warnings printed before this).
+    ``encoding`` is that of the stream the text is headed for (see
+    :func:`_glyphs`).
     """
     lines = [f"License check failed: {_summary_text(report)}"]
-    lines += [f"  {_VERDICT_MD_ICONS[r.verdict]} {_printable(r.reason)}" for r in failing]
+    lines += [
+        f"  {_glyphs(_VERDICT_MD_ICONS[r.verdict], encoding)} {_printable(r.reason)}"
+        for r in failing
+    ]
     if gap_count:
         lines.append(
             f"  {gap_count} manifest(s) could not be fully analyzed (see the warnings above)"

@@ -2834,6 +2834,16 @@ class TestGlyphFallback:
         assert "|  └─ [child (1.0.0)]" in md
         assert "|permissive|✓|" in md and "- ✗ GPL" in md and "- ⚠ Weak" in md
 
+    @pytest.mark.parametrize("encoding", ["cp1252", "cp437"])
+    def test_check_failure_for_a_legacy_code_page(self, encoding):
+        report = self._report()
+        failing = report.violations + report.warnings
+        text = render_check_failure(
+            report, failing, gap_count=0, output_file=Path("LICENSES.md"), encoding=encoding
+        )
+        assert "  X GPL is incompatible with MIT" in text.splitlines()
+        assert "  ! Weak copyleft, review needed" in text.splitlines()
+
     def test_table_on_a_legacy_code_page_stream(self):
         raw = BytesIO()
         stream = TextIOWrapper(raw, encoding="cp1252", newline="")

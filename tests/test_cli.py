@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
+import sys
 import textwrap
 import time
 import tomllib
@@ -69,6 +71,7 @@ from tests._helpers import (
     _check_json,
     _deny_listing,
     _file_diagnostics,
+    _link,
     _record_path_io,
     _write,
 )
@@ -2643,18 +2646,8 @@ class TestCheckCommand:
     @staticmethod
     def _merge(project: Path) -> Result:
         """``init-review-file --merge`` from a report with one flagged dependency, ``pkg-b``."""
-        row = {
-            "ecosystem": "python",
-            "name": "pkg-b",
-            "resolved_version": "2.0.0",
-            "verdict": "unknown",
-        }
-        report = project / "report.json"
-        report.write_text(json.dumps({"dependencies": [row]}), encoding="utf-8")
-        return CliRunner().invoke(
-            main,
-            ["init-review-file", "--path", str(project), "--from-report", str(report), "--merge"],
-        )
+        flags = ["--from-report", str(_flagged_report(project)), "--merge"]
+        return CliRunner().invoke(main, ["init-review-file", "--path", str(project), *flags])
 
     def test_init_review_file_merge_keeps_the_bytes_of_the_file(self, tmp_path):
         review_file = tmp_path / "licenseal.review.toml"
@@ -3865,6 +3858,14 @@ class TestVersionCommand:
         assert footer.startswith(f"licenseal {__version__} ")
 
 
+def _flagged_report(project: Path, *, name: str = "pkg-b") -> Path:
+    """A saved JSON report whose one dependency, ``name`` 2.0.0, is flagged."""
+    row = {"ecosystem": "python", "name": name, "resolved_version": "2.0.0", "verdict": "unknown"}
+    report = project / "report.json"
+    report.write_text(json.dumps({"dependencies": [row]}), encoding="utf-8")
+    return report
+
+
 def _installed_skill_path(project_dir):
     """Project-local skill layout: <project>/.claude/skills/<name>/SKILL.md."""
     return project_dir / ".claude" / "skills" / "licenseal-review" / "SKILL.md"
@@ -4008,6 +4009,212 @@ class TestInstallSkill:
         assert result.exit_code != 0
         assert "hand-modified" in result.output
         assert "MY LOCAL EDIT" in out.read_text(encoding="utf-8")
+
+
+class TestFileSystemErrors:
+    """A file-system error in any command is an error message that names the path."""
+
+    @staticmethod
+    def _failed(result: Result, *shown: str) -> None:
+        assert isinstance(result.exception, SystemExit)
+        assert result.exit_code == 1
+        for text in shown:
+            assert text in result.output
+
+    def test_install_skill_where_a_file_has_the_name_of_a_folder(self, tmp_path):
+        (tmp_path / ".claude").write_text("a file", encoding="utf-8")
+        result = CliRunner().invoke(main, ["install-skill", "--path", str(tmp_path)])
+        self._failed(result, "Error: Failed to ", str(_installed_skill_path(tmp_path)))
+        assert (tmp_path / ".claude").read_text(encoding="utf-8") == "a file"
+
+    @pytest.mark.parametrize("flags", [(), ("--force",)])
+    def test_install_skill_where_a_folder_has_the_name_of_the_file(self, tmp_path, flags):
+        target = _installed_skill_path(tmp_path)
+        target.mkdir(parents=True)
+        result = CliRunner().invoke(main, ["install-skill", "--path", str(tmp_path), *flags])
+        self._failed(result, f"Error: Failed to read {target}: ")
+
+    def test_install_skill_where_the_file_cannot_be_written(self, tmp_path, monkeypatch):
+        def refused(path: Path, *_args: object, **_kwargs: object) -> int:
+            raise PermissionError(13, "Permission denied", str(path))
+
+        monkeypatch.setattr(Path, "write_text", refused)
+        target = _installed_skill_path(tmp_path)
+        result = CliRunner().invoke(main, ["install-skill", "--path", str(tmp_path)])
+        self._failed(result, f"Error: Failed to write {target}: [Errno 13] Permission denied")
+
+    @pytest.mark.parametrize("merge", [False, True])
+    def test_init_review_file_where_the_file_cannot_be_written(self, tmp_path, monkeypatch, merge):
+        review_file = tmp_path / "licenseal.review.toml"
+        if merge:
+            review_file.write_text(_REVIEW_STANZA, encoding="utf-8", newline="\n")
+
+        def refused(path: Path, *_args: object, **_kwargs: object) -> int:
+            raise PermissionError(13, "Permission denied", str(path))
+
+        report = _flagged_report(tmp_path)
+        monkeypatch.setattr(Path, "write_bytes" if merge else "write_text", refused)
+        flags = ["--from-report", str(report), *(["--merge"] if merge else [])]
+        result = CliRunner().invoke(main, ["init-review-file", "--path", str(tmp_path), *flags])
+        self._failed(result, f"Error: Failed to write {review_file}: [Errno 13] Permission denied")
+
+    def test_init_review_file_where_a_folder_has_the_name_of_the_file(self, tmp_path):
+        review_file = tmp_path / "licenseal.review.toml"
+        review_file.mkdir()
+        flags = ["--from-report", str(_flagged_report(tmp_path))]
+        command = ["init-review-file", "--path", str(tmp_path), *flags]
+        self._failed(CliRunner().invoke(main, command), "licenseal.review.toml already exists")
+        self._failed(
+            CliRunner().invoke(main, [*command, "--merge"]),
+            "Error: Could not read licenseal.review.toml: ",
+        )
+
+    def test_exclude_dirs_path_that_the_system_cannot_look_up(self, tmp_path, monkeypatch):
+        real_realpath = os.path.realpath
+
+        def realpath(path: Path, **kwargs: bool) -> str:
+            if Path(path).name == "generated":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_realpath(path, **kwargs)
+
+        monkeypatch.setattr(os.path, "realpath", realpath)
+        result = CliRunner().invoke(
+            main, ["check", "--path", str(tmp_path), "--exclude-dirs", "generated"]
+        )
+        self._failed(result, "Error: Failed to find the --exclude-dirs path ", "generated: ")
+
+
+class TestInstallSkillStaysInTheProject:
+    """The skill is not written, or read, through a link that leads out of the project."""
+
+    _PLACES = (
+        ".claude",
+        ".claude/skills",
+        ".claude/skills/licenseal-review",
+        ".claude/skills/licenseal-review/SKILL.md",
+    )
+
+    @pytest.mark.parametrize("target", ["outside", "outside/not-there"])
+    @pytest.mark.parametrize("place", _PLACES)
+    def test_a_link_out_of_the_project_is_refused(self, tmp_path, monkeypatch, place, target):
+        project, outside = tmp_path / "project", tmp_path / "outside"
+        (project / place).parent.mkdir(parents=True)
+        outside.mkdir()
+        before = sorted(project.rglob("*"))
+        with monkeypatch.context() as patched:
+            _link(patched, {project / place: str(tmp_path / target)})
+            for flags in ((), ("--force",)):
+                result = CliRunner().invoke(main, ["install-skill", "--path", str(project), *flags])
+                assert isinstance(result.exception, SystemExit)
+                assert result.exit_code == 1
+                assert "leads outside the project through a link" in result.output
+            assert _project_skill_staleness_hint(project) is None
+        assert sorted(project.rglob("*")) == before
+        assert list(outside.iterdir()) == []
+
+    def test_a_link_inside_the_project_is_followed(self, tmp_path, monkeypatch):
+        (tmp_path / "tools").mkdir()
+        (tmp_path / ".claude").mkdir()
+        _link(monkeypatch, {tmp_path / ".claude" / "skills": "../tools"})
+        result = CliRunner().invoke(main, ["install-skill", "--path", str(tmp_path)])
+        assert result.exit_code == 0
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="directory junctions are Windows only")
+    def test_a_junction_is_refused(self, tmp_path):  # pragma: no cover - Windows only
+        import _winapi
+
+        project, outside = tmp_path / "project", tmp_path / "outside"
+        project.mkdir()
+        outside.mkdir()
+        _winapi.CreateJunction(str(outside), str(project / ".claude"))
+        result = CliRunner().invoke(main, ["install-skill", "--path", str(project)])
+        assert result.exit_code == 1
+        assert "leads outside the project through a link" in result.output
+        assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("charset", ["cp1252", "cp437"])
+class TestLegacyCodePage:
+    """Every command ends as it should when the code page of the terminal lacks a character."""
+
+    @pytest.fixture
+    def project(self, tmp_path: Path) -> Path:
+        """A project in a folder whose name neither code page can write."""
+        project = tmp_path / "проект→"
+        project.mkdir()
+        return project
+
+    def _run(self, charset: str, *args: str) -> Result:
+        result = CliRunner(charset=charset).invoke(main, args)
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        return result
+
+    def test_install_skill(self, project, charset):
+        command = ("install-skill", "--path", str(project))
+        target = _installed_skill_path(project)
+        installed = self._run(charset, *command)
+        assert installed.exit_code == 0
+        assert "Installed licenseal skill" in installed.stdout and "???????" in installed.stdout
+
+        body = target.read_text(encoding="utf-8")
+        older = body.replace(f"-version: {_package_version()} ", "-version: 0.0.1 ")
+        target.write_text(older, encoding="utf-8", newline="\n")
+        refreshed = self._run(charset, *command)
+        assert refreshed.exit_code == 0
+        assert f"Refreshed licenseal skill 0.0.1 to {_package_version()} at" in refreshed.stdout
+        assert target.read_text(encoding="utf-8") == body
+
+        target.write_text("mine", encoding="utf-8")
+        refused = self._run(charset, *command)
+        assert refused.exit_code == 1
+        assert "looks hand-modified" in refused.stderr
+        assert self._run(charset, *command, "--force").exit_code == 0
+
+        target.unlink()
+        target.mkdir()
+        failed = self._run(charset, *command)
+        assert failed.exit_code == 1
+        assert "Error: Failed to read" in failed.stderr
+
+    def test_init_review_file(self, project, charset):
+        report = _flagged_report(project, name="пакет→")
+        command = ("init-review-file", "--path", str(project), "--from-report", str(report))
+        written = self._run(charset, *command)
+        assert written.exit_code == 0
+        assert "Wrote licenseal.review.toml with 1 review entry." in written.stdout
+        assert load_review_file(project).incomplete == ["python:пакет→@2.0.0"]
+        exists = self._run(charset, *command)
+        assert exists.exit_code == 1
+        assert "already exists" in exists.stderr
+
+        review_file = project / "licenseal.review.toml"
+        review_file.write_text('ключ→ = "', encoding="utf-8")
+        assert (
+            "Error: Invalid licenseal.review.toml" in self._run(charset, *command, "--merge").stderr
+        )
+        report.write_text("{ключ→", encoding="utf-8")
+        assert "Error: Invalid JSON report at" in self._run(charset, *command).stderr
+
+    @respx.mock
+    def test_check(self, project, charset):
+        (project / "requirements.txt").write_text("flask==1.0.0\n", encoding="utf-8")
+        _mock_pypi("flask", "GPL-3.0-only")
+        command = ("check", "--path", str(project))
+        for output_format in ("table", "json", "markdown"):
+            result = self._run(charset, *command, "-f", output_format)
+            assert result.exit_code == 1
+            assert "GPL-3.0-only" in result.stdout
+
+        to_file = self._run(charset, *command, "-o", str(project / "отчёт→.txt"))
+        assert to_file.exit_code == 1
+        assert "  X flask" in to_file.stderr
+        failed = self._run(charset, *command, "-o", str(project))
+        assert failed.exit_code == 1
+        assert "Error: Failed to write report to" in failed.stderr
+        (project / "licenseal.review.toml").write_text('ключ→ = "', encoding="utf-8")
+        invalid = self._run(charset, *command)
+        assert invalid.exit_code == 1
+        assert "Error: Invalid licenseal.review.toml" in invalid.stderr
 
 
 class TestSkillStaleness:
