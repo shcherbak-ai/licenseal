@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import textwrap
 
 import pytest
@@ -15,6 +16,7 @@ from licenseal.discovery.python.lockfiles import (
     parse_uv_lock,
 )
 from licenseal.models import DependencyGroup, Ecosystem
+from tests._helpers import _link, _record_path_io, _resolve, _write
 
 
 class TestFindPythonLockfiles:
@@ -1012,6 +1014,294 @@ class TestOwnPackageRequirements:
             "split": ("prod", 0, ()),
             "pytest": ("dev", 0, ()),
         }
+
+
+def _required(names):
+    """A uv.lock list of requirements, from names separated by spaces."""
+    return "[" + ", ".join(f'{{ name = "{name}" }}' for name in names.split()) + "]"
+
+
+def _own_package(name="app", place="{ editable = '.' }", *, requires="", extras=(), groups=()):
+    """A uv.lock entry of an own package, each of its lists given as ``"name: a b"``."""
+    lines = ["[[package]]", f'name = "{name}"', f"source = {place}"]
+    lines.append(f"dependencies = {_required(requires)}")
+    for title, lists in (("optional-dependencies", extras), ("dev-dependencies", groups)):
+        lines.append(f"[package.{title}]")
+        for key, _, names in (text.partition(": ") for text in lists):
+            lines.append(f"{key} = {_required(names)}")
+    return "\n".join([*lines, ""])
+
+
+def _released(requires):
+    """The uv.lock entries of registry packages: what each one requires, by its name."""
+    return "".join(
+        f'[[package]]\nname = "{name}"\nversion = "1.0"\ndependencies = {_required(names)}\n'
+        for name, names in requires.items()
+    )
+
+
+class TestListsThatIncludeOthers:
+    """A list that includes another one does not make what that one requires its own.
+
+    uv.lock holds every dependency group and extra in full. The package's
+    pyproject.toml says what each includes. Where it does not, a list is taken
+    to include a development one whose every requirement it holds.
+    """
+
+    _CATCH_ALL = """\
+        [project]
+        name = "app"
+        dependencies = ["core"]
+
+        [dependency-groups]
+        dev = ["runner", "faker", "schemas"]
+        docs = ["sitegen", "formatter"]
+        linting = ["linter", "checker"]
+        typechecking = ["checker", "stubs"]
+        build = ["builder", "uploader"]
+        all = [
+            { include-group = "dev" },
+            { include-group = "docs" },
+            { include-group = "linting" },
+            { include-group = "typechecking" },
+            { include-group = "build" },
+        ]
+        """
+
+    @pytest.mark.parametrize(
+        ("pyproject", "gaps"),
+        [
+            (_CATCH_ALL, []),
+            (None, []),
+            ("[project]\nname = 'app'\ndynamic = ['dependencies']\n", []),
+            ("[project\n", ["is not valid TOML; skipped"]),
+        ],
+        ids=["declared", "no-manifest", "not-declared", "unreadable"],
+    )
+    def test_catch_all_group(self, tmp_path, pyproject, gaps):
+        if pyproject is not None:
+            _write(tmp_path / "pyproject.toml", pyproject)
+        lists = {
+            "dev": "runner faker schemas",
+            "docs": "sitegen formatter",
+            "linting": "linter checker",
+            "typechecking": "checker stubs",
+            "build": "builder uploader",
+        }
+        names = dict.fromkeys(" ".join(lists.values()).split(), "")
+        groups = [f"{group}: {held}" for group, held in lists.items()]
+        groups.append(f"all: {' '.join(names)}")
+        lock = _own_package(requires="core", groups=groups) + _released(
+            names | {"core": "leaf", "leaf": "", "seeds": "", "faker": "leaf seeds"}
+        )
+        (tmp_path / "uv.lock").write_text(f"version = 1\n{lock}", encoding="utf-8")
+
+        prod = {"core", "leaf", "linter", "checker", "stubs", "builder", "uploader"}
+        dev = {"runner", "faker", "schemas", "sitegen", "formatter", "seeds"}
+        rows, diags = _resolve(tmp_path)
+        assert rows == {(name, "==1.0", DependencyGroup.PROD) for name in prod} | {
+            (name, "==1.0", DependencyGroup.DEV) for name in dev
+        }
+        assert sorted({diag.reason for diag in diags}) == gaps
+        rows, _ = _resolve(tmp_path, include_dev=False)
+        assert rows == {(name, "==1.0", DependencyGroup.PROD) for name in prod}
+
+    def _rows(self, tmp_path, own, pyproject=""):
+        """The production and the development rows, with no root from discovery."""
+        if pyproject:
+            _write(tmp_path / "pyproject.toml", pyproject)
+        path = tmp_path / "uv.lock"
+        named = dict.fromkeys(re.findall(r'\{ name = "([^"]+)"', own), "")
+        path.write_text(f"version = 1\n{own}{_released(named)}", encoding="utf-8")
+        deps = parse_python_lockfile(path, set(), set(), include_dev=True)
+        assert {d.depth for d in deps} == {0}
+        return tuple(
+            " ".join(sorted(d.name for d in deps if d.group == group))
+            for group in (DependencyGroup.PROD, DependencyGroup.DEV)
+        )
+
+    @pytest.mark.parametrize(
+        ("groups", "declared", "prod", "dev"),
+        [
+            # A production group that lists what a development one lists too.
+            (
+                ["dev: a shared", "release: b shared"],
+                "dev = ['a', 'shared']\nrelease = ['b', 'shared']",
+                "b shared",
+                "a",
+            ),
+            (
+                ["dev: a shared", "all: a b shared"],
+                "dev = ['a', 'shared']\nall = [{ include-group = 'dev' }, 'Shared>=1', 'b']",
+                "b shared",
+                "a",
+            ),
+            # Through any number of groups, production ones among them.
+            (
+                ["dev: a b c", "qa: b c", "style: c", "all: a b c", "every: a b c"],
+                "dev = ['a', { include-group = 'QA' }]\n"
+                "qa = ['b', { include-group = 'style' }]\n"
+                "style = ['c']\n"
+                "all = [{ include-group = 'dev' }]\n"
+                "every = [{ include-group = 'all' }]",
+                "",
+                "a b c",
+            ),
+            # A requirement that no included group accounts for.
+            (
+                ["dev: a", "all: a b"],
+                "dev = ['a']\nall = [{ include-group = 'dev' }]",
+                "b",
+                "a",
+            ),
+            # Groups that uv rejects: what they hold is not lost.
+            (
+                ["one: a", "two: a"],
+                "one = [{ include-group = 'two' }]\ntwo = [{ include-group = 'one' }]",
+                "a",
+                "",
+            ),
+        ],
+    )
+    def test_groups_the_manifest_declares(self, tmp_path, groups, declared, prod, dev):
+        pyproject = f"[project]\nname = 'app'\n[dependency-groups]\n{declared}\n"
+        assert self._rows(tmp_path, _own_package(groups=groups), pyproject) == (prod, dev)
+
+    @pytest.mark.parametrize(
+        ("pyproject", "expected"),
+        [
+            ("[dependency-groups]\ndev = ['a', 'b']\ngpu = ['b']\n", ("b", "a")),
+            (
+                "[dependency-groups]\ngpu = ['b']\n[tool.uv]\ndev-dependencies = ['a', 'b']\n",
+                ("b", "a"),
+            ),
+            (
+                "[dependency-groups]\ndev = ['a', { include-group = 'gpu' }]\ngpu = ['b']\n",
+                ("", "a b"),
+            ),
+            ("", ("", "a b")),
+        ],
+        ids=["listed-twice", "uv-dev-dependencies", "included", "lock-only"],
+    )
+    def test_group_a_development_group_holds_all_of(self, tmp_path, pyproject, expected):
+        # The lock is the same for a group that ``dev`` includes and for one
+        # that lists some of the same requirements.
+        own = _own_package(groups=["dev: a b", "gpu: b"])
+        assert self._rows(tmp_path, own, pyproject) == expected
+
+    @pytest.mark.parametrize("declared", [True, False])
+    @pytest.mark.parametrize(
+        ("lists", "pyproject", "prod", "dev"),
+        [
+            (
+                {"extras": ["test: a", "fast: b", "all: a b c"]},
+                "[project.optional-dependencies]\n"
+                "test = ['a']\nfast = ['b']\nall = ['App[Test,fast]', 'c']",
+                "b c",
+                "a",
+            ),
+            (
+                {"extras": ["test: a"], "groups": ["bench: a b"]},
+                "[project.optional-dependencies]\ntest = ['a']\n"
+                "[dependency-groups]\nbench = ['app[test]', 'b']",
+                "b",
+                "a",
+            ),
+            (
+                {"extras": ["test: a", "all: a"]},
+                "[project.optional-dependencies]\ntest = ['a']\nall = ['app[test]']",
+                "",
+                "a",
+            ),
+            # Only the name of an extra makes it a development one, and an
+            # extra includes no dependency group.
+            (
+                {"extras": ["dev: a b", "fast: b"]},
+                "[project.optional-dependencies]\ndev = ['a', 'app[fast]']\nfast = ['b']",
+                "b",
+                "a",
+            ),
+            (
+                {"extras": ["fast: a b"], "groups": ["dev: a"]},
+                "[project.optional-dependencies]\nfast = ['a', 'b']\n"
+                "[dependency-groups]\ndev = ['a']",
+                "a b",
+                "",
+            ),
+            (
+                {"extras": ["fast: a"], "groups": ["dev: a b"]},
+                "[project.optional-dependencies]\nfast = ['a']\n"
+                "[dependency-groups]\ndev = ['app[fast]', 'b']",
+                "a",
+                "b",
+            ),
+            # What the project itself requires is production.
+            (
+                {"requires": "a", "extras": ["test: a b"], "groups": ["dev: a b"]},
+                "dependencies = ['a']\n[project.optional-dependencies]\ntest = ['a', 'b']\n"
+                "[dependency-groups]\ndev = ['app[test]']",
+                "a",
+                "b",
+            ),
+        ],
+    )
+    def test_extras(self, tmp_path, lists, pyproject, prod, dev, declared):
+        pyproject = f"[project]\nname = 'app'\n{pyproject}\n" if declared else ""
+        assert self._rows(tmp_path, _own_package(**lists), pyproject) == (prod, dev)
+
+    def test_each_package_of_a_workspace_by_its_own_manifest(self, tmp_path):
+        # In the root and in the member, ``gpu`` holds part of ``dev``. Only
+        # the member includes it there.
+        _write(
+            tmp_path / "pyproject.toml",
+            "[dependency-groups]\ndev = ['a', 'b']\ngpu = ['b']\n",
+        )
+        (tmp_path / "libs" / "one").mkdir(parents=True)
+        _write(
+            tmp_path / "libs" / "one" / "pyproject.toml",
+            "[dependency-groups]\ndev = ['c', { include-group = 'gpu' }]\ngpu = ['d']\n",
+        )
+        manifest = (
+            '[manifest.dependency-groups]\ndev = [{ name = "a" }, { name = "b" }]\n'
+            'gpu = [{ name = "b" }]\n'
+        )
+        member = _own_package("one", "{ virtual = 'libs/one' }", groups=["dev: c d", "gpu: d"])
+        assert self._rows(tmp_path, manifest + member) == ("b", "a c d")
+
+    @pytest.mark.parametrize(
+        "place", ["//elsewhere/share", "../elsewhere", "C:/elsewhere", "missing/elsewhere"]
+    )
+    def test_place_the_scan_does_not_read_is_not_looked_at(self, tmp_path, monkeypatch, place):
+        project = tmp_path / "project"
+        project.mkdir()
+        own = _own_package("app", f"{{ virtual = '{place}' }}", groups=["dev: a b", "gpu: b"])
+        looked_at = _record_path_io(monkeypatch, "elsewhere")
+        assert self._rows(project, own) == ("", "a b")
+        if not place.startswith("missing"):
+            assert [call for call in looked_at if "elsewhere" in call[1]] == []
+
+    def test_manifest_in_a_directory_the_scan_skips(self, tmp_path):
+        (tmp_path / "vendor" / "one").mkdir(parents=True)
+        _write(
+            tmp_path / "vendor" / "one" / "pyproject.toml",
+            "[dependency-groups]\ndev = ['a']\ngpu = ['b']\n",
+        )
+        own = _own_package("one", "{ virtual = 'vendor/one' }", groups=["dev: a b", "gpu: b"])
+        assert self._rows(tmp_path, own) == ("", "a b")
+
+    def test_manifest_that_is_no_file_of_the_project(self, tmp_path, monkeypatch):
+        own = _own_package(groups=["dev: a b", "gpu: b"])
+        project = tmp_path / "project"
+        manifest = project / "pyproject.toml"
+        manifest.mkdir(parents=True)
+        with collect_read_diagnostics() as diags:
+            assert self._rows(project, own) == ("", "a b")
+            _write(tmp_path / "pyproject.toml", "[dependency-groups]\ndev = ['a']\ngpu = ['b']\n")
+            manifest.rmdir()
+            _write(manifest, "")
+            _link(monkeypatch, {manifest: "../pyproject.toml"})
+            assert self._rows(project, own) == ("", "a b")
+        assert diags == []
 
 
 class TestParsePoetryLock:

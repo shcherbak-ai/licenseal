@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from fnmatch import fnmatchcase
+from itertools import chain
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
@@ -19,6 +20,7 @@ from licenseal.discovery.python import (
     DEV_GROUP_NAMES,
     classifier_license,
     group_for,
+    parse_requirement,
     requirement_dependency,
     source_table_origin,
     table_spec,
@@ -321,17 +323,12 @@ def _workspace_sources(
     return workspace.sources
 
 
-def _dependency_groups(
-    filepath: Path, data: dict, source: str, scan_root: Path
-) -> dict[str, list[Dependency]]:
-    """The dependencies of each PEP 735 ``[dependency-groups]`` group, by its identity.
+def _group_entries(filepath: Path, data: dict) -> tuple[dict[str, list[str]], dict[str, set[str]]]:
+    """What each PEP 735 ``[dependency-groups]`` group holds, by its identity.
 
-    A group is DEV when its name is a development one, or when a DEV group
-    includes it (``{ include-group = "<other>" }``): a group named ``dev``
-    can hold nothing but includes, and the included groups (``build-test``,
-    ``type-stubs``, …) say nothing by their own names. Every other group is
-    PROD. Names are compared under PEP 503, and two spellings of one name are
-    one group.
+    Returns the requirement strings of each group, and the groups each one
+    includes (``{ include-group = "<other>" }``). Names are compared under
+    PEP 503, and two spellings of one name are one group.
     """
     strings: dict[str, list[str]] = {}
     includes: dict[str, set[str]] = {}
@@ -350,6 +347,21 @@ def _dependency_groups(
                 included.add(_pep503_normalize(include))
             else:
                 record_unexpected_type(filepath, f"an entry of {section}")
+    return strings, includes
+
+
+def _dependency_groups(
+    filepath: Path, data: dict, source: str, scan_root: Path
+) -> dict[str, list[Dependency]]:
+    """The dependencies of each PEP 735 ``[dependency-groups]`` group, by its identity.
+
+    A group is DEV when its name is a development one, or when a DEV group
+    includes it: a group named ``dev`` can hold nothing but includes, and the
+    included groups (``build-test``, ``type-stubs``, …) say nothing by their
+    own names. Every other group is PROD. A requirement is in the group that
+    lists it, whatever group includes that one.
+    """
+    strings, includes = _group_entries(filepath, data)
     dev_reachable: set[str] = set()
     queue = [name for name in strings if name in DEV_GROUP_NAMES]
     while queue:
@@ -367,6 +379,56 @@ def _dependency_groups(
         )
         for name, requirements in strings.items()
     }
+
+
+# An extra or a dependency group of a project: which of the two, and its identity.
+ListKey = tuple[str, str]
+EXTRA, GROUP = "extra", "group"
+
+
+class DeclaredList(NamedTuple):
+    """What an extra or a dependency group of a pyproject.toml holds."""
+
+    # The identities of the requirements it lists itself.
+    names: set[str]
+    # The groups it includes, and the project's own extras it requires.
+    includes: set[ListKey]
+
+
+def declared_lists(filepath: Path, data: dict) -> dict[ListKey, DeclaredList]:
+    """The extras and dependency groups a parsed pyproject.toml declares.
+
+    uv.lock lists a group or an extra that includes others in full. This says
+    which of its requirements it holds only because it includes them.
+    """
+    owner = _pyproject_owner_name(filepath, data)
+    strings, includes = _group_entries(filepath, data)
+    uv = _tool_table(filepath, data, "uv")
+    uv_section = "tool.uv.dev-dependencies"
+    uv_dev = _string_list(filepath, uv.get("dev-dependencies"), uv_section)
+    if uv_dev:
+        strings["dev"] = strings.get("dev", []) + uv_dev
+    section = "project.optional-dependencies"
+    project = _project_table(filepath, data)
+    optional = typed_field(filepath, project, "optional-dependencies", dict, section) or {}
+    entries = [((GROUP, name), listed) for name, listed in strings.items()]
+    entries += [
+        ((EXTRA, _pep503_normalize(extra)), _string_list(filepath, listed, section, entry=True))
+        for extra, listed in optional.items()
+    ]
+    lists: dict[ListKey, DeclaredList] = {
+        (GROUP, name): DeclaredList(set(), {(GROUP, other) for other in others})
+        for name, others in includes.items()
+    }
+    for key, listed in entries:
+        names, included = lists.setdefault(key, DeclaredList(set(), set()))
+        for requirement in filter(None, map(parse_requirement, listed)):
+            name = _pep503_normalize(requirement.name)
+            if name == owner and requirement.extras and not requirement.url:
+                included.update((EXTRA, _pep503_normalize(extra)) for extra in requirement.extras)
+            else:
+                names.add(name)
+    return lists
 
 
 def _with_uv_sources(
@@ -431,9 +493,9 @@ def _parse_pyproject_deps(
     # each with what setuptools reads from requirements files at build time.
     project = _project_table(filepath, data)
     prod_deps = _string_list(filepath, project.get("dependencies"), "project.dependencies")
-    lists = [_extract_deps(prod_deps, DependencyGroup.PROD, source, filepath, scan_root)]
+    required = [_extract_deps(prod_deps, DependencyGroup.PROD, source, filepath, scan_root)]
     dynamic, dynamic_extras = _setuptools_dynamic_deps(filepath, data, files)
-    lists.extend(dynamic)
+    required.extend(dynamic)
     optional_section = "project.optional-dependencies"
     optional = typed_field(filepath, project, "optional-dependencies", dict, optional_section) or {}
     extras: dict[str, list[list[Dependency]]] = {}
@@ -442,10 +504,8 @@ def _parse_pyproject_deps(
         extras.setdefault(_pep503_normalize(extra), []).append(
             _extract_deps(strings, group_for(extra), source, filepath, scan_root)
         )
-    for extra, required in dynamic_extras.items():
-        extras.setdefault(_pep503_normalize(extra), []).extend(required)
-    for required in extras.values():
-        lists.extend(required)
+    for extra, lists in dynamic_extras.items():
+        extras.setdefault(_pep503_normalize(extra), []).extend(lists)
 
     # PEP 735: [dependency-groups] (uv, pdm), and uv's older list of the
     # development dependencies.
@@ -461,15 +521,16 @@ def _parse_pyproject_deps(
     from_index: set[str] = set()
     owner = _pyproject_owner_name(filepath, data)
     sources = (inherited_sources or {}) | _uv_sources(filepath, uv, scan_root)
-    expanded: set[tuple[str, DependencyGroup]] = set()
 
-    def settled(lists: list[list[Dependency]]) -> list[Dependency]:
-        """``lists`` as one, with the project's own extras and the uv sources read into it."""
-        required = with_own_extras(lists, {owner}, extras, filepath, expanded)
-        return _with_uv_sources(required, sources, own, from_index)
+    def settled(
+        required: list[list[Dependency]], lists: Iterable[list[Dependency]]
+    ) -> list[Dependency]:
+        """The lists as one, with the project's own extras and the uv sources read into it."""
+        deps = with_own_extras(required, lists, {owner}, extras, filepath)
+        return _with_uv_sources(deps, sources, own, from_index)
 
-    main = settled(lists)
-    groups = {name: settled([deps]) for name, deps in groups.items()}
+    main = settled(required, chain(*extras.values()))
+    groups = {name: settled([], [deps]) for name, deps in groups.items()}
 
     # Poetry: [tool.poetry.dependencies], [tool.poetry.group.*.dependencies],
     # and the older [tool.poetry.dev-dependencies].

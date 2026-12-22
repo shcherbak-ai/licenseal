@@ -1889,24 +1889,35 @@ class TestOwnExtras:
                     """
             },
         )
-        # ``all`` is no development extra, so what it adds is production.
         assert rows == [("alpha", "", "prod"), ("pytest", "", "dev"), ("speedups", "", "prod")]
         assert gaps == []
 
-    def test_production_extra_makes_what_it_adds_production(self, tmp_path):
-        rows, _ = _scan(
+    @pytest.mark.parametrize(
+        ("dependencies", "group"),
+        [("[]", "dev"), ('["app[test]"]', "prod"), ('["app[all]"]', "prod")],
+    )
+    def test_only_the_dependencies_make_what_an_extra_requires_production(
+        self, tmp_path, dependencies, group
+    ):
+        # ``all`` and ``bench`` repeat ``test``, whose requirements are
+        # development ones. What the project itself requires is production.
+        rows, gaps = _scan(
             tmp_path,
             {
-                "pyproject.toml": """\
+                "pyproject.toml": f"""\
                     [project]
                     name = "app"
+                    dependencies = {dependencies}
                     [project.optional-dependencies]
                     test = ["pytest"]
                     all = ["app[test]"]
+                    [dependency-groups]
+                    bench = ["app[test]"]
                     """
             },
         )
-        assert rows == [("pytest", "", "prod")]
+        assert rows == [("pytest", "", group)]
+        assert gaps == []
 
     def test_extras_that_refer_to_each_other_end(self, tmp_path):
         rows, gaps = _scan(
@@ -1979,13 +1990,16 @@ class TestOwnExtras:
         ]
         assert gaps == []
 
-    def test_setup_cfg(self, tmp_path):
+    @pytest.mark.parametrize(("requires", "group"), [("beta", "dev"), ("beta; app[test]", "prod")])
+    def test_setup_cfg(self, tmp_path, requires, group):
         rows, gaps = _scan(
             tmp_path,
             {
-                "setup.cfg": """\
+                "setup.cfg": f"""\
                     [metadata]
                     name = App
+                    [options]
+                    install_requires = {requires}
                     [options.extras_require]
                     test = pytest
                     all =
@@ -1994,7 +2008,7 @@ class TestOwnExtras:
                     """
             },
         )
-        assert rows == [("alpha", "", "prod"), ("pytest", "", "prod")]
+        assert rows == [("alpha", "", "prod"), ("beta", "", "prod"), ("pytest", "", group)]
         assert gaps == []
 
 

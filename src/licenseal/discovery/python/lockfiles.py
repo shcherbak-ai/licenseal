@@ -41,6 +41,7 @@ code: it stays in the edge graph and gets no row.
 
 from __future__ import annotations
 
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -48,6 +49,7 @@ from licenseal._graph import compute_direct_ancestors
 from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin, url_origin
 from licenseal.discovery._read import (
     check_lockfile_version,
+    followed_inside,
     load_json,
     load_toml,
     record_unexpected_type,
@@ -57,6 +59,13 @@ from licenseal.discovery._read import (
 )
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.python import group_for, source_table_origin
+from licenseal.discovery.python.pyproject import (
+    EXTRA,
+    GROUP,
+    DeclaredList,
+    ListKey,
+    declared_lists,
+)
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 
@@ -242,27 +251,81 @@ def _entries_by_key(path: Path, table: dict[str, Any], key: str) -> dict[str, li
     return {name: _entries(path, value) for name, value in field.items()}
 
 
+def _own_lists(path: Path, scan_root: Path, place: str) -> dict[ListKey, DeclaredList]:
+    """The extras and groups the project's own package at ``place`` declares.
+
+    ``place`` is its directory as uv.lock writes it, relative to the lockfile
+    ``path``. Empty when no pyproject.toml that the scan reads is there, or
+    when it cannot be read.
+    """
+    if path_origin(place, path.parent, scan_root) is not None:
+        return {}
+    root = scan_root.resolve()
+    try:
+        manifest = followed_inside(path.parent.resolve() / place / "pyproject.toml", root)
+    except OSError:
+        return {}
+    if manifest is None or not manifest.is_file():
+        return {}
+    # Spelled as the directory walk spells it: a gap in it is reported once.
+    manifest = scan_root / manifest.relative_to(root)
+    return declared_lists(manifest, load_toml(manifest) or {})
+
+
 def _own_roots(
     dependencies: list[_Entry],
     extras: dict[str, list[_Entry]],
     groups: dict[str, list[_Entry]],
+    declared: dict[ListKey, DeclaredList],
 ) -> tuple[set[str], set[str]]:
     """The names one of the project's own packages requires: ``(prod, dev)``.
 
-    An extra and a dependency group count as discovery counts them, by their
-    name. The lock lists a group that includes others in full, without saying
-    what it includes, so one whose every requirement is in a development
-    group is taken to be included there.
+    An extra and a dependency group count as discovery counts them: by their
+    name, and a group also when a development one includes it. The lock lists
+    each in full, with what it includes, and does not say what that is. A
+    requirement counts for the lists that hold it themselves: a group ``all``
+    that includes ``dev`` does not make what ``dev`` requires production.
+
+    ``declared`` is what the package's pyproject.toml says each list holds.
+    For a list that is not in it, inclusion is inferred from the lists with a
+    development name: it includes the ones whose requirements it holds all
+    of, and a group is included in the ones that hold all of its own. What no
+    included list accounts for counts for the list it is in.
     """
+    held: dict[ListKey, set[str]] = {}
+    for kind, lists in ((EXTRA, extras), (GROUP, groups)):
+        for name, entries in lists.items():
+            held.setdefault((kind, _canon_name(name)), set()).update(n for n, _ in entries)
+    named = {key: names for key, names in held.items() if group_for(key[1]) == DependencyGroup.DEV}
+
+    dev = set(named)
+    pending = [key for key in named if key[0] == GROUP]
+    while pending:
+        key = pending.pop()
+        included: set[ListKey] = set()
+        if key in declared:
+            included = {other for other in declared[key].includes if other[0] == GROUP}
+        elif key in named:
+            included = {k for k, names in held.items() if k[0] == GROUP and names <= named[key]}
+        pending += included - dev
+        dev |= included
+
     prod = {name for name, _ in dependencies}
-    dev: set[str] = set()
-    for extra, entries in extras.items():
-        (dev if group_for(extra) == DependencyGroup.DEV else prod).update(n for n, _ in entries)
-    names = {group: {name for name, _ in entries} for group, entries in groups.items()}
-    dev_groups = [names[group] for group in names if group_for(group) == DependencyGroup.DEV]
-    for required in names.values():
-        (dev if any(required <= group for group in dev_groups) else prod).update(required)
-    return prod, dev
+    for key, names in held.items():
+        if key in dev:
+            continue
+        listed: set[str] = set()
+        if key in declared:
+            listed, includes = declared[key]
+        else:
+            kinds = {EXTRA, key[0]}
+            includes = {k for k, required in named.items() if k[0] in kinds and required <= names}
+        accounted = set().union(*(names & held[other] for other in includes if other in held))
+        prod |= names - (accounted - listed)
+    in_dev = set().union(*(names for key, names in held.items() if key in dev))
+    # Production lists that include each other account for nothing.
+    prod |= set().union(*held.values()) - in_dev
+    return prod, in_dev - prod
 
 
 def _first_hash(path: Path, pkg: dict[str, Any]) -> str:
@@ -274,6 +337,10 @@ def _first_hash(path: Path, pkg: dict[str, Any]) -> str:
         if isinstance(digest, str) and digest:
             return digest
     return ""
+
+
+# The keys of a uv.lock source that hold the directory of an own package.
+_OWN_PLACES = ("virtual", "path", "directory", "editable")
 
 
 def _uv_source_origin(
@@ -349,7 +416,8 @@ def parse_uv_lock(
     own_packages = 0
     manifest = typed_field(path, data, "manifest", dict) or {}
     manifest_groups = _entries_by_key(path, manifest, "dependency-groups")
-    own_roots = [_own_roots([], {}, manifest_groups)]
+    own_lists = cache(partial(_own_lists, path, scan_root))
+    own_roots = [_own_roots([], {}, manifest_groups, own_lists(".") if manifest_groups else {})]
     requested += [
         (child, extra)
         for entries in manifest_groups.values()
@@ -374,7 +442,9 @@ def parse_uv_lock(
         if origin is None:
             own_extras = _entries_by_key(path, pkg, "optional-dependencies")
             own_groups = _entries_by_key(path, pkg, "dev-dependencies")
-            own_roots.append(_own_roots(entries, own_extras, own_groups))
+            place = next((source[key] for key in _OWN_PLACES if key in source), None)
+            declared = own_lists(place) if isinstance(place, str) else {}
+            own_roots.append(_own_roots(entries, own_extras, own_groups, declared))
             for group_entries in (*own_extras.values(), *own_groups.values()):
                 entries += group_entries
             requested += [(child, extra) for child, extras in entries for extra in extras]

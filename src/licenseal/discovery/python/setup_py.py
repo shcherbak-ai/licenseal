@@ -28,6 +28,7 @@ import contextlib
 import functools
 import warnings
 from collections.abc import Callable, Iterable, Sized
+from itertools import chain
 from pathlib import Path
 from typing import NamedTuple
 
@@ -465,12 +466,14 @@ def _setup_py_deps(
 
     calls = _setup_arguments(path)
     owners: set[str] = set()
+    main: list[list[Dependency]] = []
     extras: dict[str, list[list[Dependency]]] = {}
     for arguments in calls:
         name = arguments.get("name")
         if isinstance(name, str):
             owners.add(Ecosystem.PYTHON.identity(name))
-        read("install_requires", arguments.get("install_requires"), DependencyGroup.PROD)
+        required = arguments.get("install_requires")
+        main.append(read("install_requires", required, DependencyGroup.PROD))
         declared = arguments.get("extras_require") or {}
         for key, value in declared.items() if isinstance(declared, dict) else [(_UNREAD, _UNREAD)]:
             # An extra can carry a marker: ``test:python_version < "3.9"``.
@@ -479,7 +482,7 @@ def _setup_py_deps(
             extras.setdefault(Ecosystem.PYTHON.identity(extra), []).append(listed)
         if _UNREAD in arguments and not {"install_requires", "extras_require"} <= arguments.keys():
             record_unread_declaration(path, "an argument of setup()")
-    return with_own_extras(lists.values(), owners, extras, path, set())
+    return with_own_extras(main, chain(*extras.values()), owners, extras, path)
 
 
 def discover_setup_py_dependencies(

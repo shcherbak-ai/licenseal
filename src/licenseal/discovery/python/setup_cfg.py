@@ -6,6 +6,7 @@ import configparser
 from collections import ChainMap
 from collections.abc import Callable, Mapping, MutableMapping
 from functools import cache, partial
+from itertools import chain
 from pathlib import Path
 from typing import cast
 
@@ -103,13 +104,13 @@ def _parse_setup_cfg(
     requirement = cache(
         partial(requirement_dependency, source=source, manifest=setup_cfg, scan_root=scan_root)
     )
-    lists = _option_deps(install_requires, DependencyGroup.PROD, setup_cfg, requirement, files)
+    main = _option_deps(install_requires, DependencyGroup.PROD, setup_cfg, requirement, files)
     extras: dict[str, list[list[Dependency]]] = {}
     for extra, value in extras_require:
         required = _option_deps(value, group_for(extra), setup_cfg, requirement, files)
         extras.setdefault(Ecosystem.PYTHON.identity(extra), []).extend(required)
-        lists.extend(required)
-    return with_own_extras(lists, {Ecosystem.PYTHON.identity(name)}, extras, setup_cfg, set())
+    owners = {Ecosystem.PYTHON.identity(name)}
+    return with_own_extras(main, chain(*extras.values()), owners, extras, setup_cfg)
 
 
 def _option_deps(

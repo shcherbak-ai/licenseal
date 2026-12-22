@@ -841,10 +841,13 @@ class TestSetupPyValues:
         )
         assert [d.name for d in discover_setup_py_dependencies(tmp_path)] == ["alpha", "beta"]
 
-    def test_requirement_on_its_own_extras_adds_what_they_require(self, tmp_path):
+    @pytest.mark.parametrize(("requires", "group"), [("[]", "dev"), ("['App[all]']", "prod")])
+    def test_requirement_on_its_own_extras(self, tmp_path, requires, group):
         extras = "{'test': ['pytest'], 'all': ['App[test]', 'alpha']}"
-        deps, reasons = _read_setup_py(tmp_path, "", f"extras_require={extras}")
-        assert sorted(deps) == [("alpha", "", "prod"), ("pytest", "", "prod")]
+        deps, reasons = _read_setup_py(
+            tmp_path, "", f"install_requires={requires}, extras_require={extras}"
+        )
+        assert sorted(set(deps)) == [("alpha", "", "prod"), ("pytest", "", group)]
         assert reasons == []
 
     @pytest.mark.parametrize(

@@ -280,48 +280,47 @@ def requirement_dependency(
 
 
 def with_own_extras(
+    dependencies: Iterable[list[Dependency]],
     lists: Iterable[list[Dependency]],
     owners: set[str],
     extras: dict[str, list[list[Dependency]]],
     manifest: Path,
-    expanded: set[tuple[str, DependencyGroup]],
 ) -> list[Dependency]:
-    """The dependencies of ``lists``, with what the project's own extras require in their place.
+    """The requirements of ``dependencies`` and ``lists``, the project's own extras read into them.
 
     A project requires its own extras by its own name (``all =
-    ["app[test,docs]"]`` in ``app``). That is no dependency: it adds the
-    requirements of those extras, in the group of the list that refers to
-    them. ``owners`` are the identities of the project's name and ``extras``
-    the lists of each of its extras, keyed by identity. An extra that is not
-    among them is a gap on ``manifest``.
+    ["app[test,docs]"]`` in ``app``). That is no dependency. In
+    ``dependencies``, what the project itself requires, it makes the
+    requirements of those extras production. In ``lists``, its extras and
+    dependency groups, it adds nothing: each extra is a list of its own, and
+    what it requires is in the group its own name gives it.
 
-    Any number of extras can hold one list, by its name or the name of its
-    file: a list object is gone through once for a group. ``expanded`` holds
-    the extras already added for each group, which are not added again; the
-    calls for one manifest share it.
+    ``owners`` are the identities of the project's name and ``extras`` the
+    lists of each of its extras, keyed by identity. An extra that is not
+    among them is a gap on ``manifest``. Any number of extras can hold one
+    list, by its name or the name of its file: a list object is gone through
+    once.
     """
     out: list[Dependency] = []
-    seen: set[tuple[int, DependencyGroup | None]] = set()
-    pending: deque[tuple[list[Dependency], DependencyGroup | None]] = deque(
-        (listed, None) for listed in lists
-    )
+    seen: set[tuple[int, bool]] = set()
+    added: set[str] = set()
+    pending = deque([(listed, True) for listed in dependencies])
+    pending.extend((listed, False) for listed in lists)
     while pending:
-        listed, group = pending.popleft()
-        if (id(listed), group) in seen:
+        listed, required = pending.popleft()
+        if (id(listed), required) in seen:
             continue
-        seen.add((id(listed), group))
+        seen.add((id(listed), required))
         for dep in listed:
-            required_in = group or dep.group
             if dep.identity not in owners or not dep.extras or dep.origin:
-                out.append(dep if dep.group == required_in else replace(dep, group=required_in))
+                out.append(replace(dep, group=DependencyGroup.PROD) if required else dep)
                 continue
             for extra in sorted({Ecosystem.PYTHON.identity(name) for name in dep.extras}):
-                if (extra, required_in) in expanded:
-                    continue
-                expanded.add((extra, required_in))
                 if extra not in extras:
                     record_unread_declaration(manifest, "an extra the project requires of itself")
-                pending += [(required, required_in) for required in extras.get(extra, [])]
+                elif required and extra not in added:
+                    added.add(extra)
+                    pending.extend((listed, True) for listed in extras[extra])
     return out
 
 
