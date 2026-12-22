@@ -30,6 +30,7 @@ from licenseal.discovery.python.setup_cfg import (
     discover_setup_cfg_dependencies,
 )
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
+from tests._helpers import _resolve
 
 
 class TestPyprojectDiscovery:
@@ -2044,7 +2045,10 @@ class TestOwnExtras:
             },
         )
         assert rows == [("alpha", "", "dev")]
-        assert gaps == [_unread("an extra the project requires of itself")]
+        assert gaps == [
+            _unread("an extra the project requires of itself"),
+            _unread("a dynamic list of optional-dependencies"),
+        ]
 
     def test_own_name_from_another_source_is_a_dependency(self, tmp_path):
         rows, gaps = _scan(
@@ -2086,6 +2090,147 @@ class TestOwnExtras:
         )
         assert rows == [("alpha", "", "prod"), ("beta", "", "prod"), ("pytest", "", group)]
         assert gaps == []
+
+
+class TestDynamicLists:
+    """A list that ``[project] dynamic`` names is a gap unless a file that is read holds it."""
+
+    _BOTH = (
+        '[project]\nname = "app"\ndynamic = ["version", "dependencies", "optional-dependencies"]\n'
+    )
+    _DEPENDENCIES = _unread("a dynamic list of dependencies")
+    _EXTRAS = _unread("a dynamic list of optional-dependencies")
+
+    @pytest.mark.parametrize(
+        "files",
+        [
+            {},
+            {"pyproject.toml": "[tool.hatch.metadata.hooks.plugin]\nfiles = ['deps.in']"},
+            {
+                "pyproject.toml": "[tool.setuptools.dynamic]\ndependencies.attr = 'app.needs'\n"
+                "[tool.setuptools.dynamic.optional-dependencies]\n"
+                "fast = { file = 'fast.in' }\ntest = { attr = 'app.test' }",
+                "fast.in": "",
+            },
+            {"pyproject.toml": "[tool.poetry.group.dev.dependencies]\n"},
+            {"setup.py": "from setuptools import setup\nsetup()\n", "setup.cfg": "[flake8]\n"},
+            {"setup.cfg": "[options]\ntests_require =\n"},
+            {"docs/setup.py": "setup(install_requires=[], extras_require={})\n"},
+            {"Pipfile.lock": '{"default": {}}'},
+            {"uv.lock": "version = 1\n"},
+            {"uv.lock": "[[package]]\nname = 'app'\nsource = { editable = 'docs' }\n"},
+            {"uv.lock": "[[package]]\nname = 'app'\nsource = { directory = '/' }\n"},
+        ],
+    )
+    def test_nothing_that_is_read_holds_them(self, tmp_path, files):
+        rows, gaps = _scan(
+            tmp_path, {**files, "pyproject.toml": self._BOTH + files.get("pyproject.toml", "")}
+        )
+        assert rows == []
+        assert gaps == [self._DEPENDENCIES, self._EXTRAS]
+
+    @pytest.mark.parametrize(
+        ("files", "gaps"),
+        [
+            (
+                {
+                    "pyproject.toml": "[tool.setuptools.dynamic]\ndependencies.file = 'main.in'\n"
+                    "optional-dependencies.test.file = ['test.in']",
+                    "main.in": "",
+                    "test.in": "",
+                },
+                [],
+            ),
+            ({"pyproject.toml": "[tool.poetry]\ndependencies.python = '^3.12'"}, [_EXTRAS]),
+            (
+                {
+                    "pyproject.toml": "[tool.poetry]\ndependencies.python = '^3.12'\n"
+                    "extras.fast = []"
+                },
+                [],
+            ),
+            ({"setup.cfg": "[options]\ninstall_requires =\n"}, [_EXTRAS]),
+            ({"setup.cfg": "[options]\ninstall-requires =\n[options.extras_require]\n"}, []),
+            ({"setup.cfg": "[options.extras_require]\n"}, [_DEPENDENCIES]),
+            ({"setup.py": "setup(install_requires=[])\n"}, [_EXTRAS]),
+            (
+                {
+                    "setup.py": "setup(extras_require={})\n",
+                    "setup.cfg": "[options]\ninstall_requires =\n",
+                },
+                [],
+            ),
+            # Files that cannot be read are gaps of their own.
+            ({"setup.py": "print 1"}, ["is not valid Python 3; skipped"]),
+            ({"setup.cfg": "[options"}, ["is not valid INI; skipped"]),
+            (
+                {"setup.py": "from setuptools import setup\nrun(setup)"},
+                [_unread("a call of setup()")],
+            ),
+            ({"setup.py": "setup(**metadata())"}, [_unread("an argument of setup()")]),
+            ({"uv.lock": "[[package]]\nname = 'app'\nsource = { virtual = '.' }\n"}, []),
+            (
+                {
+                    "poetry.lock": "[[package]]\nname = 'app'\nversion = '0'\n"
+                    "source = { type = 'directory', url = '.' }\n"
+                },
+                [_EXTRAS],
+            ),
+        ],
+    )
+    def test_file_that_holds_one(self, tmp_path, files, gaps):
+        rows, found = _scan(
+            tmp_path, {**files, "pyproject.toml": self._BOTH + files.get("pyproject.toml", "")}
+        )
+        assert rows == []
+        assert set(found) == set(gaps)
+
+    @pytest.mark.parametrize("place", ["../libs/own", "..\\\\libs/./own/"])
+    def test_lockfile_of_another_directory(self, tmp_path, place):
+        lock = f'version = 1\n[[package]]\nname = "app"\nsource = {{ editable = "{place}" }}\n'
+        files = {"libs/own/pyproject.toml": self._BOTH, "app/uv.lock": lock}
+        assert _scan(tmp_path, files) == ([], [])
+
+    def test_lockfile_that_is_not_read(self, tmp_path):
+        lock = 'version = 1\n[[package]]\nname = "app"\nsource = { editable = "." }\n'
+        _write_tree(tmp_path, {"pyproject.toml": self._BOTH, "uv.lock": lock})
+        with collect_read_diagnostics() as diags:
+            discover_all_dependencies(tmp_path, lockfiles_read=False)
+        assert [d.reason for d in diags] == [self._DEPENDENCIES, self._EXTRAS]
+
+    def test_static_project_is_no_gap(self, tmp_path):
+        project = '[project]\nname = "app"\ndynamic = ["version"]\n'
+        assert _scan(tmp_path, {"pyproject.toml": project}) == ([], [])
+
+    def test_locked_package_that_only_such_a_project_requires(self, tmp_path):
+        """A lockfile without the project's own requirements cannot tell it from a stale one."""
+        _write_tree(
+            tmp_path,
+            {
+                "pyproject.toml": """\
+                    [project]
+                    name = "app"
+                    dynamic = ["dependencies"]
+                    [tool.poetry.group.dev.dependencies]
+                    pytest = "*"
+                    """,
+                "poetry.lock": """\
+                    [[package]]
+                    name = "alpha"
+                    version = "1.0"
+                    groups = ["main"]
+                    [[package]]
+                    name = "pytest"
+                    version = "1.0"
+                    groups = ["dev"]
+                    [metadata]
+                    lock-version = "2.1"
+                    """,
+            },
+        )
+        rows, diags = _resolve(tmp_path)
+        assert rows == {("pytest", "==1.0", DependencyGroup.DEV)}
+        assert [d.reason for d in diags] == [self._DEPENDENCIES]
 
 
 class TestExtrasOfAnotherProject:
@@ -2184,7 +2329,7 @@ class TestExtrasOfAnotherProject:
                 name = "middle"
                 [project.optional-dependencies]
                 full = ["middle[dev]", "alpha"]
-                dev = ["shared-lib[test]", "beta"]
+                dev = ["shared-lib[test]", "middle[full]", "beta"]
                 """,
             # Another project of the name, which has no such extra.
             other='[project]\nname = "shared-lib"\n',

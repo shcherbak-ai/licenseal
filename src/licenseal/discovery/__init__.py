@@ -42,6 +42,7 @@ from licenseal.discovery.php import (
     detect_project_license_composer_json,
     discover_composer_dependencies,
 )
+from licenseal.discovery.python.dynamic import record_dynamic_lists
 from licenseal.discovery.python.pipfile import discover_pipfile_dependencies
 from licenseal.discovery.python.pyproject import (
     detect_project_license_pyproject,
@@ -247,6 +248,7 @@ def _discover_all_dependencies(
     )
     deps.extend(discover_setup_py_dependencies(project_path, exclude_paths=exclude_paths))
     deps.extend(discover_pipfile_dependencies(project_path, exclude_paths=exclude_paths))
+    record_dynamic_lists(project_path, exclude_paths=exclude_paths, lockfiles_read=lockfiles_read)
 
     # npm sources
     npm_deps, npm_filtered = discover_npm_dependencies(project_path, exclude_paths=exclude_paths)

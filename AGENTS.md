@@ -42,6 +42,7 @@ src/licenseal/
       setup_cfg.py            setup.cfg (dependencies from every file in the tree, project license from the scanned directory's file only)
       setup_py.py             setup.py, read with `ast.parse` and never executed
       pipfile.py              Pipfile
+      dynamic.py              The gap for a `[project] dynamic` list that no file read holds
       lockfiles.py            uv.lock and poetry.lock (edge-aware), Pipfile.lock (section-based)
     npm/
       package_json.py         package.json (recursive, skips node_modules, filters workspace-internal names)

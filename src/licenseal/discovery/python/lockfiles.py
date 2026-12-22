@@ -41,6 +41,7 @@ code: it stays in the edge graph and gets no row.
 
 from __future__ import annotations
 
+import posixpath
 from functools import cache, partial
 from pathlib import Path
 from typing import Any, cast
@@ -362,6 +363,26 @@ def _first_hash(path: Path, pkg: dict[str, Any]) -> str:
 
 # The keys of a uv.lock source that hold the directory of an own package.
 _OWN_PLACES = ("virtual", "path", "directory", "editable")
+
+
+def locked_projects(path: Path, scan_root: Path) -> set[str]:
+    """The directories of the packages whose own requirements a uv.lock or poetry.lock records.
+
+    Each is written relative to ``scan_root``. A path in a lockfile is
+    compared by its text: nothing on this machine is looked up.
+    """
+    places: list[object] = []
+    for pkg in typed_field(path, _load_toml(path), "package", list) or []:
+        source = pkg.get("source") if isinstance(pkg, dict) else None
+        if isinstance(source, dict):
+            keys = ["url"] if source.get("type") == "directory" else _OWN_PLACES
+            places += [source.get(key) for key in keys]
+    directory = path.parent.relative_to(scan_root).as_posix()
+    return {
+        posixpath.normpath(posixpath.join(directory, place.replace("\\", "/")))
+        for place in places
+        if isinstance(place, str)
+    }
 
 
 def _uv_source_origin(

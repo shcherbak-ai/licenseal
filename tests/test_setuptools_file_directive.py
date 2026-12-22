@@ -58,11 +58,9 @@ def _setup_cfg(install_requires: str = "", **extras: str) -> str:
 
 
 def _pyproject(dynamic: str) -> str:
-    return (
-        '[project]\nname = "app"\nversion = "0.1.0"\n'
-        'dynamic = ["dependencies", "optional-dependencies"]\n\n'
-        f"[tool.setuptools.dynamic]\n{dynamic}\n"
-    )
+    """A pyproject.toml with the entries ``dynamic``, one to a line, each for a dynamic field."""
+    fields = [line.partition("=")[0].partition(".")[0].strip() for line in dynamic.splitlines()]
+    return f'[project]\nname = "app"\ndynamic = {fields}\n\n[tool.setuptools.dynamic]\n{dynamic}\n'
 
 
 class TestSetupCfg:
@@ -238,14 +236,16 @@ class TestPyproject:
         assert reason.endswith("has an unexpected type; ignored")
         assert what in reason
 
-    def test_entry_that_names_no_file_declares_nothing(self, tmp_path: Path):
-        _write(
+    def test_entry_that_names_no_file_is_a_gap(self, tmp_path: Path):
+        manifest = _write(
             tmp_path / "pyproject.toml",
             _pyproject('version = {attr = "app.__version__"}\ndependencies = {}'),
         )
         deps, diags = _discover(tmp_path)
         assert deps == []
-        assert diags == []
+        what = "a dynamic list of dependencies"
+        reason = f"holds {what}, which is not read; dependencies may be missing or incomplete"
+        assert _gaps(diags) == {(manifest, reason)}
 
 
 _MANIFESTS = {

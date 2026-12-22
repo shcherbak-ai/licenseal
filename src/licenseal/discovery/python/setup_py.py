@@ -153,6 +153,16 @@ class _File:
                     continue
             pending.extend(ast.iter_child_nodes(node))
 
+    @property
+    def hides_calls(self) -> bool:
+        """Whether the file has a ``setup`` to call, and no call that was recognised."""
+        return self.has_setup and not self.found
+
+    @property
+    def hides_arguments(self) -> bool:
+        """Whether the dependencies can be among what is not known of a call."""
+        return self.lost or any(call.hidden for call in self.found)
+
 
 class _Names(ChainMap[str, object]):
     """The values of the names of a scope: its own first, then those of the scopes around it."""
@@ -770,9 +780,9 @@ def _setup_py_deps(
     if evaluated is None:
         return []
     file = evaluated.file
-    if file.has_setup and not file.found:
+    if file.hides_calls:
         record_unread_declaration(path, "a call of setup()")
-    if file.lost or any(call.hidden for call in file.found):
+    if file.hides_arguments:
         record_unread_declaration(path, "an argument of setup()")
     owners: set[str] = set()
     main: list[list[Dependency]] = []
@@ -827,6 +837,19 @@ def discover_setup_py_dependencies(
         source = setup_py.relative_to(project_path).as_posix()
         deps.extend(_setup_py_deps(setup_py, source, project_path, support_files))
     return deps
+
+
+def declared_options(setup_py: Path) -> set[str]:
+    """Which of ``install_requires`` and ``extras_require`` a setup.py passes to setup().
+
+    Both when that is not known, which is a gap of its own.
+    """
+    evaluated = _evaluated(setup_py)
+    if evaluated is None or evaluated.file.hides_arguments or evaluated.file.hides_calls:
+        return {*_OPTIONS}
+    return {
+        option for option in _OPTIONS for call in evaluated.file.found if option in call.arguments
+    }
 
 
 def detect_project_license_setup_py(setup_py: Path) -> str:

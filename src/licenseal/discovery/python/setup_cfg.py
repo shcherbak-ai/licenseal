@@ -83,16 +83,22 @@ def _load_ini(setup_cfg: Path) -> configparser.ConfigParser | None:
     return config
 
 
+def _spellings(config: configparser.ConfigParser, name: str) -> list[str]:
+    """The options of ``[options]`` that are the one called ``name``, as the file writes them.
+
+    setuptools reads a dash in the name of an option as an underscore.
+    """
+    options = config.options("options") if config.has_section("options") else []
+    return [option for option in options if option.replace("-", "_") == name]
+
+
 def _option(config: configparser.ConfigParser, name: str) -> str:
     """The value of an option of ``[options]``, ``""`` when the file does not set it.
 
-    setuptools reads a dash in the name of an option as an underscore. Of two
-    spellings of one option, the last in the file counts.
+    Of two spellings of one option, the last in the file counts.
     """
-    if not config.has_section("options"):
-        return ""
-    written = [option for option in config.options("options") if option.replace("-", "_") == name]
-    return config.get("options", written[-1]) if written else ""
+    spellings = _spellings(config, name)
+    return config.get("options", spellings[-1]) if spellings else ""
 
 
 def _parse_setup_cfg(
@@ -186,6 +192,23 @@ def discover_setup_cfg_dependencies(
         source = setup_cfg.relative_to(project_path).as_posix()
         deps.extend(_parse_setup_cfg(setup_cfg, source, project_path, files))
     return deps
+
+
+def declared_options(setup_cfg: Path) -> set[str]:
+    """Which of ``install_requires`` and ``extras_require`` a setup.cfg holds.
+
+    Both when the file cannot be read, which is a gap of its own.
+    """
+    options = {"install_requires", "extras_require"}
+    config = _load_ini(setup_cfg)
+    if config is None:
+        return options
+    sections = {section.replace("-", "_") for section in config.sections()}
+    return {
+        option
+        for option in options
+        if _spellings(config, option) or f"options.{option}" in sections
+    }
 
 
 def detect_project_license_setup_cfg(setup_cfg: Path) -> str:
