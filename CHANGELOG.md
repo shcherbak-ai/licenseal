@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file. Each versio
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+
+- `pyyaml` 6.0.5 or newer is required (was 6.0.3). licenseal parses the `pnpm-lock.yaml` and the Yarn Berry `yarn.lock` of the scanned project with it, and installing licenseal with pip kept an older pyyaml already in the environment. Under 6.0.3, a lockfile of under a kilobyte whose merge keys expand exponentially stalled the scan, and an integer in base 60 of many places slowed it ([GHSA-q489-h3j7-j39m](https://github.com/advisories/GHSA-q489-h3j7-j39m)). 6.0.5 reads the first at once and refuses the second, which licenseal reports as a lockfile it could not parse.
+
 ## [1.0.4] - 2026-11-28
 
 ### Fixed
@@ -250,6 +256,7 @@ Documentation and package metadata only; CLI behavior is unchanged.
 
 - The aopalliance license URL now resolves to the permissive `LicenseRef-Public-Domain` sentinel instead of a bare `Public-Domain` string that no risk rule recognized, which routed a known public-domain artifact to manual review. The hyphenated `public-domain` publisher spelling normalizes the same way.
 
+[Unreleased]: https://github.com/shcherbak-ai/licenseal/compare/v1.0.4...HEAD
 [1.0.4]: https://github.com/shcherbak-ai/licenseal/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/shcherbak-ai/licenseal/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/shcherbak-ai/licenseal/compare/v1.0.1...v1.0.2

@@ -33,7 +33,11 @@ dependencies = [
     "httpx>=0.28",
     "packaging>=24.0",
     "semantic-version>=2.10",
-    "pyyaml>=6.0.3",
+    # pnpm-lock.yaml and a Berry yarn.lock of the scanned project are parsed
+    # with pyyaml, and pip leaves an installed pyyaml in place: the floor
+    # bounds merge keys that expand exponentially, on which an older release
+    # stalls, and the places of a base-60 integer (GHSA-q489-h3j7-j39m)
+    "pyyaml>=6.0.5",
     "defusedxml>=0.7.1",
     # httpx verifies registry certificates against certifi's bundle, and pip
     # leaves an installed certifi in place: the floor drops the root CAs whose
