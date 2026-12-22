@@ -245,17 +245,46 @@ def _proxy_url(proxy: str, source: str) -> httpx.URL:
 
     A proxy can hold a password, and what httpx says about a URL it cannot read
     can quote a part of one, so neither is in the message.
+
+    httpx takes a host that no name lookup does, one with an empty label or a
+    label of more than 63 characters. Python encodes the host with the ``idna``
+    codec to look it up, and the error it raises then is not one of a failed
+    request.
     """
     reason = "it is not a valid URL"
     try:
         url = httpx.URL(proxy if "://" in proxy else f"http://{proxy}")
-    except httpx.InvalidURL:
+        url.raw_host.decode("ascii").encode("idna")
+    except (httpx.InvalidURL, UnicodeError):
         url = httpx.URL()
     if url.raw_host and (url.port is None or 0 < url.port <= 65535):
         if url.scheme in ("http", "https"):
             return url
         reason = "only HTTP and HTTPS proxies are supported"
     raise click.ClickException(f"Cannot use the proxy from {source}: {reason}.")
+
+
+def _is_exempt(rule: str, no_proxy: str) -> bool:
+    """Whether ``no_proxy``, a ``NO_PROXY`` value, lists ``rule``, a ``host:port``.
+
+    Read as curl and Python's urllib read it: the entries are separated by
+    commas or spaces, a name covers itself and its subdomains, ``*`` covers
+    every host, and an entry with a port covers that port only. ``*.name``
+    covers the subdomains alone. Not ``urllib.request.proxy_bypass``, which on
+    Windows and macOS reads the system's exception list and looks each host up
+    in DNS to match it.
+    """
+    host, _, port = rule.rpartition(":")
+    for entry in no_proxy.lower().replace(",", " ").split():
+        name, _, only_port = entry.partition(":")
+        if only_port not in ("", port):
+            continue
+        if name == "*":
+            return True
+        name = name.strip(".")
+        if host.endswith(name[1:]) if name.startswith("*.") else f".{host}".endswith(f".{name}"):
+            return True
+    return False
 
 
 def _registry_client(command_name: str) -> httpx.Client:
@@ -274,18 +303,7 @@ def _registry_client(command_name: str) -> httpx.Client:
     """
     proxy, source = _proxy_setting()
     no_proxy = urllib.request.getproxies_environment().get("no", "")
-    hosts = [rule.rpartition(":")[0] for rule in _REGISTRY_HOSTS]
-    # NO_PROXY as curl reads it: a name covers itself and its subdomains, and
-    # ``*`` covers every host. Not ``urllib.request.proxy_bypass``, which on
-    # Windows and macOS reads the system's exception list and looks each host
-    # up in DNS to match it.
-    exempt = [name.strip().lstrip(".").lower() for name in no_proxy.split(",")]
-    bypassed = [
-        host
-        for host in hosts
-        if "*" in exempt
-        or any(host == name or host.endswith(f".{name}") for name in exempt if name)
-    ]
+    bypassed = [rule for rule in _REGISTRY_HOSTS if _is_exempt(rule, no_proxy)]
     try:
         direct = httpx.HTTPTransport()
     except OSError as exc:  # a file that is missing, or that holds no certificate
@@ -293,13 +311,13 @@ def _registry_client(command_name: str) -> httpx.Client:
             f"Failed to load the certificates of SSL_CERT_FILE or SSL_CERT_DIR: {exc}"
         ) from exc
     transport = direct
-    if proxy and len(bypassed) < len(hosts):
+    if proxy and len(bypassed) < len(_REGISTRY_HOSTS):
         transport = httpx.HTTPTransport(proxy=_proxy_url(proxy, source))
     return httpx.Client(
         timeout=_REQUEST_TIMEOUT_SECONDS,
         headers=_http_headers(command_name),
         transport=transport,
-        mounts={f"all://{host}": direct for host in bypassed},
+        mounts={f"all://{rule.rpartition(':')[0]}": direct for rule in bypassed},
         event_hooks={"request": [_refuse_unlisted_host]},
     )
 

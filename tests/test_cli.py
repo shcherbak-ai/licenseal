@@ -3714,12 +3714,44 @@ class TestRegistryProxy:
             assert _proxy_of(client, "crates.io") == "proxy.corp.example:3128"
             assert _proxy_of(client, "hex.pm") == "proxy.corp.example:3128"
 
-    def test_no_proxy_star_turns_the_proxy_off(self, monkeypatch):
+    @pytest.mark.parametrize("no_proxy", ["*", "*:443", "localhost, *"])
+    def test_no_proxy_star_turns_the_proxy_off(self, monkeypatch, no_proxy):
         monkeypatch.setenv("HTTPS_PROXY", "http://proxy.corp.example:3128")
-        monkeypatch.setenv("NO_PROXY", "*")
+        monkeypatch.setenv("NO_PROXY", no_proxy)
         with _registry_client("check") as client:
             assert _proxy_of(client, "pypi.org") is None
             assert _proxy_of(client, "hex.pm") is None
+
+    @pytest.mark.parametrize(
+        ("no_proxy", "direct"),
+        [
+            # An entry with a port exempts that port only: registries answer on 443.
+            ("hex.pm:443", {"hex.pm"}),
+            ("hex.pm:8443", set()),
+            ("*:8443", set()),
+            (".npmjs.org:443,hex.pm:80", {"registry.npmjs.org"}),
+            ("hex.pm:", {"hex.pm"}),
+            # Spaces separate entries as commas do.
+            ("hex.pm pypi.org", {"hex.pm", "pypi.org"}),
+            (" localhost\thex.pm , ,pypi.org:443 ", {"hex.pm", "pypi.org"}),
+            # A wildcard is for the subdomains, not for the name itself.
+            ("*.npmjs.org", {"registry.npmjs.org"}),
+            ("*.NPMjs.org:443", {"registry.npmjs.org"}),
+            ("*.hex.pm,*.pypi.org", set()),
+            ("*npmjs.org,reg*.npmjs.org", set()),
+            # The dot of a fully qualified name.
+            ("hex.pm.,npmjs.org.", {"hex.pm", "registry.npmjs.org"}),
+            # None of these names a registry host.
+            (".,:443,*.,::1,[::1]:443,10.0.0.0/8,https://hex.pm", set()),
+            ("", set()),
+        ],
+    )
+    def test_the_entries_of_no_proxy(self, monkeypatch, no_proxy, direct):
+        monkeypatch.setenv("HTTPS_PROXY", "http://proxy.corp.example:3128")
+        monkeypatch.setenv("NO_PROXY", no_proxy)
+        hosts = {"hex.pm", "pypi.org", "registry.npmjs.org", "crates.io"}
+        with _registry_client("check") as client:
+            assert {host for host in hosts if _proxy_of(client, host) is None} == direct
 
     @staticmethod
     def _set_system_proxy(monkeypatch, reader: str, proxy: str) -> None:
@@ -3789,6 +3821,11 @@ class TestRegistryProxy:
             ("http://user:s3cret@proxy.corp.example:0", "it is not a valid URL"),
             ("http://user:s3cret@:3128", "it is not a valid URL"),
             (" http://user:s3cret@proxy.corp.example:3128", "it is not a valid URL"),
+            # Hosts that httpx takes and that no name lookup does.
+            ("http://user:s3cret@proxy..corp.example:3128", "it is not a valid URL"),
+            ("https://user:s3cret@.proxy.example:3128", "it is not a valid URL"),
+            (f"user:s3cret@{'a' * 64}.example:3128", "it is not a valid URL"),
+            (f"http://user:s3cret@proxy.{'a' * 64}:3128", "it is not a valid URL"),
             ("http://", "it is not a valid URL"),
         ],
     )
@@ -3817,10 +3854,21 @@ class TestRegistryProxy:
         with _registry_client("check") as client:
             assert _proxy_of(client, "pypi.org") is None
 
-    def test_a_proxy_without_a_scheme_is_used_as_an_http_proxy(self, monkeypatch):
-        monkeypatch.setenv("HTTPS_PROXY", "proxy.corp.example:3128")
+    @pytest.mark.parametrize(
+        ("value", "used"),
+        [
+            ("proxy.corp.example:3128", "proxy.corp.example:3128"),
+            ("http://proxy.corp.example.:3128", "proxy.corp.example.:3128"),
+            (f"http://{'a' * 63}.example:3128", f"{'a' * 63}.example:3128"),
+            ("http://user:s3cret@[::1]:3128", "::1:3128"),
+            ("http://b\u00fccher.example:3128", "xn--bcher-kva.example:3128"),
+        ],
+        ids=["no-scheme", "final-dot", "longest-label", "ipv6", "international"],
+    )
+    def test_a_proxy_that_is_used(self, monkeypatch, value, used):
+        monkeypatch.setenv("HTTPS_PROXY", value)
         with _registry_client("check") as client:
-            assert _proxy_of(client, "pypi.org") == "proxy.corp.example:3128"
+            assert _proxy_of(client, "pypi.org") == used
 
     @pytest.mark.parametrize("content", [None, "not a certificate"])
     def test_a_certificate_file_that_cannot_be_loaded_is_an_error(

@@ -36,7 +36,7 @@ A Maven fallback host (`dl.google.com`, `repo.jenkins-ci.org`) must be run by a 
 
 ## Proxies
 
-Registry requests go through the proxy that `HTTPS_PROXY` names, or `ALL_PROXY` when `HTTPS_PROXY` is not set. Only HTTP and HTTPS proxies are supported: a SOCKS proxy is an error. On Windows and macOS, when neither variable is set, they go through the proxy in the system's settings; a proxy auto-configuration (PAC) script is not read, so where the system's proxy comes from one, set `HTTPS_PROXY`. A registry host that `NO_PROXY` lists is reached directly, and `NO_PROXY=*` turns the proxy off; the system's list of exceptions is not read. `HTTP_PROXY` is not used: every registry is reached over HTTPS.
+Registry requests go through the proxy that `HTTPS_PROXY` names, or `ALL_PROXY` when `HTTPS_PROXY` is not set. Only HTTP and HTTPS proxies are supported: a SOCKS proxy is an error. On Windows and macOS, when neither variable is set, they go through the proxy in the system's settings; a proxy auto-configuration (PAC) script is not read, so where the system's proxy comes from one, set `HTTPS_PROXY`. A registry host that `NO_PROXY` lists, by itself or by its domain (`npmjs.org`, `*.npmjs.org`), is reached directly, and `NO_PROXY=*` turns the proxy off; an entry with a port counts for that port only; the system's list of exceptions is not read. `HTTP_PROXY` is not used: every registry is reached over HTTPS.
 
 Through a proxy, the requests still name only the hosts above, and the allowlist checks the host each request names. The proxy sees only the requests listed under [What leaves the process](data-sent.md#what-a-request-carries).
 
