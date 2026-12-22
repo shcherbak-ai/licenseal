@@ -28,8 +28,9 @@ an analysis gap; what can be read of the file is still reported.
 A ``rebar.config.script`` is Erlang code that computes the configuration, with
 or without a ``rebar.config`` beside it. Its presence is an analysis gap. rebar3
 runs it before it writes ``rebar.lock``, so a ``rebar.lock`` beside it lists the
-dependencies it adds to the default profile, and the gap is then one of a scan
-with the dev dependencies only.
+dependencies it adds to the default profile. Those of the other profiles are in
+no lockfile, and some of them are production: the gap is then one of a scan with
+the dev dependencies only, unless the script mentions ``profiles``.
 """
 
 from __future__ import annotations
@@ -221,19 +222,39 @@ def _scripts(project_path: Path, exclude_paths: frozenset[Path]) -> list[tuple[P
     ]
 
 
+def _mentions_profiles(script: Path) -> bool | None:
+    """Whether an atom or a string of a script holds ``profiles``; ``None`` if it cannot be read."""
+    text = decode_text(script)
+    if text is None:
+        return None
+    terms = read_terms(text)
+    if not all(code.ended and code.paired for code in terms):
+        return None
+    return any(
+        token.kind in (Kind.SYMBOL, Kind.STRING) and "profiles" in token.text
+        for code in terms
+        for token in code.tokens
+    )
+
+
 def record_locked_scripts(
     project_path: Path, *, exclude_paths: frozenset[Path], include_dev: bool
 ) -> None:
     """Record what each script beside a ``rebar.lock`` can still hide, once the lockfiles are read.
 
-    That is the dependencies of its profiles, which concern a scan with the
-    dev dependencies, and any dependency when the lockfile was not read.
+    That is the dependencies of its profiles. They concern a scan with the dev
+    dependencies, and any scan when the script mentions profiles: only ``test``
+    and ``dev`` are development profiles. When the lockfile or the script could
+    not be read, it is any dependency.
     """
     unread = {lockfile.parent for lockfile in partly_read_files("rebar.lock")}
     for script, locked in _scripts(project_path, exclude_paths):
-        if script.parent in unread:
+        if not locked:
+            continue
+        mentions_profiles = _mentions_profiles(script)
+        if mentions_profiles is None or script.parent in unread:
             record_unread_declaration(script, _COMPUTED)
-        elif locked and include_dev:
+        elif mentions_profiles or include_dev:
             record_unread_declaration(
                 script, _COMPUTED, hidden="only the dependencies of its profiles"
             )

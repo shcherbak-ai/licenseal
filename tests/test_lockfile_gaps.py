@@ -1667,21 +1667,74 @@ class TestGapThatALockfileSettlesForProduction:
         """
 
     @staticmethod
-    def _script(tmp_path: Path, lock: str = _REBAR_LOCK, *, below: str = "") -> Path:
+    def _script(
+        tmp_path: Path,
+        lock: str = _REBAR_LOCK,
+        *,
+        below: str = "",
+        text: str = "[{deps, [ranch]} | CONFIG].\n",
+    ) -> Path:
         _write(tmp_path / "rebar.lock", lock)
-        return _write(tmp_path / below / "rebar.config.script", "[{deps, [ranch]} | CONFIG].\n")
+        return _write(tmp_path / below / "rebar.config.script", text)
 
     @staticmethod
     def _gemspec(tmp_path: Path, name: str = 's.name = "acme"') -> Path:
         body = f"{name}\ns.dependencies.concat SHARED\ns.add_dependency NAME\n"
         return _write(tmp_path / "acme.gemspec", f"Gem::Specification.new do |s|\n{body}end\n")
 
+    # Erlang code that is not a term, without a word of profiles in it.
+    _CODE = """\
+        %% Adds nothing to {profiles, []}.
+        Profiles = [$%, $", $[, <<"a">>],
+        Add = fun(Dep, Deps) when Dep =/= none -> [Dep | Deps]; (_, Deps) -> Deps end,
+        case os:getenv("CI") of
+            false -> CONFIG;
+            _ -> lists:keystore(deps, 1, CONFIG, {deps, Add(ranch, Profiles)})
+        end.
+        """
+
+    @pytest.mark.parametrize("text", ["[{deps, [ranch]} | CONFIG].\n", _CODE])
     @pytest.mark.parametrize("include_dev", [False, True])
-    def test_script_beside_a_rebar_lock(self, tmp_path: Path, include_dev):
-        script = self._script(tmp_path)
+    def test_script_beside_a_rebar_lock(self, tmp_path: Path, include_dev, text):
+        script = self._script(tmp_path, text=textwrap.dedent(text))
         rows, diags = _resolve(tmp_path, include_dev=include_dev)
         assert rows == TestRebarLock._PINNED
         assert _gaps(diags) == ({(script, self._PROFILES)} if include_dev else set())
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "[{profiles, [{prod, [{deps, [recon]}]}]} | CONFIG].",
+            "lists:keystore('profiles', 1, CONFIG, Extra).",
+            '[{list_to_atom("profiles"), Extra} | CONFIG].',
+            '[{binary_to_atom(<<"profiles">>), Extra} | CONFIG].',
+            '{ok, Extra} = file:consult("profiles.config"), CONFIG ++ Extra.',
+        ],
+        ids=["atom", "quoted-atom", "string", "binary", "in-a-string"],
+    )
+    @pytest.mark.parametrize("include_dev", [False, True])
+    def test_script_that_mentions_profiles(self, tmp_path: Path, include_dev, text):
+        # A release profile is production, and rebar.lock does not list it.
+        script = self._script(tmp_path, text=text)
+        rows, diags = _resolve(tmp_path, include_dev=include_dev)
+        assert rows == TestRebarLock._PINNED
+        assert _gaps(diags) == {(script, self._PROFILES)}
+
+    @pytest.mark.parametrize(
+        "text",
+        ["[{deps, [ranch]} | CONFIG", '[{deps, [{ranch, "1.8.0}]} | CONFIG].', "CONFIG)."],
+        ids=["open-bracket", "open-string", "closing-bracket"],
+    )
+    @pytest.mark.parametrize("include_dev", [False, True])
+    def test_script_that_is_not_valid_erlang(self, tmp_path: Path, include_dev, text):
+        script = self._script(tmp_path, text=text)
+        _, diags = _resolve(tmp_path, include_dev=include_dev)
+        assert _gaps(diags) == {(script, self._SCRIPT)}
+
+    def test_script_that_cannot_be_decoded(self, tmp_path: Path):
+        script = self._script(tmp_path, text="CONFIG.\0\n")
+        _, diags = _resolve(tmp_path, include_dev=False)
+        assert (script, self._SCRIPT) in _gaps(diags)
 
     @pytest.mark.parametrize("include_dev", [False, True])
     def test_script_beside_a_rebar_lock_that_is_not_read(self, tmp_path: Path, include_dev):
