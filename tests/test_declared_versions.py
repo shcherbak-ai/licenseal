@@ -768,7 +768,10 @@ def _mix_project(root: Path, app: str, dep: str) -> None:
 
 
 class TestOneStanzaPerReviewKey:
-    """Declarations of one package under two names are one row, under one review key."""
+    """Declarations of one package under two names are one row, under one review key.
+
+    One package at two versions is two rows, each with a key and a stanza of its own.
+    """
 
     @respx.mock
     def test_two_local_names_for_one_published_package(self, tmp_path):
@@ -817,8 +820,7 @@ class TestOneStanzaPerReviewKey:
 
     @respx.mock
     def test_two_versions_from_one_url(self, tmp_path):
-        # The archive changed between the two installs. The key of a package
-        # from a URL holds no version, and an entry without one is for both.
+        # The archive changed between the two installs.
         url = "https://files.example.org/shared.tgz"
         manifest = {"license": "MIT", "dependencies": {"shared": url}}
         for project, version in (("one", "1.0.0"), ("two", "1.1.0")):
@@ -838,12 +840,11 @@ class TestOneStanzaPerReviewKey:
         assert result.exit_code == 0, result.output
         review_file = tmp_path / REVIEW_FILE_NAME
         scaffold = review_file.read_text(encoding="utf-8")
-        assert scaffold.count("[[review]]") == 1
+        assert scaffold.count("[[review]]") == 2
+        assert scaffold.index('version = "1.0.0"\n') < scaffold.index('version = "1.1.0"\n')
 
-        assert 'version = "1.0.0"\n' in scaffold
-        reviewed = scaffold.replace('version = "1.0.0"\n', "")
         review_file.write_text(
-            reviewed.replace('license = ""', 'license = "MIT"'), encoding="utf-8", newline="\n"
+            scaffold.replace('license = ""', 'license = "MIT"'), encoding="utf-8", newline="\n"
         )
         result, data = _check_json(tmp_path)
         assert (result.exit_code, data["summary"]["reviewed"]) == (0, 2)

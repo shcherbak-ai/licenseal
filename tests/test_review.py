@@ -204,9 +204,8 @@ class TestReviewModuleEdgeCases:
                             "verdict": "unknown",
                             "resolved_version": "1.0.0",
                         },
-                        # missing name
+                        # no name
                         {
-                            "name": "",
                             "ecosystem": "python",
                             "verdict": "unknown",
                             "resolved_version": "1.0.0",
@@ -227,7 +226,7 @@ class TestReviewModuleEdgeCases:
         entries, unscaffoldable = flagged_entries_from_json_report(report_path)
         assert [e.name for e in entries] == ["mystery"]
         # ``noversion`` was flagged but had no resolved version → unscaffoldable.
-        # ``alien`` (invalid ecosystem) and the empty-name row are dropped entirely.
+        # ``alien`` (invalid ecosystem) and the row without a name are dropped entirely.
         assert unscaffoldable == ["python:noversion"]
 
     def test_flagged_entries_from_json_rejects_non_object_root(self, tmp_path):
@@ -244,7 +243,7 @@ class TestReviewModuleEdgeCases:
         with pytest.raises(click.ClickException, match="'dependencies' must be a list"):
             flagged_entries_from_json_report(bad)
 
-    def test_flagged_entries_from_json_report_coerces_non_string_verdict(self, tmp_path):
+    def test_flagged_entries_from_json_report_reads_a_non_string_verdict_as_unknown(self, tmp_path):
         # ``verdict`` is not validated beyond "not compatible"; whatever JSON
         # type a report carries must still render as one comment line.
         report_path = tmp_path / "r.json"
@@ -263,7 +262,7 @@ class TestReviewModuleEdgeCases:
             )
         )
         entries, _ = flagged_entries_from_json_report(report_path)
-        assert isinstance(entries[0].verdict, str)
+        assert entries[0].verdict == "unknown"
         _assert_one_blank_stanza_per_entry(render_review_template(entries), entries)
 
 

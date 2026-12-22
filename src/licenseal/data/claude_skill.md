@@ -140,7 +140,7 @@ A flagged dependency has `verdict` in `{"warning", "incompatible", "unknown"}`. 
 
 Choose the pattern below from verdict, risk, and project context: state the obligation, anchor it to the user's project context, then ask the targeted yes/no question. Every pattern ends in one of two outcomes:
 
-- **Reviewable**: record a decision for step 6, as `{(ecosystem, name, version) -> (license, note)}`, or `{(ecosystem, name, origin) -> (license, note)}` for a dependency with a non-empty `origin`. `license` is the scan's `license` for the dependency unless the pattern says otherwise, and never `UNKNOWN`: without a license the user confirmed, leave unreviewed. `note` is the user's reason.
+- **Reviewable**: record a decision for step 6, as `{(ecosystem, name, version) -> (license, note)}`, or `{(ecosystem, name, version, origin) -> (license, note)}` for a dependency with a non-empty `origin`. `license` is the scan's `license` for the dependency unless the pattern says otherwise, and never `UNKNOWN`: without a license the user confirmed, leave unreviewed. `note` is the user's reason.
 - **Leave unreviewed**: record nothing. The dependency stays flagged.
 
 If no pattern fits and the user gives no concrete reason, leave unreviewed.
@@ -241,7 +241,7 @@ When the user reports a license in one of those two patterns, write it as a valu
   - The dependency is installed from a git repository, a direct URL, or a path the scan does not read (outside the project, an archive such as a wheel or a JAR, a vendored or excluded directory), not from the registry. licenseal makes no registry request for it, and the registry package of the same name is a different package: do not look the name up on the registry, and expect `package_url` and `actionability.investigate_url` to be empty.
   - Ask: *"{name} comes from {origin}. Can you read the license at that source and tell me what it is?"*
   - The user names it → record it as a license the user reports (above). Unknown → leave unreviewed.
-  - The review is keyed on the `origin`, not on the version. When the `origin` of a git dependency ends in a branch or a tag rather than a commit, tell the user that the review keeps applying when that branch or tag moves, and that pinning a commit in the manifest or committing a lockfile makes the key immutable.
+  - The review is keyed on the `origin`, and on the version when the scan recorded one. When the `origin` of a git dependency ends in a branch or a tag rather than a commit, tell the user that the review keeps applying when that branch or tag moves, and that pinning a commit in the manifest or committing a lockfile makes the key immutable.
 
 - **UNKNOWN — source-available** (`SSPL-*`, `BUSL-*`, `Elastic-*`, `FSL-*`, `Parity-*`, `PolyForm-*`):
   - `context.competing` unknown for this dependency → ask first: *"{license} restricts use that competes with {vendor}. Does your product compete with their commercial offering?"*
@@ -281,7 +281,7 @@ Always pass `--from-report "$SCAN_FILE"`: the scaffold then covers exactly the r
   licenseal init-review-file --from-report "$SCAN_FILE"
   ```
 
-  This writes `licenseal.review.toml` with one `[[review]]` entry per flagged dependency that has a resolved version or an `origin`, each with `license = ""`. The entry of an off-registry dependency carries a `source` line holding its `origin`; that line is its key, and its `version` line is present only when the scan recorded a version.
+  This writes `licenseal.review.toml` with one `[[review]]` entry per flagged dependency that has a resolved version or an `origin`, each with `license = ""`. The entry of an off-registry dependency carries a `source` line holding its `origin`, and a `version` line only when the scan recorded a version; the two are its key.
 
 - **A review file already exists** (a re-audit, or the project committed one earlier) — extend it with `--merge`:
 
@@ -289,15 +289,15 @@ Always pass `--from-report "$SCAN_FILE"`: the scaffold then covers exactly the r
   licenseal init-review-file --from-report "$SCAN_FILE" --merge
   ```
 
-  Merge only appends. Every existing entry is preserved verbatim, and an empty entry is appended for each flagged dependency that has none under its key: `(ecosystem, name, version)`, or `(ecosystem, name, source)` for an entry with a `source` line. So a dependency whose version or source changed gets a new empty entry; its old filled entry was deleted in step 1. Never give two entries the same key: `check` rejects a duplicate.
+  Merge only appends. Every existing entry is preserved verbatim, and an empty entry is appended for each flagged dependency that has none under its key: `(ecosystem, name, version)`, or `(ecosystem, name, version, source)` for an entry with a `source` line, which applies to every version from that source when it has no `version` line. So a dependency whose version or source changed gets a new empty entry; its old filled entry was deleted in step 1. Never give two entries the same key: `check` rejects a duplicate.
 
   The command reports `Appended N review entr(y/ies)` or `No new flagged dependencies to add.` Without `--merge` it aborts with `licenseal.review.toml already exists`: re-run with the flag, and do **not** delete the file, which holds the existing audit trail.
 
-If the command prints a `Note: N flagged dependencies could not be scaffolded (no resolved version, ...) ...` line, give those names to the user: they point to a problem at the source (manifest typo, yanked release, registry miss, a declared version range that no published version satisfies) that no review entry settles. A second `Note:` with the reason `a lone surrogate in the name, version, or source, which a TOML file cannot hold` names dependencies no review entry can be written for (a manifest or lockfile holds an unpaired `\uD800`–`\uDFFF` escape); they stay flagged, so tell the user to correct that name at its source.
+If the command prints a `Note: N flagged dependencies could not be scaffolded (no resolved version, ...) ...` line, give those names to the user: they point to a problem at the source (manifest typo, yanked release, registry miss, a declared version range that no published version satisfies) that no review entry settles. A second `Note:` with the reason `a name, version, or source that is blank or holds a lone surrogate, which a review file cannot hold` names dependencies no review entry can be written for (a manifest or lockfile holds an empty name, or an unpaired `\uD800`–`\uDFFF` escape); they stay flagged, so tell the user to correct that name at its source.
 
 ### 6. Fill in the review file
 
-For each `[[review]]` entry with `license = ""` (on a `--merge` run, only the appended ones; leave entries filled in earlier audits untouched), look up its `(ecosystem, package, version)`, or `(ecosystem, package, source)` when it has a `source` line, in the decisions from step 4.
+For each `[[review]]` entry with `license = ""` (on a `--merge` run, only the appended ones; leave entries filled in earlier audits untouched), look up its `(ecosystem, package, version)`, with its `source` when it has that line, in the decisions from step 4.
 
 - **A reviewable decision**: set `license` and `note` from it.
 - **No decision**: leave `license = ""`. This is what "leave unreviewed" means throughout this skill: the entry stays in the file, the dependency stays flagged, and `check` prints a `Warning:` that names the incomplete entry.

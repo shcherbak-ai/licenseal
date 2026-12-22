@@ -85,7 +85,7 @@ from licenseal.review import (
     apply_reviewed_licenses,
     flagged_entries_from_json_report,
     flagged_entries_from_results,
-    info_review_key,
+    info_review_keys,
     load_review_file,
     merge_review_template,
     render_review_template,
@@ -1315,7 +1315,7 @@ def check(
             key
             for r in report.results
             if r.verdict != CompatibilityVerdict.COMPATIBLE
-            and (key := info_review_key(r.license_info))
+            for key in info_review_keys(r.license_info)
         }
         apply_reviewed_licenses(license_infos, contents, flagged_keys)
         # Re-classify only the overridden infos in place; the rest is unchanged.
@@ -1510,7 +1510,7 @@ def init_review_file(
             flagged, unscaffoldable = flagged_entries_from_results(report.results)
         _echo_read_diagnostics(_read_diagnostics_view(read_diags, project_path))
 
-    # A stanza TOML cannot hold would make the whole file unloadable: it is
+    # A stanza the file cannot hold would make all of it unloadable: it is
     # left out, here for a live scan and for a saved report alike.
     flagged, unwritable = writable_entries(flagged)
 
@@ -1712,9 +1712,9 @@ def install_skill(path: Path, force: bool) -> None:
 
 
 _NO_VERSION_REASON = "no resolved version, usually a manifest typo / yanked release / registry miss"
-_NOT_TOML_REASON = (
-    "a lone surrogate in the name, version, or source, which a TOML file cannot hold, "
-    "so no review can be recorded for it"
+_UNWRITABLE_REASON = (
+    "a name, version, or source that is blank or holds a lone surrogate, which a review file "
+    "cannot hold, so no review can be recorded for it"
 )
 
 
@@ -1728,14 +1728,14 @@ def _warn_unscaffoldable(unscaffoldable: list[str], unwritable: Sequence[str] = 
     resolved version cannot be reviewed away — usually a sign of a manifest
     typo, yanked release, or registry-side issue that warrants user attention.
 
-    ``unwritable``: a dep whose name, version, or source a TOML file cannot
+    ``unwritable``: a dep whose name, version, or source a review file cannot
     hold. Its stanza was left out so that the rest of the file loads.
 
     The names come from manifests and reports, so they are printed escaped,
     as the reports print them: a lone surrogate as ``\\uNNNN``, a control
     character as ``\\xNN``.
     """
-    for labels, reason in ((unscaffoldable, _NO_VERSION_REASON), (unwritable, _NOT_TOML_REASON)):
+    for labels, reason in ((unscaffoldable, _NO_VERSION_REASON), (unwritable, _UNWRITABLE_REASON)):
         if not labels:
             continue
         sample = ", ".join(sorted(_printable(label) for label in labels)[:5])

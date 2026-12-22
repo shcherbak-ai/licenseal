@@ -1,10 +1,11 @@
-"""``init-review-file`` and a dependency whose stanza a TOML file cannot hold.
+"""``init-review-file`` and a dependency whose stanza a review file cannot hold.
 
 A JSON manifest or report can carry a lone surrogate (an unpaired
 ``\\uD800``-``\\uDFFF`` escape) in a dependency's name, version, or source. A
-TOML string cannot: not as a character, and not as a ``\\uXXXX`` escape. Such
-a dependency gets no stanza and is named on stderr. Every other stanza is
-written, and the file loads.
+TOML string cannot: not as a character, and not as a ``\\uXXXX`` escape. It can
+also carry a blank one, which is no key for a review. Such a dependency gets
+no stanza and is named on stderr. Every other stanza is written, and the file
+loads.
 
 Manifests and reports are written as raw JSON text, so the escapes stay
 unpaired on disk exactly as a scan would meet them.
@@ -29,8 +30,8 @@ from licenseal.review import (
 from tests._helpers import _check_json, _mock_npm
 
 _REASON = (
-    "a lone surrogate in the name, version, or source, which a TOML file cannot hold, "
-    "so no review can be recorded for it"
+    "a name, version, or source that is blank or holds a lone surrogate, which a review file "
+    "cannot hold, so no review can be recorded for it"
 )
 _PLAIN_KEY = "off-registry npm:plain from git+https://github.com/team/plain"
 
@@ -90,10 +91,22 @@ class TestWritableEntries:
             self._entry("na\ud800me"),
             self._entry("version", version="1.0.0\udc00"),
             self._entry("source", origin="git+https://git.example.org/\udfff"),
+            self._entry(""),
+            self._entry(" \t"),
+            self._entry("blank-version", version=" "),
+            self._entry("blank-source", version="", origin="\n"),
         ]
         writable, unwritable = writable_entries([kept[0], *dropped, kept[1]])
         assert writable == kept
-        assert unwritable == ["npm:na\ud800me", "npm:version", "npm:source"]
+        assert unwritable == [
+            "npm:na\ud800me",
+            "npm:version",
+            "npm:source",
+            "npm:",
+            "npm: \t",
+            "npm:blank-version",
+            "npm:blank-source",
+        ]
 
     def test_surrogate_in_a_comment_field_does_not_cost_the_stanza(self):
         # The detected license, the raw license, and the verdict only reach
@@ -232,6 +245,22 @@ class TestFromReport:
         assert (
             _note(3, "python:by-source", "python:by-version", "python:na\\ud800me") in result.output
         )
+        assert load_review_file(tmp_path).incomplete == ["python:fine@1.0.0"]
+
+    def test_blank_rows_are_counted_and_the_file_loads(self, tmp_path):
+        report = _report(
+            tmp_path,
+            _report_row(""),
+            _report_row("  "),
+            _report_row("fine"),
+            _report_row("by-version", version=" "),
+            _report_row("by-source", origin=" "),
+        )
+        result = _init(tmp_path, "--from-report", str(report))
+        assert result.exit_code == 0
+        assert "Wrote licenseal.review.toml with 1 review entry." in result.output
+        noted = _note(4, "python:", "python:  ", "python:by-source", "python:by-version")
+        assert noted in result.output
         assert load_review_file(tmp_path).incomplete == ["python:fine@1.0.0"]
 
     def test_merge_from_report(self, tmp_path):

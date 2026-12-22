@@ -7,13 +7,15 @@ ecosystem+package@version triple, so reviews never apply across versions.
 A dependency that does not come from a registry (a git repository, a direct
 URL, a path that the scan does not read) is keyed on ecosystem, package, and
 its origin instead: the entry carries a ``source`` key holding the origin
-string. The two kinds of key never match each other's rows.
+string, and applies to one version from there when it names one, else to
+every version. The two kinds of key never match each other's rows.
 
 The package of a key is compared the way its ecosystem's registry compares
 names (:meth:`licenseal.models.Ecosystem.identity`): exactly for Go, Java,
 npm, and Ruby, without regard to case for .NET, PHP, Rust, Hex, and R, and
-PEP 503 normalized for Python. A Hex dependency is keyed on the package it
-is published as on hex.pm, not on the name ``mix.exs`` gives it.
+PEP 503 normalized for Python. Nothing else about a name is changed: one
+with a space at its end is another package. A Hex dependency is keyed on the
+package it is published as on hex.pm, not on the name ``mix.exs`` gives it.
 """
 
 from __future__ import annotations
@@ -71,9 +73,6 @@ class ReviewFileContents:
     licenses: dict[str, str] = field(default_factory=dict)
     notes: dict[str, str] = field(default_factory=dict)
     incomplete: list[str] = field(default_factory=list)
-    # The ``version`` of each ``source``-keyed entry that names one. Such an
-    # entry applies only to a row with that origin and that version.
-    versions: dict[str, str] = field(default_factory=dict)
 
     @property
     def all_keys(self) -> set[str]:
@@ -88,7 +87,7 @@ def canonical_name(ecosystem: Ecosystem | str, name: str) -> str:
     where the registry tells names apart by case, and folded where it does
     not (see :meth:`Ecosystem.identity`).
     """
-    return Ecosystem(ecosystem).identity(name.strip())
+    return Ecosystem(ecosystem).identity(name)
 
 
 def review_key(ecosystem: Ecosystem | str, name: str, version_text: str) -> str:
@@ -97,35 +96,52 @@ def review_key(ecosystem: Ecosystem | str, name: str, version_text: str) -> str:
     return f"{eco}:{canonical_name(ecosystem, name)}@{version_text.strip()}"
 
 
-def source_review_key(ecosystem: Ecosystem | str, name: str, source: str) -> str:
+def source_review_key(
+    ecosystem: Ecosystem | str, name: str, source: str, version_text: str = ""
+) -> str:
     """Build the review key for a dependency that does not come from a registry.
 
-    ``source`` is the dependency's origin string. The key starts with a word
-    no ecosystem is named, so it cannot equal a :func:`review_key` whatever
-    the package, version, and source hold: an entry without ``source`` never
-    matches an off-registry row, and an entry with one never matches a
-    registry row.
+    ``source`` is the dependency's origin string. Without ``version_text``
+    the key is that of every version from there.
+
+    The key starts with a word no ecosystem is named, so it cannot equal a
+    :func:`review_key` whatever the package, version, and source hold: an
+    entry without ``source`` never matches an off-registry row, and an entry
+    with one never matches a registry row.
     """
     eco = ecosystem.value if isinstance(ecosystem, Ecosystem) else ecosystem
-    return f"off-registry {eco}:{canonical_name(ecosystem, name)} from {source.strip()}"
+    version = f"@{version_text.strip()}" if version_text.strip() else ""
+    return f"off-registry {eco}:{canonical_name(ecosystem, name)}{version} from {source.strip()}"
 
 
-def info_review_key(info: LicenseInfo) -> str:
-    """Return the key a review entry needs to apply to ``info``.
+def _review_keys(
+    ecosystem: Ecosystem | str, name: str, version_text: str, origin: str
+) -> tuple[str, ...]:
+    """The keys a review entry can have to apply to one row, the most specific first.
 
-    Empty when no entry can: a registry package with no resolved version.
+    A registry row has one: its resolved version. Without a version it has
+    none, and no entry applies to it. An off-registry row has the key of its
+    version, when it has one, and the key of every version from its origin.
+    """
+    if not origin:
+        return (review_key(ecosystem, name, version_text),) if version_text else ()
+    every_version = source_review_key(ecosystem, name, origin)
+    own_version = source_review_key(ecosystem, name, origin, version_text)
+    return (every_version,) if own_version == every_version else (own_version, every_version)
 
-    The package of the key is the name the registry publishes it under. For
+
+def info_review_keys(info: LicenseInfo) -> tuple[str, ...]:
+    """The keys a review entry can have to apply to ``info``, the most specific first.
+
+    The package of a key is the name the registry publishes it under. For
     a Hex dependency that ``mix.exs`` renames, that is the hex.pm package,
     so an entry stops applying when the local name is pointed at another
     package.
     """
     dep = info.dependency
-    if dep.origin:
-        return source_review_key(dep.ecosystem, dep.effective_registry_name, dep.origin)
-    if not info.resolved_version:
-        return ""
-    return review_key(dep.ecosystem, dep.effective_registry_name, info.resolved_version)
+    return _review_keys(
+        dep.ecosystem, dep.effective_registry_name, info.resolved_version, dep.origin
+    )
 
 
 def _shown_keys(keys: Iterable[str]) -> str:
@@ -241,7 +257,6 @@ def load_review_file(project_path: Path) -> ReviewFileContents:
     licenses: dict[str, str] = {}
     notes: dict[str, str] = {}
     incomplete: list[str] = []
-    versions: dict[str, str] = {}
     seen: set[str] = set()
     for index, entry in enumerate(entries, start=1):
         if not isinstance(entry, dict):
@@ -291,15 +306,14 @@ def load_review_file(project_path: Path) -> ReviewFileContents:
             key = review_key(ecosystem, package, version_text)
             label = f"{ecosystem}:{package}@{version_text}"
         else:
-            key = source_review_key(ecosystem, package, source)
-            label = f"off-registry {ecosystem}:{package} from {source}"
+            key = source_review_key(ecosystem, package, source, version_text)
+            version = f"@{version_text}" if version_text else ""
+            label = f"off-registry {ecosystem}:{package}{version} from {source}"
         if key in seen:
             raise click.ClickException(
                 f"Invalid {REVIEW_FILE_NAME}: duplicate review entry for {_printable(label)}."
             )
         seen.add(key)
-        if source is not None and version_text.strip():
-            versions[key] = version_text.strip()
 
         if not license_value.strip():
             incomplete.append(key)
@@ -308,9 +322,7 @@ def load_review_file(project_path: Path) -> ReviewFileContents:
         if note.strip():
             notes[key] = note.strip()
 
-    return ReviewFileContents(
-        licenses=licenses, notes=notes, incomplete=incomplete, versions=versions
-    )
+    return ReviewFileContents(licenses=licenses, notes=notes, incomplete=incomplete)
 
 
 def apply_reviewed_licenses(
@@ -325,8 +337,9 @@ def apply_reviewed_licenses(
 
     A registry row matches the entry for its ecosystem, package, and resolved
     version. An off-registry row matches the ``source``-keyed entry for its
-    ecosystem, package, and origin; when that entry also names a ``version``,
-    the row's version must equal it.
+    ecosystem, package, origin, and version, or else the one that names no
+    version. The entry for the row's own version decides alone: while its
+    license is not filled in, the row stays flagged.
     """
     if not contents.licenses and not contents.notes:
         return
@@ -339,21 +352,20 @@ def apply_reviewed_licenses(
             + "."
         )
 
+    entry_keys = contents.all_keys
     matched: set[str] = set()
     ineligible: list[str] = []
     for info in license_infos:
-        key = info_review_key(info)
-        reviewed = contents.licenses.get(key)
-        if not reviewed:
+        keys = [key for key in info_review_keys(info) if key in entry_keys]
+        matched.update(keys)
+        if not keys or keys[0] not in contents.licenses:
             continue
-        if contents.versions.get(key, info.resolved_version) != info.resolved_version:
-            continue
+        key = keys[0]
         if key not in flagged_keys:
             ineligible.append(key)
             continue
-        info.reviewed_license_id = reviewed
+        info.reviewed_license_id = contents.licenses[key]
         info.review_note = contents.notes.get(key, "")
-        matched.add(key)
 
     if ineligible:
         raise click.ClickException(
@@ -432,17 +444,22 @@ def _one_per_review_key(entries: list[FlaggedEntry]) -> list[FlaggedEntry]:
     """Keep the first entry of each review key.
 
     A review file holds one stanza per key, and that stanza applies to every
-    row with the key. Two flagged rows can share one: the key of an
-    off-registry dependency holds no version.
+    row with the key. Two flagged rows can share one: two names that a
+    ``mix.exs`` gives the same hex.pm package.
     """
-    seen: set[str] = set()
-    unique: list[FlaggedEntry] = []
+    unique: dict[str, FlaggedEntry] = {}
     for entry in entries:
-        key = _entry_review_key(entry)
-        if key not in seen:
-            seen.add(key)
-            unique.append(entry)
-    return unique
+        unique.setdefault(_entry_review_keys(entry)[0], entry)
+    return list(unique.values())
+
+
+def _report_text(row: dict[str, Any], *fields: str) -> str:
+    """The first of ``fields`` that is a non-empty string in ``row``, or ``""``."""
+    for name in fields:
+        value = row.get(name)
+        if isinstance(value, str) and value:
+            return value
+    return ""
 
 
 def flagged_entries_from_json_report(
@@ -479,21 +496,17 @@ def flagged_entries_from_json_report(
     for raw in deps:
         if not isinstance(raw, dict):
             continue
-        verdict = raw.get("verdict", "")
+        verdict = _report_text(raw, "verdict")
         if verdict == CompatibilityVerdict.COMPATIBLE.value:
             continue
-        ecosystem = raw.get("ecosystem", "")
-        if not isinstance(ecosystem, str) or ecosystem not in _VALID_ECOSYSTEMS:
+        ecosystem = _report_text(raw, "ecosystem")
+        if ecosystem not in _VALID_ECOSYSTEMS:
             continue
-        name = raw.get("name", "")
-        if not isinstance(name, str) or not name:
+        name = raw.get("name")
+        if not isinstance(name, str):
             continue
-        version_text = raw.get("resolved_version", "")
-        if not isinstance(version_text, str):
-            version_text = ""
-        origin = raw.get("origin", "")
-        if not isinstance(origin, str):
-            origin = ""
+        version_text = _report_text(raw, "resolved_version")
+        origin = _report_text(raw, "origin")
         # A report holds one row per package, resolved version, and origin.
         # One that repeats a row, as a report written before that held can,
         # is read as if it did not.
@@ -503,21 +516,18 @@ def flagged_entries_from_json_report(
         seen_rows.add(row)
         # A package published under another name than the one the report
         # shows it by is keyed on the published name.
-        registry_name = raw.get("registry_name")
-        if isinstance(registry_name, str) and registry_name:
-            name = registry_name
+        name = _report_text(raw, "registry_name") or name
         if not version_text and not origin:
             unscaffoldable.append(f"{ecosystem}:{name}")
             continue
-        detected = raw.get("detected_license") or raw.get("license") or "UNKNOWN"
         entries.append(
             FlaggedEntry(
                 ecosystem=ecosystem,
                 name=name,
                 version=version_text,
-                detected_license=str(detected),
-                license_raw=str(raw.get("license_raw") or ""),
-                verdict=str(verdict or "unknown"),
+                detected_license=_report_text(raw, "detected_license", "license") or "UNKNOWN",
+                license_raw=_report_text(raw, "license_raw"),
+                verdict=verdict or "unknown",
                 origin=origin,
             )
         )
@@ -583,15 +593,18 @@ def writable_entries(entries: list[FlaggedEntry]) -> tuple[list[FlaggedEntry], l
     """Split ``entries`` into those a stanza can be written for and the rest.
 
     A stanza carries the entry's package, version, and source as TOML
-    strings. An entry with a value TOML cannot hold (:func:`toml_can_hold`)
-    gets no stanza, so that one such dependency does not leave the whole file
+    strings. An entry with a value TOML cannot hold (:func:`toml_can_hold`),
+    or with a blank one, which :func:`load_review_file` rejects, gets no
+    stanza, so that one such dependency does not leave the whole file
     unloadable. It is returned as ``"<ecosystem>:<name>"`` for the caller to
     report: no review can be recorded for it.
     """
     writable: list[FlaggedEntry] = []
     unwritable: list[str] = []
     for entry in entries:
-        if all(toml_can_hold(value) for value in (entry.name, entry.version, entry.origin)):
+        # An empty version or source is one the entry does not have.
+        written = [entry.name, *filter(None, (entry.version, entry.origin))]
+        if all(value.strip() and toml_can_hold(value) for value in written):
             writable.append(entry)
         else:
             unwritable.append(f"{entry.ecosystem}:{entry.name}")
@@ -642,11 +655,9 @@ def render_review_template(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _entry_review_key(entry: FlaggedEntry) -> str:
-    """The key the stanza scaffolded for ``entry`` loads under."""
-    if entry.origin:
-        return source_review_key(entry.ecosystem, entry.name, entry.origin)
-    return review_key(entry.ecosystem, entry.name, entry.version)
+def _entry_review_keys(entry: FlaggedEntry) -> tuple[str, ...]:
+    """The keys of the row ``entry`` is for. Its stanza loads under the first."""
+    return _review_keys(entry.ecosystem, entry.name, entry.version, entry.origin)
 
 
 def merge_review_template(
@@ -654,11 +665,11 @@ def merge_review_template(
     new_entries: list[FlaggedEntry],
     existing_keys: set[str],
 ) -> tuple[str, int]:
-    """Append flagged entries that aren't already present.
+    """Append flagged entries that no existing one applies to.
 
     Returns the merged text and the number of stanzas appended.
     """
-    pending = [e for e in new_entries if _entry_review_key(e) not in existing_keys]
+    pending = [e for e in new_entries if existing_keys.isdisjoint(_entry_review_keys(e))]
     if not pending:
         return existing_text, 0
     appended = render_review_template(pending, include_header=False)

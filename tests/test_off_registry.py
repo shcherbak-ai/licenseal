@@ -38,7 +38,7 @@ from licenseal.review import (
     FlaggedEntry,
     apply_reviewed_licenses,
     flagged_entries_from_json_report,
-    info_review_key,
+    info_review_keys,
     load_review_file,
     merge_review_template,
     render_review_template,
@@ -575,14 +575,17 @@ class TestSourceReviewKey:
             == f"off-registry dotnet:edge from {_ORIGIN}"
         )
 
-    def test_info_key_by_kind_of_row(self):
-        assert info_review_key(_info(origin=_ORIGIN)) == f"off-registry ruby:edge from {_ORIGIN}"
-        # The version is not part of an off-registry key.
-        assert info_review_key(_info(origin=_ORIGIN, version="")) == (
-            f"off-registry ruby:edge from {_ORIGIN}"
+    def test_info_keys_by_kind_of_row(self):
+        # An off-registry row has the key of its version, then the key of
+        # every version from its source.
+        every_version = f"off-registry ruby:edge from {_ORIGIN}"
+        assert info_review_keys(_info(origin=_ORIGIN)) == (
+            f"off-registry ruby:edge@1.0.0 from {_ORIGIN}",
+            every_version,
         )
-        assert info_review_key(_info()) == "ruby:edge@1.0.0"
-        assert info_review_key(_info(version="")) == ""
+        assert info_review_keys(_info(origin=_ORIGIN, version="")) == (every_version,)
+        assert info_review_keys(_info()) == ("ruby:edge@1.0.0",)
+        assert info_review_keys(_info(version="")) == ()
 
     def test_no_package_or_version_text_makes_a_registry_key_equal_a_source_key(self):
         # A registry key always starts with ``<ecosystem>:``; a source key
@@ -613,7 +616,6 @@ class TestLoadReviewFileWithSource:
         key = f"off-registry ruby:Edge from {_ORIGIN}"
         assert contents.licenses == {key: "MIT"}
         assert contents.notes == {key: "read LICENSE at that commit"}
-        assert contents.versions == {}
 
     def test_source_entry_can_also_name_a_version(self, tmp_path):
         _review_file(
@@ -628,9 +630,7 @@ class TestLoadReviewFileWithSource:
             """,
         )
         contents = load_review_file(tmp_path)
-        key = f"off-registry ruby:edge from {_ORIGIN}"
-        assert contents.incomplete == [key]
-        assert contents.versions == {key: "1.0.0"}
+        assert contents.incomplete == [f"off-registry ruby:edge@1.0.0 from {_ORIGIN}"]
 
     @pytest.mark.parametrize("source", ['""', '"   "', "7", "[]"])
     def test_source_must_be_a_non_empty_string(self, tmp_path, source):
@@ -677,23 +677,48 @@ class TestLoadReviewFileWithSource:
         with pytest.raises(click.ClickException, match="missing a string 'version'"):
             load_review_file(tmp_path)
 
-    def test_two_entries_for_one_source_are_a_duplicate(self, tmp_path):
+    @pytest.mark.parametrize("version", ["", "2.0"])
+    def test_two_entries_for_one_source_and_version_are_a_duplicate(self, tmp_path, version):
         stanza = f"""\
             [[review]]
             ecosystem = "ruby"
             package = "edge"
             source = "{_ORIGIN}"
-            license = "MIT"
+            {f'version = "{version}"' if version else ""}
             """
-        _review_file(tmp_path, stanza + stanza.replace('license = "MIT"', 'version = "2.0"'))
+        _review_file(tmp_path, stanza + 'license = "MIT"\n' + stanza)
         with pytest.raises(click.ClickException) as raised:
             load_review_file(tmp_path)
         # The entry is named as every other message about it names it.
-        label = source_review_key("ruby", "edge", _ORIGIN)
-        assert label == f"off-registry ruby:edge from {_ORIGIN}"
+        label = source_review_key("ruby", "edge", _ORIGIN, version)
+        shown = "edge@2.0" if version else "edge"
+        assert label == f"off-registry ruby:{shown} from {_ORIGIN}"
         assert raised.value.message == (
             f"Invalid {REVIEW_FILE_NAME}: duplicate review entry for {label}."
         )
+
+    def test_two_versions_of_one_source_are_two_entries(self, tmp_path):
+        stanza = f"""\
+            [[review]]
+            ecosystem = "ruby"
+            package = "edge"
+            source = "{_ORIGIN}"
+            """
+        _review_file(
+            tmp_path,
+            stanza
+            + 'license = "MIT"\n'
+            + stanza
+            + 'version = "1.0"\nlicense = "Apache-2.0"\n'
+            + stanza
+            + 'version = "2.0"\n',
+        )
+        contents = load_review_file(tmp_path)
+        assert contents.licenses == {
+            f"off-registry ruby:edge from {_ORIGIN}": "MIT",
+            f"off-registry ruby:edge@1.0 from {_ORIGIN}": "Apache-2.0",
+        }
+        assert contents.incomplete == [f"off-registry ruby:edge@2.0 from {_ORIGIN}"]
 
     def test_same_package_from_two_sources_and_from_the_registry(self, tmp_path):
         _review_file(
@@ -729,7 +754,8 @@ class TestApplyReviewsBySource:
     def _apply(self, tmp_path: Path, body: str, infos: list[LicenseInfo]) -> None:
         _review_file(tmp_path, body)
         contents = load_review_file(tmp_path)
-        apply_reviewed_licenses(infos, contents, {info_review_key(info) for info in infos})
+        flagged = {key for info in infos for key in info_review_keys(info)}
+        apply_reviewed_licenses(infos, contents, flagged)
 
     _BY_SOURCE = f"""\
         [[review]]
@@ -790,6 +816,31 @@ class TestApplyReviewsBySource:
             self._apply(tmp_path, body, [moved])
         assert not moved.reviewed
 
+    def test_entry_of_a_version_comes_before_the_entry_of_every_version(self, tmp_path):
+        own = (
+            self._BY_SOURCE.replace('license = "MIT"', 'license = "Apache-2.0"')
+            + '        version = "1.0.0"\n'
+        )
+        first, second = _info(origin=_ORIGIN), _info(origin=_ORIGIN, version="2.0.0")
+        self._apply(tmp_path, self._BY_SOURCE + own, [first, second])
+        assert first.reviewed_license_id == "Apache-2.0"
+        assert second.reviewed_license_id == "MIT"
+
+        # The entry of every version is not stale where each version has its own.
+        alone = _info(origin=_ORIGIN)
+        self._apply(tmp_path, self._BY_SOURCE + own, [alone])
+        assert alone.reviewed_license_id == "Apache-2.0"
+
+    def test_entry_of_a_version_that_is_not_filled_in_keeps_the_row_flagged(self, tmp_path):
+        own = (
+            self._BY_SOURCE.replace('license = "MIT"', 'license = ""')
+            + '        version = "1.0.0"\n'
+        )
+        first, second = _info(origin=_ORIGIN), _info(origin=_ORIGIN, version="2.0.0")
+        self._apply(tmp_path, self._BY_SOURCE + own, [first, second])
+        assert not first.reviewed
+        assert second.reviewed
+
 
 def _entry(**fields: str) -> FlaggedEntry:
     values = {
@@ -842,6 +893,21 @@ class TestScaffoldSourceEntries:
         assert contents.licenses == {}
         assert contents.incomplete == [source_review_key("ruby", "edge", origin)]
 
+    def test_merge_adds_the_version_that_no_entry_covers(self, tmp_path):
+        rows = [_entry(origin=_ORIGIN), _entry(origin=_ORIGIN, version="2.0.0")]
+        one_version = render_review_template(rows[:1])
+        _review_file(tmp_path, one_version)
+        merged, appended = merge_review_template(
+            one_version, rows, load_review_file(tmp_path).all_keys
+        )
+        assert appended == 1
+        assert merged.count('version = "2.0.0"') == 1
+
+        every_version = render_review_template([_entry(origin=_ORIGIN, version="")])
+        _review_file(tmp_path, every_version)
+        keys = load_review_file(tmp_path).all_keys
+        assert merge_review_template(every_version, rows, keys) == (every_version, 0)
+
     def test_merge_skips_a_source_entry_already_in_the_file(self, tmp_path):
         existing = render_review_template([_entry(origin=_ORIGIN)])
         _review_file(tmp_path, existing)
@@ -859,8 +925,8 @@ class TestScaffoldSourceEntries:
         _review_file(tmp_path, merged)
         assert sorted(load_review_file(tmp_path).incomplete) == sorted(
             [
-                f"off-registry ruby:edge from {_ORIGIN}",
-                "off-registry ruby:edge from git+https://example.org/edge.git@ffff999",
+                f"off-registry ruby:edge@1.0.0 from {_ORIGIN}",
+                "off-registry ruby:edge@1.0.0 from git+https://example.org/edge.git@ffff999",
                 "ruby:edge@1.0.0",
             ]
         )

@@ -734,7 +734,7 @@ class TestCheckCommand:
 
     def test_canonical_name_keeps_npm_names_as_written(self):
         assert canonical_name(Ecosystem.NPM, "React-DOM") == "React-DOM"
-        assert canonical_name(Ecosystem.NPM, " @scope/Pkg ") == "@scope/Pkg"
+        assert canonical_name(Ecosystem.NPM, " @scope/Pkg ") == " @scope/Pkg "
 
     def test_load_review_file_detects_pep503_duplicate(self, tmp_path):
         (tmp_path / "licenseal.review.toml").write_text(

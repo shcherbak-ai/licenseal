@@ -27,7 +27,7 @@ from tests._helpers import _check_json, _write
 _PYPI = "https://pypi.org/pypi"
 _FORK = "git+https://git.example.org/team/fork.git"
 _FORK_LOCKED = '{ git = "https://git.example.org/team/fork.git?rev=main#0123abcd" }'
-_FORK_KEY = f"off-registry python:fork from {_FORK}@0123abcd"
+_FORK_KEY = f"off-registry python:fork@1.2.0 from {_FORK}@0123abcd"
 
 
 def _release(name: str, version: str, license_text: str) -> respx.Route:
@@ -65,7 +65,11 @@ def _flagged_keys(data: dict) -> list[str]:
         if dep["verdict"] == "compatible":
             continue
         if dep["origin"]:
-            keys.append(source_review_key(dep["ecosystem"], dep["name"], dep["origin"]))
+            keys.append(
+                source_review_key(
+                    dep["ecosystem"], dep["name"], dep["origin"], dep["resolved_version"]
+                )
+            )
         else:
             keys.append(review_key(dep["ecosystem"], dep["name"], dep["resolved_version"]))
     return sorted(keys)
@@ -207,6 +211,78 @@ class TestLockedOrigin:
         assert _reviewed(data) == {"fork": True}
         (row,) = data["dependencies"]
         assert (row["origin"], row["resolved_version"]) == (f"{_FORK}@0123abcd", "1.2.0")
+
+
+class TestOneSourceAtTwoVersions:
+    """A source that two lockfiles hold at two versions: each version has its review."""
+
+    @staticmethod
+    def _project(tmp_path: Path, url: str) -> Path:
+        for name, version in (("a", "1.2.3"), ("b", "1.3.0")):
+            root = {"name": name, "dependencies": {"foo": url}}
+            _write(tmp_path / name / "package.json", json.dumps({**root, "license": "MIT"}))
+            locked = {"version": version, "resolved": url}
+            packages = {"": root, "node_modules/foo": locked}
+            _write(
+                tmp_path / name / "package-lock.json",
+                json.dumps({"lockfileVersion": 3, "packages": packages}),
+            )
+        return tmp_path
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "git+https://git.example.org/team/foo.git#0123abcd0123abcd0123abcd0123abcd0123abcd",
+            "https://example.org/foo.tgz",
+        ],
+    )
+    def test_each_version_is_scaffolded_and_reviewed(self, tmp_path, url):
+        project = self._project(tmp_path, url)
+        result = _init(project)
+        assert result.exit_code == 0
+        assert "Wrote licenseal.review.toml with 2 review entries." in result.output
+        source = url.replace("#", "@")
+        assert _scaffolded(project) == [
+            f"off-registry npm:foo@{version} from {source}" for version in ("1.2.3", "1.3.0")
+        ]
+
+        # One of the two reviewed: the other one still fails the check.
+        review = project / "licenseal.review.toml"
+        review.write_text(
+            review.read_text(encoding="utf-8").replace('license = ""', 'license = "MIT"', 1),
+            encoding="utf-8",
+        )
+        result, data = _check_json(project)
+        assert result.exit_code == 1
+        reviewed = {dep["resolved_version"]: dep["reviewed"] for dep in data["dependencies"]}
+        assert reviewed == {"1.2.3": True, "1.3.0": False}
+
+        _fill_in(project)
+        result, data = _check_json(project)
+        assert result.exit_code == 0
+        assert data["summary"]["reviewed"] == 2
+
+    def test_merge_adds_the_missing_version(self, tmp_path):
+        project = self._project(tmp_path, "https://example.org/foo.tgz")
+        stanza = (
+            '[[review]]\necosystem = "npm"\npackage = "foo"\n{}'
+            'source = "https://example.org/foo.tgz"\nlicense = "MIT"\n'
+        )
+        review = project / "licenseal.review.toml"
+        review.write_text(stanza.format('version = "1.2.3"\n'), encoding="utf-8")
+        result = _init(project, "--merge")
+        assert "Appended 1 review entry to licenseal.review.toml." in result.output
+        assert _scaffolded(project) == [
+            "off-registry npm:foo@1.3.0 from https://example.org/foo.tgz"
+        ]
+
+        # An entry without a version applies to both of them.
+        review.write_text(stanza.format(""), encoding="utf-8")
+        result = _init(project, "--merge")
+        assert "No new flagged dependencies to add." in result.output
+        result, data = _check_json(project)
+        assert result.exit_code == 0
+        assert data["summary"]["reviewed"] == 2
 
 
 class TestSameScanAsCheck:
