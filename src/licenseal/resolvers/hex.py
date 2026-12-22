@@ -225,7 +225,8 @@ def resolve_hex_license(
 
     One ``GET /api/packages/{name}`` yields the package-level license + links
     and the releases the declared requirement is resolved against
-    (:func:`_select_version`). A requirement that selects no release is
+    (:func:`_select_version`). A requirement that selects no release, and a
+    response that names no latest one for a dep without a requirement, is
     UNKNOWN with no version: the license is the package's, but no published
     version of it is the one declared. A pin of a package hex.pm does not have
     is UNKNOWN at the pinned version.
@@ -241,7 +242,7 @@ def resolve_hex_license(
         return _unknown(dep, _extract_pinned_version(dep.version_constraint) or "")
 
     resolved_version = _select_version(dep.version_constraint, data)
-    if not resolved_version and dep.version_constraint.strip():
+    if not resolved_version:
         return _unknown(dep)
 
     meta = data.get("meta")

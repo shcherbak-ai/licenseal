@@ -144,10 +144,11 @@ class TestPyPIFieldOfTheWrongType:
 
     @respx.mock
     @pytest.mark.parametrize("version", _NOT_A_STRING)
-    def test_version_that_is_not_a_string_is_dropped(self, client, version):
+    def test_version_that_is_not_a_string_names_no_release(self, client, version):
+        # A license without the release it is the license of says nothing.
         _json("https://pypi.org/pypi/pkg-a/json", {"info": {"version": version, "license": "MIT"}})
         result = _resolve_python(client)
-        assert result.license_id == "MIT"
+        assert (result.license_id, result.license_raw) == ("UNKNOWN", "")
         assert result.resolved_version == ""
 
     @respx.mock
@@ -170,9 +171,10 @@ class TestPyPIFieldOfTheWrongType:
         unpinned = resolve_python_license(_dep(Ecosystem.PYTHON), client)
         pinned = resolve_python_license(_dep(Ecosystem.PYTHON, version="==1.0.0"), client)
         children = fetch_python_dependencies("pkg-a", "1.0.0", client, parent_depth=0)
+        # Without a pin the response names no release at all.
         for result, version in ((unpinned, ""), (pinned, "1.0.0")):
             assert (result.license_id, result.resolved_version) == ("UNKNOWN", version)
-            assert result.from_registry is True
+            assert result.from_registry is bool(version)
         # No dependency list was read, with or without the cache in between.
         assert children == ([], False)
         cached = fetch_python_dependencies(
@@ -338,10 +340,11 @@ class TestNpmFieldOfTheWrongType:
 
     @respx.mock
     @pytest.mark.parametrize("version", _NOT_A_STRING)
-    def test_version_that_is_not_a_string_is_dropped(self, client, version):
+    def test_version_that_is_not_a_string_names_no_release(self, client, version):
+        # A license without the version it is the license of says nothing.
         _json("https://registry.npmjs.org/pkg-a/latest", {"version": version, "license": "MIT"})
         result = _resolve_npm(client)
-        assert result.license_id == "MIT"
+        assert (result.license_id, result.license_raw) == ("UNKNOWN", "")
         assert result.resolved_version == ""
 
     @respx.mock

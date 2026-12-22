@@ -185,9 +185,10 @@ def _resolve_version(
     (:func:`resolve_npm_spec`). The response that was read is returned beside
     the version for the caller to go on reading.
 
-    The version is ``""`` when there is none to report: the lookup failed,
-    the spec cannot be read, or no listed version satisfies it. The walker
-    and the license resolver both resolve through here.
+    The version is ``""`` when there is none to report: the lookup failed or
+    its answer names no version, the spec cannot be read, or no listed version
+    satisfies it. The walker and the license resolver both resolve through
+    here.
     """
     pinned = _extract_pinned_version(spec) or ""
     if pinned and "+" not in pinned:
@@ -246,8 +247,8 @@ def resolve_npm_license(
     data: dict | None = None
     if not spec:
         # No spec is the version ``latest`` names, which that response
-        # describes.
-        data = fetched
+        # describes. One that names none is no version's document.
+        data = fetched if version else None
     elif version:
         url = _version_url(name, version)
         data = fetcher(url, client)

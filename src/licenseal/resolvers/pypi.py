@@ -393,8 +393,9 @@ def _resolve_version(
     highest one that can be installed when the latest cannot. A response
     that lists no releases leaves the latest.
 
-    The version is ``""`` when there is none to report: the lookup failed,
-    the requirement cannot be read, or no listed release satisfies it. It is
+    The version is ``""`` when there is none to report: the lookup failed or
+    its answer names no release, the requirement cannot be read, or no listed
+    release satisfies it. It is
     never the latest release in place of one the range excludes. The walker
     and the license resolver both resolve through here.
     """
@@ -451,7 +452,7 @@ def resolve_python_license(
     stood_in_for = ""
     data: dict | None = None
     latest = object_field(project_data or {}, "info").get("version")
-    if not spec and version == (latest if isinstance(latest, str) else ""):
+    if version and not spec and version == latest:
         # No constraint is the latest release, which the project-level
         # response describes, unless that release cannot be installed.
         data = project_data

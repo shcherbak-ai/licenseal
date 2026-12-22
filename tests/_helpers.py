@@ -169,9 +169,11 @@ def _resolve(
     Returns the ``(name, version, group)`` rows and what was recorded on the
     read-diagnostics sink about the files themselves. No registry answers, so
     a direct dependency a lockfile does not pin comes back with its manifest
-    constraint. Its manifest is then also recorded as lacking a lockfile;
-    that diagnostic is left out here (``tests/test_lockless_estimates.py``
-    covers it), so a test sees only what it did to a file.
+    constraint. Its manifest is then also recorded as lacking a lockfile, and
+    for the dependencies the registry did not list. Those diagnostics are left
+    out here (``tests/test_lockless_estimates.py`` and
+    ``tests/test_unread_dependencies.py`` cover them), so a test sees only what
+    it did to a file.
     """
     with collect_read_diagnostics() as diags:
         direct, _ = discover_all_dependencies(project)
@@ -186,7 +188,11 @@ def _resolve(
                 pom_fetcher=_no_registry,
             )
     rows = {(d.name, d.version_constraint, d.group) for d in deps}
-    return rows, [diag for diag in diags if not diag.missing_lockfile]
+    return rows, [
+        diag
+        for diag in diags
+        if not diag.missing_lockfile and "could not be read from the registry" not in diag.reason
+    ]
 
 
 def _mock_pypi(name: str, license_str: str, version: str = "1.0.0") -> None:

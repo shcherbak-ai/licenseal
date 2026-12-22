@@ -304,7 +304,7 @@ def resolve_ruby_license(
         if not isinstance(latest, dict):
             return _unknown(dep)
         version = _select_version(name, dep.version_constraint, latest, client, text_fetcher)
-        if version is None:
+        if not version:
             return _unknown(dep)
         if not dep.version_constraint.strip():
             return _license_info(dep, latest, version)

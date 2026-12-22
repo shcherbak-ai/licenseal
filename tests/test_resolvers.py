@@ -6554,7 +6554,7 @@ class TestNpmRegistryLatestEndpoint:
 
     @respx.mock
     def test_no_version_field(self):
-        """No version field in /latest response — resolved_version should be empty."""
+        """No version field in /latest response: no version to report a license for."""
         respx.get("https://registry.npmjs.org/pkg2/latest").mock(
             return_value=httpx.Response(
                 200,
@@ -6564,7 +6564,7 @@ class TestNpmRegistryLatestEndpoint:
         dep = Dependency(name="pkg2", version_constraint="", ecosystem=Ecosystem.NPM)
         with httpx.Client() as client:
             li = resolve_npm_license(dep, client)
-        assert li.license_id == "MIT"
+        assert (li.license_id, li.license_raw) == ("UNKNOWN", "")
         assert li.resolved_version == ""
 
 

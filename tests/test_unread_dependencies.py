@@ -404,6 +404,71 @@ class TestAnswerThatIsNotTheDocumentAskedFor:
         assert _scan(tmp_path) == ({"parent": "==1.0.0"}, [])
 
 
+class TestDocumentThatNamesNoVersion:
+    """A dependency without a constraint takes the version the registry names. With none
+    named there is no release to report the license of, or to ask about."""
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("manifest", "text", "url", "body"),
+        [
+            (
+                "package.json",
+                '{"dependencies": {"parent": ""}}',
+                "https://registry.npmjs.org/parent/latest",
+                {"license": "MIT", "dependencies": {"child": "1.0.0"}},
+            ),
+            (
+                "package.json",
+                '{"dependencies": {"parent": ""}}',
+                "https://registry.npmjs.org/parent/latest",
+                {"version": 1, "license": "MIT"},
+            ),
+            (
+                "requirements.txt",
+                "parent\n",
+                "https://pypi.org/pypi/parent/json",
+                {"info": {"license": "MIT", "requires_dist": ["child"]}, "releases": {}},
+            ),
+            (
+                "requirements.txt",
+                "parent\n",
+                "https://pypi.org/pypi/parent/json",
+                {"info": {"version": "", "license": "MIT"}},
+            ),
+            (
+                "Gemfile",
+                'gem "parent"\n',
+                "https://rubygems.org/api/v1/gems/parent.json",
+                {"licenses": ["MIT"]},
+            ),
+            (
+                "rebar.config",
+                "{deps, [parent]}.\n",
+                "https://hex.pm/api/packages/parent",
+                {"meta": {"licenses": ["MIT"]}, "releases": []},
+            ),
+        ],
+    )
+    def test_no_version_no_license_and_a_gap(
+        self, tmp_path: Path, manifest: str, text: str, url: str, body: dict
+    ):
+        (tmp_path / manifest).write_text(text)
+        _json(url, body)
+        assert _scan(tmp_path) == ({"parent": ""}, [(manifest, _unread("parent"))])
+        _, data = _check_json(tmp_path, "--no-strict", "--no-require-lockfile")
+        [row] = data["dependencies"]
+        assert (row["resolved_version"], row["license"]) == ("", "UNKNOWN")
+
+    @respx.mock
+    def test_range_that_nothing_satisfies_is_the_control(self, tmp_path: Path):
+        # The registry said which versions there are: the row is UNKNOWN, and
+        # there is no package whose dependencies could be read.
+        _npm_manifest(tmp_path / "package.json", parent="^2.0.0")
+        _json("https://registry.npmjs.org/parent", {"versions": {"1.0.0": {}}})
+        assert _scan(tmp_path) == ({"parent": "^2.0.0"}, [])
+
+
 def _maven_node(name: str, version: str, relation: str) -> dict:
     return {
         "versionKey": {"system": "MAVEN", "name": name, "version": version},

@@ -1459,21 +1459,13 @@ class TestRenvLock:
     }
     _RLANG = {"Package": "rlang", "Version": "1.1.0", "Source": "Repository"}
     _ROWS = {("ggplot2", "==3.4.0", PROD), ("rlang", "==1.1.0", PROD)}
-    # Without a lockfile to read, CRAN is asked, which lists nothing here.
-    _UNREAD = (
-        "the dependencies of ggplot2 could not be read from the registry; "
-        "its transitive dependencies may be missing"
-    )
 
     @pytest.mark.parametrize("packages", [[], ["ggplot2"], "ggplot2", 3])
     def test_packages_of_the_wrong_type_is_a_gap(self, tmp_path: Path, packages):
         lock = self._project(tmp_path, packages)
         rows, diags = _resolve(tmp_path)
         assert rows == {("ggplot2", "", PROD)}
-        assert _gaps(diags) == {
-            (lock, _reason('"Packages"')),
-            (tmp_path / "DESCRIPTION", self._UNREAD),
-        }
+        assert _gaps(diags) == {(lock, _reason('"Packages"'))}
 
     @pytest.mark.parametrize(
         ("bad", "extra_rows"),
@@ -1529,10 +1521,7 @@ class TestRenvLock:
         lock.write_text(json.dumps(["ggplot2"]))
         rows, diags = _resolve(tmp_path)
         assert rows == {("ggplot2", "", PROD)}
-        assert _gaps(diags) == {
-            (lock, _reason("the top level")),
-            (tmp_path / "DESCRIPTION", self._UNREAD),
-        }
+        assert _gaps(diags) == {(lock, _reason("the top level"))}
 
 
 class TestCheckCommand:

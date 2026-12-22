@@ -2364,9 +2364,10 @@ def _walk_one_inner(
     for it, and it is a row as it stands.
 
     The last element of the result is False when the registry did not give
-    the node's whole dependency list. A node that is not expanded (it has an
-    origin, no version resolved for it, or it is at the depth cap) has
-    nothing to be incomplete.
+    the node's whole dependency list, or named no version of a dependency
+    without a constraint. Any other node that is not expanded (it has an
+    origin, no version satisfies its constraint, or it is at the depth cap)
+    has nothing to be incomplete.
     """
     if dep.origin:
         return (dep, "", [], True)
@@ -2374,7 +2375,8 @@ def _walk_one_inner(
         return _walk_one_in_cran_index(dep, max_depth, cran_index or {})
     resolved_version = _resolve_version(dep, ecosystem, client, fetcher, text_fetcher)
     if not resolved_version or dep.depth >= max_depth:
-        return (dep, resolved_version, [], True)
+        complete = bool(resolved_version or dep.version_constraint.strip())
+        return (dep, resolved_version, [], complete)
     if ecosystem == Ecosystem.PYTHON:
         # Pass the dep's own extras so its requires_dist's `extra ==`
         # markers evaluate against the correct context: e.g. when this dep
