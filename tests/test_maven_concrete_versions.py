@@ -146,6 +146,35 @@ class TestConcreteMavenVersion:
         assert (info.license_id, info.resolved_version) == ("UNKNOWN", "")
         assert respx.calls.call_count == 0
 
+    @pytest.mark.parametrize(
+        ("group", "version"),
+        [
+            ("${unknown}", "1.0"),
+            ("com.example", "${unknown}"),
+            # A property that grows with every pass of its expansion.
+            ("com.example", "${grows}"),
+        ],
+    )
+    @respx.mock
+    def test_parent_that_a_published_pom_does_not_name_is_not_requested(
+        self, group: str, version: str
+    ):
+        respx.get(f"{_CENTRAL}/com/example/lib/1.0/lib-1.0.pom").respond(
+            text=(
+                "<project><groupId>com.example</groupId><artifactId>lib</artifactId>"
+                f"<parent><groupId>{group}</groupId><artifactId>parent</artifactId>"
+                f"<version>{version}</version></parent>"
+                f"<properties><grows>{'${grows}' * 200}</grows></properties></project>"
+            )
+        )
+        own = respx.get(url__startswith="https://api.deps.dev/v3/").respond(404)
+        dep = Dependency("com.example:lib", "1.0", Ecosystem.JAVA)
+        with httpx.Client() as client:
+            info = resolve_maven_central_license(dep, client)
+        assert info.license_id == "UNKNOWN"
+        # The one lookup beside the POM is that of the artifact itself.
+        assert [str(call.request.url).count("lib") for call in own.calls] == [1]
+
 
 def _pom_file(tmp_path: Path, version: str) -> None:
     _write(

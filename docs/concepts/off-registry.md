@@ -22,7 +22,7 @@ A path dependency is the project's own code only when **the scan reads it**: the
 
 ## What is not read
 
-These declarations are not read: npm `overrides`, Yarn `resolutions`, and pnpm `overrides` in `package.json`; `[tool.uv]` `override-dependencies` and `constraint-dependencies`; a Maven `system` scope that a `<dependencyManagement>` entry supplies; Cargo's `.cargo/config.toml`. A package these redirect to another source is looked up on the registry under its name, unless a lockfile the scan reads records a git, URL, or path source for it (`--no-transitive` reads no lockfile).
+These declarations are not read: npm `overrides`, Yarn `resolutions`, and pnpm `overrides` in `package.json`; `[tool.uv]` `override-dependencies` and `constraint-dependencies`; a Maven `system` scope that the `<dependencyManagement>` of a published parent, a BOM, or a profile supplies; Cargo's `.cargo/config.toml`. A package these redirect to another source is looked up on the registry under its name, unless a lockfile the scan reads records a git, URL, or path source for it (`--no-transitive` reads no lockfile).
 
 ## Alternate registries
 

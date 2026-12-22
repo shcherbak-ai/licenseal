@@ -11,16 +11,14 @@ distinction matters only at discovery time:
 
 * **Gradle**: two manifest formats — Groovy ``build.gradle`` and Kotlin
   ``build.gradle.kts``. Both declare dependencies in a ``dependencies {…}``
-  block that is *code*, not data. We text-parse the static-string form
-  heuristically (manifest-only, like other lightweight scanners);
-  dynamic-version computations inside ``if``/``when``/variable
-  interpolation are not visible. Multi-
+  block that is *code*, not data. We read its tokens and never run it; what
+  only the running build knows is recorded as a gap. Multi-
   project Gradle builds use ``settings.gradle[.kts]`` ``include`` directives.
   Parsed by :mod:`.build_gradle`.
 
 * **Gradle lockfile**: ``gradle.lockfile`` is a real lockfile — line-based
   ``group:artifact:version=classpath1,classpath2``. When present, the
-  lockfile supersedes the heuristic manifest parse. Parsed by
+  lockfile supersedes the manifest parse. Parsed by
   :mod:`.gradle_lockfile`.
 
 No native Maven lockfile exists; Maven projects rely on registry / deps.dev

@@ -53,6 +53,7 @@ from licenseal.analysis.spdx import (
 )
 from licenseal.discovery.java.build_gradle import _BUILD_GRADLE_NAMES
 from licenseal.discovery.java.pom_xml import (
+    _MAX_PARENT_DEPTH,
     _expand_properties,
     _parse_pom,
     _PomData,
@@ -132,13 +133,6 @@ _VERSION_LIST_URLS: tuple[str, ...] = tuple(
     template.partition("{version}/")[0] + "maven-metadata.xml"
     for template in (_MAVEN_CENTRAL_POM_URL, *_FALLBACK_POM_REGISTRIES)
 )
-
-# Cap parent-chain traversal. Maven itself permits unbounded inheritance
-# but real-world chains rarely exceed 2-3 levels
-# (``app → org-parent → super-parent``). A small cap also bounds the
-# blast-radius of a maliciously-constructed circular parent reference
-# in a scan-target POM tree.
-_MAX_PARENT_DEPTH = 5
 
 
 def _license_string_from_pom(licenses: list[tuple[str, str]]) -> str:
@@ -390,7 +384,7 @@ def _walk_for_licenses(
         # before hitting Maven Central; an unresolved token would 404.
         props = _project_properties(current)
         parent_version = _expand_properties(parent_version, props)
-        if "${" in parent_version:
+        if "${" in parent_group + parent_artifact + parent_version:
             return []
         parent_pom = _fetch_pom(parent_group, parent_artifact, parent_version, client, fetcher)
         if parent_pom is None:

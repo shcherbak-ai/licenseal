@@ -18,10 +18,11 @@ from licenseal.discovery.java.gradle_lockfile import (
     parse_gradle_lockfile,
 )
 from licenseal.discovery.java.pom_xml import (
-    _discover_workspace_local_artifacts,
+    _discover_workspace_local_pom_paths,
     _expand_properties,
     _findall,
     _findtext,
+    _is_test_fixture_pom,
     _parse_pom,
     _project_properties,
     _scope_to_group,
@@ -344,6 +345,18 @@ class TestProjectProperties:
         assert props["project.artifactId"] == "art"
         assert props["project.version"] == "1.0"
         assert props["project.parent.version"] == "2.0"
+        assert props["project.parent.groupId"] == "com.parent"
+        # The older spellings of the same values.
+        assert props["pom.version"] == props["version"] == "1.0"
+        assert props["parent.artifactId"] == "parent"
+
+    def test_pom_without_a_parent_has_no_parent_properties(self):
+        pom = _parse_pom("<project><groupId>g</groupId></project>")
+        assert _project_properties(pom) == {
+            "project.groupId": "g",
+            "pom.groupId": "g",
+            "groupId": "g",
+        }
 
     def test_user_properties_override_defaults(self):
         # If user defines a property named "project.version", their value
@@ -414,6 +427,25 @@ class TestExpandProperties:
         result = _expand_properties("${foo}", props)
         # Result is one of the cycle members, not exploded into infinity.
         assert result in {"${foo}", "${bar}"}
+
+    @pytest.mark.parametrize(
+        "props",
+        [
+            {"a": "${a}" * 1000},
+            {"a": "${b}" * 100, "b": "${c}" * 100, "c": "${d}" * 100, "d": "${e}" * 100, "e": "x"},
+            {"a": "x" * 2000},
+        ],
+        ids=["refers-to-itself", "chain", "long"],
+    )
+    def test_value_that_grows_past_any_coordinate_stays_as_written(self, props):
+        assert _expand_properties("1.${a}", props) == "1.${a}"
+
+    def test_tokens_without_an_end(self):
+        # Read in time proportional to the length: a search for the end from
+        # each of them would run through the rest of the text.
+        value = "${a}" + "${" * 200_000
+        assert _expand_properties(value, {}) == value
+        assert _expand_properties("${a}${", {"a": "1"}) == "1${"
 
 
 class TestScopeToGroup:
@@ -1140,6 +1172,179 @@ class TestDiscoverPomXmlProfileDependencies:
         assert pom.profile_properties == {"a": "1"}
 
 
+class TestPomInheritance:
+    """What a POM takes from the parents that the scan reads."""
+
+    @staticmethod
+    def _scan(tmp_path, root, module, **others):
+        """Discover the dependencies of a ``root`` POM and an ``app`` module under it."""
+        for directory, body in {"": root, "app": module, **others}.items():
+            (tmp_path / directory).mkdir(exist_ok=True)
+            _write_pom(tmp_path / directory / "pom.xml", f"<project>{body}</project>")
+        with collect_read_diagnostics() as diagnostics:
+            deps, filtered = discover_pom_xml_dependencies(tmp_path)
+        gaps = [d.path.relative_to(tmp_path).as_posix() for d in diagnostics if d.is_gap]
+        return {(d.name, d.version_constraint): d for d in deps}, filtered, gaps
+
+    _ROOT = "<groupId>g</groupId><artifactId>root</artifactId><version>1</version>"
+    _APP = (
+        "<parent><groupId>g</groupId><artifactId>root</artifactId><version>1</version></parent>"
+        "<artifactId>app</artifactId>"
+    )
+
+    @staticmethod
+    def _dependencies(*entries):
+        listed = "".join(f"<dependency>{entry}</dependency>" for entry in entries)
+        return f"<dependencies>{listed}</dependencies>"
+
+    def _managed(self, *entries):
+        return f"<dependencyManagement>{self._dependencies(*entries)}</dependencyManagement>"
+
+    def test_properties_of_the_parent_in_every_coordinate(self, tmp_path):
+        rows, _, gaps = self._scan(
+            tmp_path,
+            f"{self._ROOT}<properties><binary>2.12</binary><group>org.example</group>"
+            "<lib.version>1.0</lib.version><own>root</own></properties>",
+            f"{self._APP}<properties><own>app</own></properties>"
+            + self._dependencies(
+                "<groupId>${group}</groupId><artifactId>stream_${binary}</artifactId>"
+                "<version>${lib.version}</version>",
+                "<groupId>org.example</groupId><artifactId>${own}</artifactId>",
+            ),
+        )
+        assert set(rows) == {("org.example:stream_2.12", "1.0"), ("org.example:app", "")}
+        assert gaps == []
+
+    def test_sibling_named_through_properties_is_a_module(self, tmp_path):
+        rows, filtered, gaps = self._scan(
+            tmp_path,
+            f"{self._ROOT}<properties><binary>2.12</binary></properties>",
+            self._APP
+            + self._dependencies(
+                "<groupId>${project.parent.groupId}</groupId><artifactId>core_2.12</artifactId>",
+                "<groupId>${project.groupId}</groupId><artifactId>core_${binary}</artifactId>",
+                "<groupId>g</groupId><artifactId>deep_2.12</artifactId>",
+            ),
+            core=self._APP.replace("app", "core_${binary}"),
+            # Its parent is found by an artifactId that holds a property too.
+            deep=self._APP.replace("root", "core_2.12").replace("app", "deep_${binary}"),
+        )
+        assert (rows, filtered, gaps) == ({}, 3, [])
+
+    @pytest.mark.parametrize(
+        "coordinates",
+        [
+            "<groupId>${unknown}</groupId><artifactId>lib</artifactId><version>1</version>",
+            "<groupId>org.example</groupId><artifactId>lib_${unknown}</artifactId>",
+        ],
+    )
+    def test_coordinate_that_cannot_be_expanded_is_a_gap(self, tmp_path, coordinates):
+        module = self._APP + self._dependencies(coordinates)
+        rows, _, gaps = self._scan(tmp_path, self._ROOT, module)
+        assert (rows, gaps) == ({}, ["app/pom.xml"])
+
+    def test_modules_are_named_down_to_the_depth_limit_of_a_parent_chain(self, tmp_path):
+        # Each module is found by a coordinate that its parent's property ends.
+        chain = {
+            f"m{level}": f"<parent><groupId>g</groupId><artifactId>m{level - 1}_1</artifactId>"
+            f"</parent><artifactId>m{level}_${{binary}}</artifactId>"
+            for level in range(1, 8)
+        }
+        root = "<groupId>g</groupId><artifactId>m0_1</artifactId>"
+        self._scan(tmp_path, f"{root}<properties><binary>1</binary></properties>", "", **chain)
+        found = _discover_workspace_local_pom_paths(tmp_path)
+        assert set(found) == {f"g:m{level}_1" for level in range(5)}
+
+    def test_version_too_long_to_be_one_is_a_gap_beside_the_row(self, tmp_path):
+        rows, _, gaps = self._scan(
+            tmp_path,
+            f"{self._ROOT}<properties><v>{'${v}' * 300}</v></properties>",
+            self._APP
+            + self._dependencies(
+                "<groupId>org.example</groupId><artifactId>lib</artifactId><version>${v}</version>"
+            ),
+        )
+        assert (list(rows), gaps) == ([("org.example:lib", "${v}")], ["app/pom.xml"])
+
+    def test_poms_that_are_each_other_s_parent(self, tmp_path):
+        root = self._APP.replace("root", "app").replace("app</artifactId>", "root</artifactId>")
+        module = self._APP + self._dependencies(
+            "<groupId>o</groupId><artifactId>l</artifactId><version>${v}</version>"
+        )
+        rows, _, _ = self._scan(tmp_path, root, module)
+        assert set(rows) == {("o:l", "${v}")}
+
+    _LIB = "<groupId>org.example</groupId><artifactId>lib</artifactId>"
+
+    @pytest.mark.parametrize(
+        ("in_root", "in_app", "declared", "group"),
+        [
+            # The scope of a <dependencyManagement> entry, here or in a parent.
+            ("<scope>test</scope>", None, "", DependencyGroup.DEV),
+            (None, "<scope>provided</scope>", "", DependencyGroup.DEV),
+            # The dependency's own scope, and the nearest entry, come first.
+            ("<scope>test</scope>", None, "<scope>compile</scope>", DependencyGroup.PROD),
+            ("<scope>test</scope>", "<version>1</version>", "", DependencyGroup.PROD),
+            # An entry for another file of the artifact is no entry for this one.
+            ("<type>test-jar</type><scope>test</scope>", None, "", DependencyGroup.PROD),
+            ("<classifier>tests</classifier><scope>test</scope>", None, "", DependencyGroup.PROD),
+            (
+                "<type>test-jar</type><scope>test</scope>",
+                None,
+                "<type>test-jar</type>",
+                DependencyGroup.DEV,
+            ),
+            # A property, defined in the parent, and one that nothing defines.
+            (None, None, "<scope>${lib.scope}</scope>", DependencyGroup.DEV),
+            ("<scope>${lib.scope}</scope>", None, "", DependencyGroup.DEV),
+            (None, None, "<scope>${unknown}</scope>", DependencyGroup.PROD),
+        ],
+    )
+    def test_scope_decides_the_group(self, tmp_path, in_root, in_app, declared, group):
+        rows, _, gaps = self._scan(
+            tmp_path,
+            f"{self._ROOT}<properties><lib.scope>test</lib.scope></properties>"
+            + ("" if in_root is None else self._managed(self._LIB + in_root)),
+            self._APP
+            + ("" if in_app is None else self._managed(self._LIB + in_app))
+            + self._dependencies(self._LIB + declared),
+        )
+        assert [dep.group for dep in rows.values()] == [group]
+        assert gaps == []
+
+    def test_scope_managed_by_a_profile_does_not_leave_production(self, tmp_path):
+        managed = self._managed(f"{self._LIB}<version>1</version><scope>test</scope>")
+        rows, _, _ = self._scan(
+            tmp_path,
+            f"{self._ROOT}<profiles><profile>{managed}</profile></profiles>",
+            self._APP + self._dependencies(self._LIB),
+        )
+        assert [dep.group for dep in rows.values()] == [DependencyGroup.PROD]
+
+    def test_managed_system_scope_is_a_local_jar(self, tmp_path):
+        rows, _, _ = self._scan(
+            tmp_path,
+            self._ROOT
+            + self._managed(
+                f"{self._LIB}<scope>system</scope><systemPath>${{basedir}}/lib.jar</systemPath>"
+            ),
+            self._APP + self._dependencies(self._LIB),
+        )
+        assert [(dep.origin, dep.group) for dep in rows.values()] == [
+            ("${basedir}/lib.jar", DependencyGroup.DEV)
+        ]
+
+    def test_profile_property_wins_over_an_inherited_one(self, tmp_path):
+        dependencies = self._dependencies(f"{self._LIB}<version>${{v}}</version>")
+        rows, _, _ = self._scan(
+            tmp_path,
+            f"{self._ROOT}<properties><v>1</v></properties>",
+            f"{self._APP}<profiles><profile><properties><v>2</v></properties>{dependencies}"
+            f"</profile></profiles>{dependencies}",
+        )
+        assert set(rows) == {("org.example:lib", "1"), ("org.example:lib", "2")}
+
+
 class TestDiscoverWorkspaceLocalArtifacts:
     def test_collects_all_in_tree_modules(self, tmp_path):
         _write_pom(
@@ -1155,7 +1360,7 @@ class TestDiscoverWorkspaceLocalArtifacts:
             "<groupId>g</groupId><artifactId>sub</artifactId><version>1</version>"
             "</project>",
         )
-        local = _discover_workspace_local_artifacts(tmp_path)
+        local = set(_discover_workspace_local_pom_paths(tmp_path))
         assert local == {"g:root", "g:sub"}
 
     def test_skips_pom_without_groupid_or_artifactid(self, tmp_path):
@@ -1163,7 +1368,7 @@ class TestDiscoverWorkspaceLocalArtifacts:
             tmp_path / "pom.xml",
             "<project></project>",  # incomplete
         )
-        local = _discover_workspace_local_artifacts(tmp_path)
+        local = set(_discover_workspace_local_pom_paths(tmp_path))
         assert local == set()
 
     def test_unreadable_pom_skipped(self, tmp_path, monkeypatch):
@@ -1176,7 +1381,7 @@ class TestDiscoverWorkspaceLocalArtifacts:
             raise OSError("simulated")
 
         monkeypatch.setattr(Path, "open", failing_open)
-        local = _discover_workspace_local_artifacts(tmp_path)
+        local = set(_discover_workspace_local_pom_paths(tmp_path))
         assert local == set()
 
 
@@ -1188,11 +1393,6 @@ class TestDiscoverWorkspaceLocalPomPathsTestFixtureFilter:
     surfaced this: a fixture POM with ``<artifactId>maven</artifactId>``
     collided with the real reactor root and the walk lost ~21 deps).
     """
-
-    from licenseal.discovery.java.pom_xml import (  # noqa: PLC0415
-        _discover_workspace_local_pom_paths,
-        _is_test_fixture_pom,
-    )
 
     def test_test_resources_fixture_excluded(self, tmp_path):
         _write_pom(
@@ -1209,13 +1409,19 @@ class TestDiscoverWorkspaceLocalPomPathsTestFixtureFilter:
             "<project><groupId>g</groupId><artifactId>real</artifactId>"
             "<version>1</version></project>",
         )
-        from licenseal.discovery.java.pom_xml import (  # noqa: PLC0415
-            _discover_workspace_local_pom_paths,
-        )
-
         result = _discover_workspace_local_pom_paths(tmp_path)
         assert "g:real" in result
         assert "src" not in result["g:real"].parts  # the real one, not the fixture
+
+    def test_place_of_the_scanned_directory_is_no_fixture(self, tmp_path):
+        # The scan of a directory under src/test reads its POMs as any other.
+        root = tmp_path / "src" / "test" / "project"
+        root.mkdir(parents=True)
+        _write_pom(
+            root / "pom.xml",
+            "<project><groupId>g</groupId><artifactId>real</artifactId></project>",
+        )
+        assert _discover_workspace_local_pom_paths(root) == {"g:real": root / "pom.xml"}
 
     def test_src_it_fixture_excluded(self, tmp_path):
         # Maven Invoker plugin convention: ``src/it/<test-name>/pom.xml``.
@@ -1231,28 +1437,16 @@ class TestDiscoverWorkspaceLocalPomPathsTestFixtureFilter:
             "<project><groupId>g</groupId><artifactId>fictional</artifactId>"
             "<version>1</version></project>",
         )
-        from licenseal.discovery.java.pom_xml import (  # noqa: PLC0415
-            _discover_workspace_local_pom_paths,
-        )
-
         result = _discover_workspace_local_pom_paths(tmp_path)
         assert "g:real" in result
         assert "g:fictional" not in result
 
     def test_helper_recognizes_test_fixture_paths(self):
-        from licenseal.discovery.java.pom_xml import (  # noqa: PLC0415
-            _is_test_fixture_pom,
-        )
-
         assert _is_test_fixture_pom(Path("foo/src/test/resources/p/pom.xml"))
         assert _is_test_fixture_pom(Path("foo/src/it/scenario/pom.xml"))
         assert _is_test_fixture_pom(Path("a/b/c/src/test/anything/pom.xml"))
 
     def test_helper_does_not_match_non_test_paths(self):
-        from licenseal.discovery.java.pom_xml import (  # noqa: PLC0415
-            _is_test_fixture_pom,
-        )
-
         assert not _is_test_fixture_pom(Path("foo/pom.xml"))
         assert not _is_test_fixture_pom(Path("foo/src/main/pom.xml"))
         # "test" as a non-src-immediate-child must not match — some
