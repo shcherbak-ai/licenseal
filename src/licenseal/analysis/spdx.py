@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from string import ascii_lowercase, ascii_uppercase
 from urllib.parse import urlsplit
 
-from licenseal.analysis.risk import KNOWN_SPDX_IDS
+from licenseal.analysis.risk import DEPRECATED_SPDX_IDS, KNOWN_SPDX_IDS, nests_too_deep
 
 # Longest license string that is normalized; a longer one is UNKNOWN and
 # goes to manual review. A registry field is bounded only by the
@@ -21,6 +22,8 @@ _MAX_LICENSE_LENGTH = 1000
 _MAX_EXPRESSION_LENGTH = 200
 
 _EXPRESSION_OPERATORS = frozenset({"OR", "AND", "WITH"})
+
+_ASCII_LOWERCASE = str.maketrans(ascii_uppercase, ascii_lowercase)
 
 # Whitespace directly inside a paren. It is not part of an expression:
 # ``( MIT OR ISC )`` is ``(MIT OR ISC)``.
@@ -852,6 +855,82 @@ def canonical_license_id(license_id: str) -> str:
     return current if current in KNOWN_SPDX_IDS else license_id
 
 
+# Every listed SPDX license ID by its lowercase form: SPDX matches license IDs
+# without regard to case. The current ones, the deprecated ones, and the bare
+# form of each ``-only`` ID.
+_LISTED_IDS_BY_LOWERCASE: dict[str, str] = {
+    license_id.lower(): license_id
+    for license_id in (
+        *KNOWN_SPDX_IDS,
+        *DEPRECATED_SPDX_IDS,
+        *(license_id.removesuffix("-only") for license_id in KNOWN_SPDX_IDS),
+    )
+}
+
+# A license abbreviation and a version, the way package metadata writes them
+# next to each other: ``GPL-3``, ``GPL-v3``, ``EPL v1``, ``LGPL version 2.1``,
+# ``GNU AGPL 3``. ``name`` holds no digit, so it ends where the version starts.
+_ABBREVIATION_AND_VERSION_RE = re.compile(
+    r"^(?P<name>[a-z][a-z\s._-]*)(?P<version>\d+(?:\.\d+)*)(?P<suffix>\+|-only|-or-later)?$",
+    re.IGNORECASE,
+)
+_VERSION_WORDS = ("version", "ver", "v")
+
+
+def _listed_license_id(text: str) -> str:
+    """The listed SPDX ID ``text`` spells in any case, as its current ID, or ``""``."""
+    listed = _LISTED_IDS_BY_LOWERCASE.get(text.rstrip("+").lower(), "")
+    return canonical_license_id(listed + "+" * text.endswith("+")) if listed else ""
+
+
+def is_listed_license(license_id: str) -> bool:
+    """True for a listed SPDX license ID, deprecated or with ``+`` included.
+
+    The public-domain sentinel counts as one. A copyleft family pattern gives
+    a risk class to an ID that is not listed (``GPL-4.0``, ``GPL-Custom``).
+    That class can make it a violation, but never a license the project can
+    take: the pair-level rules key on listed IDs, so none of them was checked.
+    """
+    return license_id == "LicenseRef-Public-Domain" or bool(_listed_license_id(license_id))
+
+
+def _abbreviated_license(text: str) -> str:
+    """The listed SPDX ID an abbreviation with a version stands for, or ``""``.
+
+    ``GPL-3`` is ``GPL-3.0-only`` and ``CDDL-1`` ``CDDL-1.0``. Accepted only
+    when the result is a listed ID, so no version is made up: ``GPL-4`` and
+    ``MPL-3`` stand for nothing.
+    """
+    match = _ABBREVIATION_AND_VERSION_RE.match(text)
+    if not match:
+        return ""
+    separators = " \t\r\n._-"
+    name = match["name"].lower().rstrip(separators)
+    for word in _VERSION_WORDS:
+        if name.endswith(word):
+            name = name.removesuffix(word).rstrip(separators)
+            break
+    name = name.removeprefix("gnu").lstrip(separators)
+    version = match["version"]
+    if "." not in version:
+        version += ".0"
+    return _listed_license_id(f"{name}-{version}{match['suffix'] or ''}")
+
+
+def _named_license(text: str) -> str:
+    """The license ``text`` is a name of, or ``""``.
+
+    The one place a license name is looked up, for a whole declared string
+    and for each operand of an expression alike: the alias table, a listed
+    SPDX ID in any case, and an abbreviation with a version. A name of a dual
+    license gives an expression, and a placeholder gives ``UNKNOWN``.
+    """
+    key = text.lower()
+    if key in _NORMALIZATION_MAP:
+        return _NORMALIZATION_MAP[key]
+    return _listed_license_id(text) or _abbreviated_license(text)
+
+
 def _url_host_is(host: str, domain: str) -> bool:
     """True when ``host`` is ``domain`` itself or a subdomain of it."""
     return host == domain or host.endswith("." + domain)
@@ -922,20 +1001,23 @@ def _looks_like_url(value: str) -> bool:
     return lower.startswith(("http://", "https://"))
 
 
-def _split_top_level(expr: str, sep: str) -> list[str]:
+def _split_top_level(expr: str, sep: str, *, ignore_case: bool = False) -> list[str]:
     """Split ``expr`` on ``sep`` at paren-depth 0 only.
 
     ``"A OR (B AND C) OR D"`` split on ``" OR "`` returns
     ``["A", "(B AND C)", "D"]`` — the inner ``OR``-less ``AND`` at
     depth 1 is not a split point. Used by the SPDX-operand
     canonicalizer below; the publisher's `OR`/`AND` placement carries
-    grouping that surface-level string split would clobber.
+    grouping that surface-level string split would clobber. ``sep`` is
+    lowercase when ``ignore_case`` is set.
     """
     parts: list[str] = []
     depth = 0
     start = 0
     i = 0
     sep_len = len(sep)
+    # Only the ASCII letters change, so the positions are those of ``expr``.
+    text = expr.translate(_ASCII_LOWERCASE) if ignore_case else expr
     while i <= len(expr) - sep_len:
         c = expr[i]
         if c == "(":
@@ -944,7 +1026,7 @@ def _split_top_level(expr: str, sep: str) -> list[str]:
         elif c == ")":
             depth -= 1
             i += 1
-        elif depth == 0 and expr[i : i + sep_len] == sep:
+        elif depth == 0 and text[i : i + sep_len] == sep:
             parts.append(expr[start:i].strip())
             i += sep_len
             start = i
@@ -1048,16 +1130,22 @@ def _canon(expr: str) -> str:
 def _canonical_leaf(leaf: str) -> str:
     """Canonical spelling of one expression leaf.
 
-    A leaf is a license ID, optionally followed by ``WITH`` and an
-    exception. A custom ``LicenseRef-*`` leaf becomes ``Proprietary``; a
-    deprecated GNU-family ID becomes its current ``-only`` / ``-or-later``
-    form, before ``WITH`` too. What follows ``WITH`` is kept as written: an
-    exception is recognized by its exact text, so it is never rewritten.
+    A leaf is a license name, optionally followed by ``WITH`` and an
+    exception. A custom ``LicenseRef-*`` leaf becomes ``Proprietary``; any
+    name :func:`_named_license` knows becomes the license it names, before
+    ``WITH`` too, so the risk classes and the pair rules, which key on
+    current SPDX IDs, see one spelling of each license. What follows ``WITH``
+    is kept as written: an exception is recognized by its exact text, so it
+    is never rewritten. A name of a dual license before ``WITH`` is left
+    alone, since nothing says which of the two the exception is for.
     """
     if _LICENSE_REF_RE.match(leaf):
         return "Proprietary"
-    license_id, with_keyword, exception = leaf.partition(" WITH ")
-    return canonical_license_id(license_id) + with_keyword + exception
+    name, with_keyword, exception = leaf.partition(" WITH ")
+    license_id = _named_license(name)
+    if not license_id or (with_keyword and " " in license_id):
+        return leaf
+    return license_id + with_keyword + exception
 
 
 def and_join_licenses(expressions: Iterable[str]) -> str:
@@ -1372,19 +1460,22 @@ def _normalize_license_inner(
     # the normalized string see the same form at any wrap depth.
     stripped = _strip_outer_parens(stripped)
 
+    if nests_too_deep(stripped):
+        return "UNKNOWN"
+
     # Check classifier map first (exact match)
     if stripped in _CLASSIFIER_MAP:
         return _CLASSIFIER_MAP[stripped]
 
-    # Direct alias lookup runs BEFORE slash-as-OR translation so license
-    # names containing a literal slash (``"University of Illinois/NCSA Open
-    # Source License"``) can match alias entries before the slash is
-    # rewritten as ``OR``. Cargo's legacy `MIT/Apache-2.0` form still works
-    # because it doesn't have an entry in the alias map and falls through
-    # to the slash branch below.
-    key = stripped.lower()
-    if key in _NORMALIZATION_MAP:
-        return _NORMALIZATION_MAP[key]
+    # The lookup of the whole string runs BEFORE slash-as-OR translation so
+    # license names containing a literal slash (``"University of
+    # Illinois/NCSA Open Source License"``) can match alias entries before the
+    # slash is rewritten as ``OR``. Cargo's legacy `MIT/Apache-2.0` form still
+    # works because it doesn't have an entry in the alias map and falls
+    # through to the slash branch below.
+    named = _named_license(stripped)
+    if named:
+        return named
 
     # The value as declared, and the lists read from it: the slash translation
     # below rewrites ``stripped``, and ``found`` is only there when asked for.
@@ -1470,35 +1561,15 @@ def _normalize_license_inner(
         if all(p != "UNKNOWN" for p in normalized_parts):
             return " OR ".join(normalized_parts)
 
-    # Lowercase ``and`` / ``or`` connectors: publisher prose often uses
-    # ``"MIT and ISC"`` or ``"BSD or MIT"`` instead of the SPDX-standard
-    # uppercase keywords. Split case-insensitively so each side normalizes.
-    # ``or`` splits first and an ``and`` join keeps each operand's grouping,
-    # so a string mixing the two reads with SPDX precedence, like the same
-    # string spelled with uppercase operators.
-    for connector, join in ((" or ", " OR ".join), (" and ", and_join_licenses)):
-        if connector in stripped.lower() and " AND " not in stripped and " OR " not in stripped:
-            lower = stripped.lower()
-            parts: list[str] = []
-            prev = 0
-            pos = 0
-            while True:
-                idx = lower.find(connector, pos)
-                if idx < 0:
-                    break
-                parts.append(stripped[prev:idx].strip())
-                prev = idx + len(connector)
-                pos = prev
-            parts.append(stripped[prev:].strip())
-            normalized_parts = [_normalize_part(p) for p in parts if p]
-            if len(normalized_parts) >= 2 and all(p != "UNKNOWN" for p in normalized_parts):
-                return join(normalized_parts)
-
     # If it looks like a valid SPDX ID already (contains uppercase, hyphens),
     # return as-is
     expression = _INNER_PAREN_SPACE_RE.sub("", stripped)
     if _looks_like_spdx(expression):
         return expression
+
+    connected = _connected_names(" ".join(expression.split()))
+    if connected:
+        return connected
 
     # A declared value that says the package is proprietary in a wording the
     # signals above leave out. Read last, in place of UNKNOWN alone, so a
@@ -1516,6 +1587,54 @@ def _normalize_license_inner(
         return "Proprietary"
 
     return "UNKNOWN"
+
+
+def _connected_names(text: str) -> str:
+    """Expression for license names of any wording joined by ``and`` / ``or``.
+
+    ``"MIT and ISC"``, ``"GPL v3 AND Apache License 2.0"``: publisher prose
+    where an expression has single tokens. Each operand is normalized as a
+    string of its own, the same way whatever the case of the connectors.
+    ``or`` splits first and an ``and`` join keeps each operand's grouping, so
+    a string mixing the two reads with SPDX precedence. A lone name before
+    ``WITH`` is normalized too.
+
+    Returns ``""`` when there is no connector or an operand names no license,
+    and for a string that mixes upper and lower case connectors: which of
+    them was meant to bind tighter is a guess.
+    """
+    upper = " OR " in text or " AND " in text
+    split_before = False
+    for connector, join in ((" or ", " OR ".join), (" and ", and_join_licenses)):
+        separator = connector.upper() if upper else connector
+        parts = _split_top_level(text, separator, ignore_case=not upper)
+        if len(parts) == 1:
+            continue
+        if split_before or (upper and any(map(_has_connector, parts))):
+            # Only a name that holds a connector itself (``BSD 3-Clause "New"
+            # or "Revised" License``) is still an operand here.
+            operands = [_named_license(part) or "UNKNOWN" for part in parts]
+        else:
+            operands = [_normalize_part(part) for part in parts]
+        if "UNKNOWN" not in operands:
+            return join(operands)
+        split_before = True
+    name, with_keyword, exception = text.partition(" WITH ")
+    if with_keyword and not split_before:
+        license_id = _named_license(name)
+        term = f"{license_id} WITH {exception}"
+        if license_id and _looks_like_spdx(term):
+            return term
+    return ""
+
+
+def _has_connector(text: str) -> bool:
+    """True when ``text`` holds a connector that is not an upper-case operator."""
+    return any(
+        len(_split_top_level(text, connector, ignore_case=True))
+        > len(_split_top_level(text, connector.upper()))
+        for connector in (" or ", " and ")
+    )
 
 
 def malformed_expression_conjunction(raw: str) -> str:
@@ -1553,9 +1672,7 @@ def malformed_expression_conjunction(raw: str) -> str:
         parts = _split_tokens(operand, frozenset({"WITH"}))
         ids = [token for part in parts for token in part]
         if any(len(part) > 1 for part in parts) or not all(
-            _OPERAND_TOKEN_RE.match(token)
-            and any(c.isupper() or c.isdigit() or c == "-" for c in token)
-            for token in ids
+            _OPERAND_TOKEN_RE.match(token) and _is_license_token(token) for token in ids
         ):
             # Two IDs with no operator between them, or a token that is not
             # an ID: prose, not an expression.
@@ -1677,8 +1794,8 @@ def _looks_like_spdx(value: str) -> bool:
     operators ``OR`` / ``AND`` / ``WITH``. These shape rules follow from
     that grammar:
 
-    * **Each non-operator token must be ID-shaped** — it must contain an
-      uppercase letter, digit, or hyphen. The hyphen/digit branch catches
+    * **Each non-operator token must be ID-shaped or a license name**
+      (:func:`_is_license_token`). The hyphen/digit branch catches
       all-lowercase SPDX IDs that SPDX defines this way
       (``zlib-acknowledgement``, ``cc-by-sa-4.0`` raw forms); without it an
       ``X OR Y`` compound where one side is such an ID would flunk even
@@ -1719,9 +1836,7 @@ def _looks_like_spdx(value: str) -> bool:
                 return False
             prev_was_leaf = False
             continue
-        # Likewise the SPDX `+` suffix: `GPL-2.0+` is judged on the ID.
-        leaf = bare.rstrip("+")
-        if not any(c.isupper() or c.isdigit() or c == "-" for c in leaf):
+        if not _is_license_token(bare):
             return False
         if prev_was_leaf or "(" in bare or ")" in bare:
             # Two ID leaves with no operator between them ⇒ prose. A paren
@@ -1733,6 +1848,19 @@ def _looks_like_spdx(value: str) -> bool:
         prev_was_leaf = True
     # The last token has to be a leaf: an operator there is dangling.
     return prev_was_leaf and depth == 0
+
+
+def _is_license_token(token: str) -> bool:
+    """True when one token of an expression can stand for a license.
+
+    Either it is shaped like an ID, with an uppercase letter, a digit, or a
+    hyphen in it, or it is a license name in lowercase (``mit``, ``gpl``).
+    Any other lowercase word is prose. The SPDX ``+`` suffix is set aside.
+    """
+    license_id = token.rstrip("+")
+    return any(c.isupper() or c.isdigit() or c == "-" for c in license_id) or bool(
+        license_id and _named_license(token)
+    )
 
 
 # --- R / CRAN license translation -------------------------------------------

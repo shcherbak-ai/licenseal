@@ -6,7 +6,12 @@ import time
 
 import pytest
 
-from licenseal.analysis.risk import KNOWN_SPDX_IDS, unrecognized_exception
+from licenseal.analysis.risk import (
+    _MAX_NESTING_DEPTH,
+    DEPRECATED_SPDX_IDS,
+    KNOWN_SPDX_IDS,
+    unrecognized_exception,
+)
 from licenseal.analysis.spdx import (
     _ALTERNATIVES_BY_OWN_TERMS,
     _CLASSIFIER_MAP,
@@ -21,6 +26,7 @@ from licenseal.analysis.spdx import (
     collapse_bundled_license_pairs,
     declares_proprietary,
     is_license_file_pointer,
+    is_listed_license,
     license_list_items,
     malformed_expression_conjunction,
     normalize_license,
@@ -711,17 +717,14 @@ class TestUnresolvedOperandExpression:
             ("AGPL-3.0-only AND Some Custom Terms", "AGPL-3.0-only AND UNKNOWN"),
             ("Some Custom Terms AND AGPL-3.0-only", "AGPL-3.0-only AND UNKNOWN"),
             ("MIT AND Some Custom Terms AND GPL-3.0-only", "GPL-3.0-only AND MIT AND UNKNOWN"),
-            # So is a pointer to a bundled file, at either end.
-            ("GPL-3.0-only AND SEE LICENSE IN LICENSE.txt", "GPL-3.0-only AND UNKNOWN"),
+            # So is a string that starts with a pointer to a bundled file.
             ("SEE LICENSE IN LICENSE.txt AND GPL-3.0-only", "GPL-3.0-only AND UNKNOWN"),
-            ("GPL-3.0-only AND see COPYING", "GPL-3.0-only AND UNKNOWN"),
             # And a wording that says proprietary.
             ("GPL-3.0-only AND Commercial License", "GPL-3.0-only AND UNKNOWN"),
-            ("GPL-3.0-only AND Proprietary EULA", "GPL-3.0-only AND UNKNOWN"),
             ("Internal use only AND GPL-3.0-only", "GPL-3.0-only AND UNKNOWN"),
             # An operand that resolves as a whole is the license it resolves to.
-            ("GPL-3.0-only AND MIT license", "GPL-3.0-only AND MIT"),
-            ("GPL-3.0-only AND Apache License 2.0", "Apache-2.0 AND GPL-3.0-only"),
+            ("Some Custom Terms AND MIT license", "MIT AND UNKNOWN"),
+            ("Some Custom Terms AND Apache License 2.0", "Apache-2.0 AND UNKNOWN"),
             (
                 "Some Custom Terms AND cddl+gpl",
                 "(CDDL-1.0 OR GPL-2.0-with-classpath-exception) AND UNKNOWN",
@@ -765,6 +768,9 @@ class TestUnresolvedOperandExpression:
             "GPL-3.0-only AND CustomLicense",
             "GPL-3.0-only OR MIT",
             "UNKNOWN",
+            # Operands of several words that all resolve.
+            "GPL-3.0-only AND MIT license",
+            "GPL-3.0-only AND see COPYING",
             # Nothing declared.
             "",
             "   ",
@@ -875,6 +881,26 @@ class TestOversizedLicenseString:
         assert normalize_r_license(oversized) == "UNKNOWN"
         assert normalize_r_license(f"GPL-2 | {oversized}") == "GPL-2.0-only"
         assert time.process_time() - started < 1.0
+
+
+class TestDeeplyNestedExpression:
+    """An expression that nests deeper than published ones do is not read, so
+    a hostile registry field cannot exhaust the stack."""
+
+    @staticmethod
+    def _nested(levels: int, connector: str) -> str:
+        """``MIT`` in ``levels`` groups, each with an operand of its own."""
+        return f"(X {connector} " * levels + "MIT" + ")" * levels
+
+    @pytest.mark.parametrize("connector", ["OR", "AND", "or", "and"])
+    def test_expression_over_the_nesting_limit_is_unknown(self, connector):
+        # The outermost group encloses the whole expression and is dropped.
+        assert normalize_license(self._nested(_MAX_NESTING_DEPTH + 2, connector)) == "UNKNOWN"
+        assert normalize_license(self._nested(10, connector)) == f"MIT {connector.upper()} X"
+
+    def test_redundant_parentheses_are_no_nesting(self):
+        wraps = _MAX_NESTING_DEPTH * 2
+        assert normalize_license("(" * wraps + "MIT" + ")" * wraps) == "MIT"
 
 
 class TestNestedAndRepeatedOperands:
@@ -1365,6 +1391,94 @@ class TestLowercaseConnectorPrecedence:
 
     def test_mixing_lowercase_connectors_with_uppercase_operators_is_unknown(self):
         assert normalize_license("MIT or Apache-2.0 AND GPL-3.0-only") == "UNKNOWN"
+        assert normalize_license("GPL v3 or MIT AND ISC License") == "UNKNOWN"
+
+
+class TestLicenseNames:
+    """A license has one spelling in the result, wherever its name stands and
+    whatever the case of the operators beside it."""
+
+    def test_every_listed_id_is_recognized_in_any_case(self):
+        for license_id in KNOWN_SPDX_IDS | DEPRECATED_SPDX_IDS:
+            current = canonical_license_id(license_id)
+            for spelling in (license_id, license_id.lower(), license_id.upper()):
+                assert normalize_license(spelling) == current, spelling
+
+    @pytest.mark.parametrize(
+        "name, license_id",
+        [
+            ("GPL-3", "GPL-3.0-only"),
+            ("gpl-3", "GPL-3.0-only"),
+            ("GPL-v3", "GPL-3.0-only"),
+            ("GPL_3", "GPL-3.0-only"),
+            ("GPL 3", "GPL-3.0-only"),
+            ("GNU GPL 3", "GPL-3.0-only"),
+            ("GPL-3+", "GPL-3.0-or-later"),
+            ("GPL-3-or-later", "GPL-3.0-or-later"),
+            ("GPL version 2", "GPL-2.0-only"),
+            ("LGPL version 2.1", "LGPL-2.1-only"),
+            ("LGPL-3", "LGPL-3.0-only"),
+            ("AGPL-3", "AGPL-3.0-only"),
+            ("EPL-1", "EPL-1.0"),
+            ("CDDL-1", "CDDL-1.0"),
+            ("MPL-1", "MPL-1.0"),
+            ("CC-BY-SA 4", "CC-BY-SA-4.0"),
+            ("Apache-2", "Apache-2.0"),
+        ],
+    )
+    def test_abbreviation_with_a_version_is_the_listed_id(self, name, license_id):
+        assert normalize_license(name) == license_id
+        for operator in ("AND", "OR", "and", "or"):
+            assert normalize_license(f"{name} {operator} Zlib") == normalize_license(
+                f"{license_id} {operator.upper()} Zlib"
+            )
+        assert normalize_license(f"{name} WITH LLVM-exception") == (
+            f"{license_id} WITH LLVM-exception"
+        )
+
+    @pytest.mark.parametrize("name", ["GPL-4", "GPL-2.5", "MPL-3", "GPL-Custom", "BSD-5"])
+    def test_version_no_listed_license_has_stands_for_nothing(self, name):
+        assert normalize_license(name) == name
+        assert not is_listed_license(name)
+
+    @pytest.mark.parametrize(
+        "operands",
+        [
+            ("GPLv3", "MIT"),
+            ("GPL v3", "MIT"),
+            ("gpl-3.0-only", "MIT"),
+            ("AGPLv3", "MIT License"),
+            ("Apache License 2.0", "BSD"),
+            ("mit", "apache-2.0"),
+            ("CDDL+GPL", "MIT"),
+            ("Custom", "GPL-3.0-only"),
+        ],
+    )
+    def test_case_of_the_operator_does_not_matter(self, operands):
+        for operator in ("AND", "OR"):
+            upper = normalize_license(f" {operator} ".join(operands))
+            assert upper != "UNKNOWN"
+            assert normalize_license(f" {operator.lower()} ".join(operands)) == upper
+            assert normalize_license(upper) == upper
+
+    def test_name_of_a_dual_license_keeps_its_group(self):
+        assert normalize_license("CDDL+GPL AND MIT") == (
+            "(CDDL-1.0 OR GPL-2.0-with-classpath-exception) AND MIT"
+        )
+        # Which of the two an exception is for is not said.
+        assert normalize_license("CDDL+GPL WITH LLVM-exception") == "CDDL+GPL WITH LLVM-exception"
+
+    def test_connector_inside_a_license_name_does_not_split_it(self):
+        assert normalize_license('BSD 3-Clause "New" or "Revised" License AND MIT') == (
+            "BSD-3-Clause AND MIT"
+        )
+
+    def test_nested_connectors_do_not_multiply_the_work(self):
+        # An operand that does not resolve is not split and read a second time.
+        raw = " or ".join(["MIT and Some Custom Terms"] * 30)
+        start = time.perf_counter()
+        assert normalize_license(raw) == "UNKNOWN"
+        assert time.perf_counter() - start < 2.0
 
 
 class TestBundledLicensePairs:

@@ -190,7 +190,7 @@ A direct dependency must resolve to one version in both modes: the registry walk
 - It is read only from manifests in the scanned directory itself (`discovery.detect_project_license`, in the order of `_PROJECT_LICENSE_MANIFESTS`); a manifest in a subdirectory never supplies it.
 - `cli._detect_project_license` prints the value and the file, and warns when the value is not a license the compatibility check recognises or when manifests in the scanned directory disagree.
 - When none is detected it defaults to `Proprietary` (permissive risk level: a proprietary project can use permissive dependencies but not copyleft), and the reports say that it is assumed (`AnalysisReport.project_license_assumption`).
-- A project license with a top-level `OR` is judged against the strictest of its arms, and an arm that does not classify counts as a `Proprietary` arm.
+- An `OR` in the project license, at any level, is judged against the strictest of its arms, and an arm that does not classify counts as a `Proprietary` arm.
 - A `Proprietary` license on a *dependency* is always flagged for manual review, whatever the project license: `compatibility._check_compat` short-circuits before the matrix, because custom commercial terms cannot be auto-classified.
 
 **PyPI license fallback.** When the per-version endpoint (`/pypi/{name}/{version}/json`) carries no license in `License-Expression`, the legacy `license` field, or the classifiers, `resolve_python_license` reads the release's PEP 658 `.metadata` sidecar (`fetch_pep658_metadata` in `resolvers/http.py`).

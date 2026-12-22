@@ -21,7 +21,7 @@ No option sets the project license. A project whose manifests are not in the lis
 
 ## A dual-licensed project
 
-With a top-level `OR` in the project's own license, a dependency has to be compatible with each arm, and an arm licenseal does not recognize is judged as `Proprietary`.
+Where the project's own license offers a choice (`OR`), a dependency has to be compatible with each arm, and an arm licenseal does not recognize is judged as `Proprietary`. When it recognizes none of the arms, the value is not a recognised license.
 
 ## One package of a monorepo
 

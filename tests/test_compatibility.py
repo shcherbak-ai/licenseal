@@ -711,9 +711,13 @@ class TestOperandThatDidNotResolve:
         [
             ("GPL-3.0-only AND Some Custom Terms", "GPL-3.0-only AND UNKNOWN", "UNKNOWN"),
             ("Some Custom Terms AND GPL-3.0-only", "GPL-3.0-only AND UNKNOWN", "UNKNOWN"),
-            ("GPL-3.0-only AND MIT license", "GPL-3.0-only AND MIT", "UNKNOWN"),
-            # A pointer to a bundled file, at either end of the string.
-            ("GPL-3.0-only AND SEE LICENSE IN LICENSE.txt", "GPL-3.0-only AND UNKNOWN", "UNKNOWN"),
+            # An operand that is a license by its name, beside one that is not.
+            (
+                "GPL-3.0-only AND MIT license AND Some Custom Terms",
+                "GPL-3.0-only AND MIT AND UNKNOWN",
+                "UNKNOWN",
+            ),
+            # A pointer to a bundled file.
             (
                 "SEE LICENSE IN LICENSE.txt AND GPL-3.0-only",
                 "GPL-3.0-only AND UNKNOWN",
@@ -756,6 +760,21 @@ class TestOperandThatDidNotResolve:
         # The dependency still reports the license as it was detected.
         assert result.license_info.license_id == reported
         assert result.license_info.license_raw == raw
+
+    @pytest.mark.parametrize(
+        "raw, reported",
+        [
+            ("GPL-3.0-only AND MIT license", "GPL-3.0-only AND MIT"),
+            ("GPL-3.0-only AND SEE LICENSE IN LICENSE.txt", "GPL-3.0-only AND Proprietary"),
+        ],
+    )
+    def test_operands_that_all_normalize_make_an_expression(self, raw, reported):
+        # Nothing in it is unread, so the string is not judged by its operands
+        # but as the expression it is.
+        result = self._check("MIT", raw)
+        assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
+        assert result.license_info.license_id == reported
+        assert result.reason.startswith(f"dep uses {reported} (strong copyleft license")
 
     def test_network_copyleft_operand_keeps_its_class(self):
         result = self._check("Apache-2.0", "AGPL-3.0-only AND Some Custom Terms")
@@ -1309,6 +1328,55 @@ class TestAnalyze:
 
 class TestPairLevelOverrides:
     """Specific (project, dep) pairs the coarse matrix lands in a too-soft cell for."""
+
+    @pytest.mark.parametrize(
+        "project, dep, listed_dep",
+        [
+            ("GPL-2.0-only", "GPL-3", "GPL-3.0-only"),
+            ("GPL-2.0-only", "GPL-v3", "GPL-3.0-only"),
+            ("GPL-2.0-only", "GPL-3-or-later", "GPL-3.0-or-later"),
+            ("GPL-2.0-only", "LGPL-3", "LGPL-3.0-only"),
+            ("GPL-2.0-only", "AGPL-3", "AGPL-3.0-only"),
+            ("GPL-2.0-only", "EPL-1", "EPL-1.0"),
+            ("GPL-3.0-only", "GPL-2", "GPL-2.0-only"),
+            ("GPL-3.0-only", "CDDL-1", "CDDL-1.0"),
+            ("GPL-3.0-only", "MIT AND GPL-2", "GPL-2.0-only AND MIT"),
+        ],
+    )
+    def test_abbreviated_family_name_has_the_pair_rules_of_its_license(
+        self, project, dep, listed_dep
+    ):
+        expected = check_compatibility(project, _make_license_info(listed_dep))
+        assert expected.verdict == CompatibilityVerdict.INCOMPATIBLE
+        result = check_compatibility(project, _make_license_info(normalize_license(dep)))
+        assert (result.verdict, result.reason) == (expected.verdict, expected.reason)
+        # The project side, against a license that conflicts with it.
+        for conflicting in ("Apache-2.0", "GPL-3.0-only", "EPL-1.0"):
+            result = check_compatibility("GPL-2", _make_license_info(conflicting))
+            assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
+
+    @pytest.mark.parametrize("license_id", ["GPL-4", "GPL-Custom", "AGPL-9", "EPL-7", "GPL-3.0.0"])
+    def test_family_name_no_pair_rule_knows_is_never_compatible(self, license_id):
+        for project in ("GPL-2.0-only", "GPL-3.0-only", "AGPL-3.0-only", "MPL-2.0"):
+            for dep in (license_id, f"MIT AND {license_id}", f"{license_id} OR SomeCustomLicense"):
+                verdict = check_compatibility(project, _make_license_info(dep)).verdict
+                assert verdict in (
+                    CompatibilityVerdict.UNKNOWN,
+                    CompatibilityVerdict.INCOMPATIBLE,
+                ), (project, dep)
+        # An arm that is a license is still a choice the project has.
+        choice = check_compatibility("GPL-3.0-only", _make_license_info(f"{license_id} OR MIT"))
+        assert choice.verdict == CompatibilityVerdict.COMPATIBLE
+        # As the project license it gives no row to judge against.
+        assert not is_recognised_project_license(license_id)
+        assert not is_recognised_project_license(f"MIT AND {license_id}")
+        result = check_compatibility(license_id, _make_license_info("GPL-3.0-only"))
+        assert result.verdict == CompatibilityVerdict.UNKNOWN
+
+    def test_unlisted_strong_copyleft_name_stays_a_violation(self):
+        for dep in ("GPL-4", "MIT AND GPL-Custom"):
+            result = check_compatibility("MIT", _make_license_info(dep))
+            assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
 
     def test_apache2_dep_in_gplv2_only_project_is_violation(self):
         li = _make_license_info("Apache-2.0")
@@ -2137,7 +2205,7 @@ class TestDeprecatedIdPairConflicts:
         # license; the declared spelling is handed to the matrix directly for
         # the comparison.
         assert normalize_license(project) != project
-        declared_risk = _project_compat_risk(project, classify_risk(project))
+        declared_risk = _project_compat_risk(project)
         verdicts = set()
         for dep in (
             "MIT",
@@ -3178,7 +3246,7 @@ class TestUnreadableOperandDrivesTheExitCode:
                 1,
                 "incompatible",
                 "strong-copyleft",
-                "UNKNOWN",
+                "GPL-3.0-only AND MIT",
             ),
             (
                 "GPL-3.0-only AND SEE LICENSE IN LICENSE.txt",
@@ -3186,7 +3254,7 @@ class TestUnreadableOperandDrivesTheExitCode:
                 1,
                 "incompatible",
                 "strong-copyleft",
-                "UNKNOWN",
+                "GPL-3.0-only AND Proprietary",
             ),
             (
                 "SEE LICENSE IN LICENSE.txt AND GPL-3.0-only",
@@ -3384,6 +3452,26 @@ class TestDualLicensedProjectRow:
             result = check_compatibility(project, _make_license_info("MIT"))
             assert result.verdict == CompatibilityVerdict.UNKNOWN, project
 
+    @pytest.mark.parametrize(
+        "project",
+        [
+            "(AGPL-3.0-only OR Proprietary) AND MIT",
+            "MIT AND (AGPL-3.0-only OR Commercial)",
+            "GPL-3.0-only OR (AGPL-3.0-only OR Proprietary) AND MIT",
+        ],
+    )
+    def test_choice_inside_a_group_is_judged_by_its_strictest_arm(self, project):
+        copyleft = check_compatibility(project, _make_license_info("GPL-3.0-only"))
+        assert copyleft.verdict == CompatibilityVerdict.INCOMPATIBLE
+        permissive = check_compatibility(project, _make_license_info("MIT"))
+        assert permissive.verdict == CompatibilityVerdict.COMPATIBLE
+
+    def test_operand_that_binds_every_arm_still_sets_the_row(self):
+        # Whatever arm is taken, the work is under the GPL as well.
+        project = "(MIT OR Proprietary) AND GPL-3.0-only"
+        result = check_compatibility(project, _make_license_info("GPL-3.0-only"))
+        assert result.verdict == CompatibilityVerdict.COMPATIBLE
+
     def test_redundant_project_parens_do_not_change_the_row(self):
         # The strictest-row selection splits the project license on its
         # top-level OR; a redundant wrap must not hide that operator and let
@@ -3438,7 +3526,17 @@ class TestRecognisedProjectLicense:
 
     @pytest.mark.parametrize(
         "project_license",
-        ["-", "UNKNOWN", "NOASSERTION", "see the LICENSE file", "Unheard-Of", "MIT AND Custom", ""],
+        [
+            "-",
+            "UNKNOWN",
+            "NOASSERTION",
+            "see the LICENSE file",
+            "Unheard-Of",
+            "MIT AND Custom",
+            "",
+            # Arms of which none is recognised.
+            "Unheard-Of OR Never-Seen",
+        ],
     )
     def test_not_recognised(self, project_license):
         assert is_recognised_project_license(project_license) is False

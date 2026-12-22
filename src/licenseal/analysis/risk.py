@@ -84,6 +84,25 @@ DEPRECATED_SPDX_IDS: frozenset[str] = frozenset(
 )
 
 
+# Deepest nesting of parentheses that is read. An expression nested deeper is
+# UNKNOWN: every reader of an expression calls itself once for each level, and
+# published expressions nest one or two levels.
+_MAX_NESTING_DEPTH = 50
+
+
+def nests_too_deep(expr: str) -> bool:
+    """True when the parentheses of ``expr`` nest deeper than ``_MAX_NESTING_DEPTH``."""
+    depth = 0
+    for ch in expr:
+        if ch == "(":
+            depth += 1
+            if depth > _MAX_NESTING_DEPTH:
+                return True
+        elif ch == ")":
+            depth -= 1
+    return False
+
+
 # Family patterns: tried in declaration order; first match wins. Each pattern
 # matches a *simple* SPDX ID (no spaces, parens, or `+`). The simple-ID
 # classifier strips a trailing `+` before matching, so `MPL-2.0+` → MPL-2.0.

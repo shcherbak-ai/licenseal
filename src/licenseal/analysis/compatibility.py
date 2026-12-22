@@ -15,6 +15,7 @@ from licenseal.analysis.risk import (
 )
 from licenseal.analysis.spdx import (
     canonical_license_id,
+    is_listed_license,
     malformed_expression_conjunction,
     normalize_license,
     unresolved_list_readings,
@@ -52,7 +53,7 @@ _SOURCE_AVAILABLE_PROJECT_PREFIXES: tuple[str, ...] = (
 )
 
 
-def _project_compat_risk(project_spdx: str, project_risk: RiskLevel) -> RiskLevel:
+def _project_compat_risk(project_spdx: str) -> RiskLevel:
     """Risk level to use for the project's compatibility-matrix lookup.
 
     A restrictive *project* license doesn't constrain what deps it can
@@ -66,45 +67,55 @@ def _project_compat_risk(project_spdx: str, project_risk: RiskLevel) -> RiskLeve
     * Source-available licenses (BUSL / SSPL / Elastic / FSL / …) — same
       rationale; without this every dep of such a project reads UNKNOWN.
 
-    A dual-licensed project (top-level ``OR``) distributes under *every* arm
-    it offers, so its deps must clear every arm: the matrix row is the
-    strictest-consumption row across arms — the one with the LOWEST severity,
-    since a PERMISSIVE row flags the most. Dep-side OR aggregation
+    Where the project offers a choice (``OR``, at any level), it distributes
+    under *every* arm, so its deps must clear every arm: the matrix row is
+    the strictest-consumption row across arms — the one with the LOWEST
+    severity, since a PERMISSIVE row flags the most. Dep-side OR aggregation
     (elect one arm, drop unknowns) is the wrong semantics here: it would drop
     a ``Proprietary`` / ``LicenseRef-*`` / unrecognized arm and let an
     ``AGPL-3.0-only OR Proprietary`` open-core project consume copyleft deps
-    that poison its commercial arm.
+    that poison its commercial arm. An arm licenseal does not recognize at
+    all (``Commercial``) is judged exactly as a ``Proprietary`` arm: the
+    project distributes under it too, and nothing says it can absorb
+    copyleft.
+
+    UNKNOWN is a project license that is not recognized: a name licenseal
+    does not know, or terms it cannot read beside another license under
+    ``AND``, or no recognized arm at all. A copyleft ID that is not a listed
+    license (``GPL-4.0``) is one too: it has a class by its name alone and no
+    pair rule knows it, so its row would pass dependencies nothing was
+    checked against.
     """
-    if project_spdx == "Proprietary":
-        return RiskLevel.PERMISSIVE
-    if project_risk == RiskLevel.UNKNOWN and project_spdx.startswith(
-        _SOURCE_AVAILABLE_PROJECT_PREFIXES
+    expr = _strip_outer_parens(project_spdx.strip())
+    if expr == "Proprietary" or (
+        expr.startswith(_SOURCE_AVAILABLE_PROJECT_PREFIXES)
+        and classify_risk(expr) == RiskLevel.UNKNOWN
     ):
         return RiskLevel.PERMISSIVE
-    or_parts = _split_top_level(project_spdx, " OR ")
+    or_parts = _split_top_level(expr, " OR ")
     if len(or_parts) > 1:
+        rows = [_project_compat_risk(arm) for arm in or_parts]
+        if all(row == RiskLevel.UNKNOWN for row in rows):
+            return RiskLevel.UNKNOWN
         return min(
-            (_project_arm_compat_risk(arm) for arm in or_parts),
-            key=lambda r: r.severity,
+            (RiskLevel.PERMISSIVE if row == RiskLevel.UNKNOWN else row for row in rows),
+            key=lambda row: row.severity,
         )
-    return project_risk
+    and_parts = _split_top_level(expr, " AND ")
+    if len(and_parts) > 1:
+        return _aggregate(
+            [
+                _project_compat_risk(part) if part.startswith("(") else _listed_risk(part)
+                for part in and_parts
+            ],
+            prefer_lower=False,
+        )
+    return _listed_risk(expr)
 
 
-def _project_arm_compat_risk(arm: str) -> RiskLevel:
-    """Matrix-row risk for one arm of a dual-licensed project expression.
-
-    An arm that classifies takes its own row. Every other arm maps to
-    PERMISSIVE, the row that flags the most: a ``Proprietary`` /
-    ``LicenseRef-*`` / source-available arm (the project's own restrictive
-    choice doesn't constrain consumption — but it does pin the strictest
-    row), and equally an arm licenseal does not recognize at all
-    (``Commercial``). The project distributes under that arm too, and
-    nothing says it can absorb copyleft, so it is judged exactly as a
-    ``Proprietary`` arm. Dropping it instead would let the recognized arm
-    alone pick the row.
-    """
-    risk = classify_risk(_strip_outer_parens(arm.strip()))
-    return RiskLevel.PERMISSIVE if risk == RiskLevel.UNKNOWN else risk
+def _listed_risk(leaf: str) -> RiskLevel:
+    """Risk class of one license, UNKNOWN when it is not a listed license."""
+    return classify_risk(leaf) if is_listed_license(split_exception(leaf)[0]) else RiskLevel.UNKNOWN
 
 
 # Compatibility matrix: (project_risk, dependency_risk) -> verdict
@@ -313,10 +324,11 @@ def _elect(project_risk: RiskLevel, project_leaf: str, dep_expr: str) -> _Outcom
     parser with bind/elect semantics:
 
     * **leaf** → its risk class, its pair override against ``project_leaf``,
-      and the leaf itself when it classifies UNKNOWN or carries a ``WITH``
-      exception the rules do not recognize. The second case matters for a
-      copyleft license, whose class stays known: the unread exception still
-      has to be reviewed wherever the license alone would pass.
+      and the leaf itself when it classifies UNKNOWN, carries a ``WITH``
+      exception the rules do not recognize, or is not a listed license. The
+      last two matter for a copyleft license, whose class stays known: the
+      unread exception, or the license no pair rule knows, still has to be
+      reviewed wherever its class alone would pass.
     * **AND** → every operand binds: the risk classes aggregate as in
       :func:`classify_risk`, the worst pair conflict stands, and the
       unresolved licenses add up.
@@ -345,7 +357,11 @@ def _elect(project_risk: RiskLevel, project_leaf: str, dep_expr: str) -> _Outcom
     parts = or_parts if is_or else _split_top_level(expr, " AND ")
     if len(parts) == 1:
         risk = classify_risk(expr)
-        unread = risk == RiskLevel.UNKNOWN or unrecognized_exception(expr)
+        unread = (
+            risk == RiskLevel.UNKNOWN
+            or unrecognized_exception(expr)
+            or not is_listed_license(split_exception(expr)[0])
+        )
         return _Outcome(risk, _pair_conflict(project_leaf, expr), [expr] if unread else [])
 
     arms = [_elect(project_risk, project_leaf, part) for part in parts]
@@ -464,7 +480,7 @@ def is_recognised_project_license(project_license: str) -> bool:
     dependency of a project judged against such a value comes out UNKNOWN.
     """
     project_spdx = normalize_license(project_license)
-    return _project_compat_risk(project_spdx, classify_risk(project_spdx)) != RiskLevel.UNKNOWN
+    return _project_compat_risk(project_spdx) != RiskLevel.UNKNOWN
 
 
 def check_compatibility(
@@ -473,7 +489,7 @@ def check_compatibility(
 ) -> CompatibilityResult:
     """Check a single dependency's license against the project license."""
     project_spdx = normalize_license(project_license_raw)
-    project_risk = _project_compat_risk(project_spdx, classify_risk(project_spdx))
+    project_risk = _project_compat_risk(project_spdx)
     return _check_compat(project_spdx, project_risk, license_info)
 
 
@@ -914,6 +930,6 @@ def analyze(project_license: str, license_infos: list[LicenseInfo]) -> AnalysisR
     correctly resolved it.
     """
     project_spdx = normalize_license(project_license)
-    project_risk = _project_compat_risk(project_spdx, classify_risk(project_spdx))
+    project_risk = _project_compat_risk(project_spdx)
     results = [_check_compat(project_spdx, project_risk, li) for li in license_infos]
     return AnalysisReport(project_license=project_spdx, results=results)

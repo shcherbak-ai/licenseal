@@ -77,7 +77,7 @@ class TestOperandThatIsNotALicense:
             ("MIT AND UNKNOWN", "UNKNOWN"),
             ("NOASSERTION", "NOASSERTION"),
             # An ID that only looks like a member of a license family.
-            ("GPL-3", "GPL-3"),
+            ("GPL-4", "GPL-4"),
             ("GPL-Custom", "GPL-Custom"),
             ("MIT-NonCommercial", "MIT-NonCommercial"),
             ("mit-license", "mit-license"),
@@ -172,6 +172,8 @@ class TestOperandThatIsALicense:
             # A spelling the normalizer maps to an ID.
             ("Apache 2.0", "Apache-2.0", "compatible"),
             ("mit", "MIT", "compatible"),
+            ("GPL-3", "GPL-3.0-only", "incompatible"),
+            ("mit AND apache-2.0", "Apache-2.0 AND MIT", "compatible"),
             ("Commercial License", "Proprietary", "unknown"),
             # Deprecated SPDX IDs: the GNU spellings read as their current
             # IDs, the others are kept and classify as before.
