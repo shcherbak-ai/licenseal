@@ -39,6 +39,7 @@ _NOT_A_LIST = "a dependency list that is not a literal"
 _NOT_A_NAME = "a dependency whose name is not a literal"
 _NOT_AN_ARGUMENT = "a dependency with an argument that is not a literal"
 _NOT_A_PROJECT = "a project configuration that is not a literal list"
+_NOT_IN_MAKEFILE = "a dependency list with names that are not in the file"
 _NOT_A_PROFILE = "a `profiles` entry that is not a name and a list of options"
 
 
@@ -535,6 +536,12 @@ class TestMixDependencyArguments:
         functions = '@twice "1.0"\n@twice "2.0"\n@version "1.0"'
         rows, gaps = _read_mix(tmp_path, _mix(f"[{entry}]", functions))
         assert (rows, gaps) == ([("a", "", "prod", origin)], {_gap(_NOT_AN_ARGUMENT)})
+
+    def test_long_value_is_not_repeated_for_every_entry_that_names_it(self, tmp_path):
+        url = f"https://example.org/{'a' * 2_000}.git"
+        deps = f'[{{:a, git: @url}}, {{:b, git: "{url}"}}]'
+        rows, _ = _read_mix(tmp_path, _mix(deps, f'@url "{url}"'))
+        assert [origin for *_, origin in rows] == [UNRECORDED, f"git+{url}"]
 
     def test_computed_argument_beside_a_source_is_no_gap(self, tmp_path):
         entry = '{:a, options, git: "https://example.org/a.git"}'
@@ -1176,7 +1183,8 @@ class TestDiscoverErlangMk:
         # ranch is git (off-registry) but still a prod dep; recon is REL_DEPS;
         # jsx is renamed to its hex package jsx_renamed.
         assert prod == {"cowlib", "ranch", "jsx_renamed", "recon"}
-        assert dev == {"meck", "proper", "rebar3"}
+        # The words of both branches of an $(if ...) count.
+        assert dev == {"ci.erlang.mk", "meck", "proper", "rebar3"}
         assert filtered == 1  # internal_sibling (a workspace app)
 
     def test_versions_sources_and_ecosystem(self):
@@ -1190,7 +1198,9 @@ class TestDiscoverErlangMk:
         assert by_name["ranch"].origin == "git+https://github.com/ninenines/ranch@1.8.1"
         assert by_name["ranch"].source == "Makefile"
         assert by_name["ranch"].version_constraint == ""
-        assert {d.name for d in deps if d.origin} == {"ranch"}
+        # A plugin of erlang.mk itself, which no dep_ line says the source of.
+        assert by_name["ci.erlang.mk"].origin == UNRECORDED
+        assert {d.name for d in deps if d.origin} == {"ranch", "ci.erlang.mk"}
         assert by_name["jsx_renamed"].version_constraint == "==3.1.0"
         assert by_name["recon"].version_constraint == ""  # hex-by-name (no dep_ line)
         assert by_name["meck"].version_constraint == ""
@@ -1204,8 +1214,8 @@ class TestDiscoverErlangMk:
         )
         names = {d.name for d in deps}
         assert "crypto" not in names and "ssl" not in names  # LOCAL_DEPS (OTP)
-        # $(if ...) / ci.erlang.mk Make-function tokens never become deps.
-        assert not any("." in n or "$" in n for n in names)
+        # The function and its condition are not names.
+        assert not any("$" in n or n in ("if", "CI") for n in names)
 
     def test_non_erlang_mk_makefile_ignored(self, tmp_path):
         (tmp_path / "Makefile").write_text("all:\n\tgcc -o x x.c\nDEPS = fake\n")
@@ -1227,6 +1237,147 @@ class TestDiscoverErlangMk:
         deps, filtered = discover_erlang_mk_dependencies(tmp_path)
         assert deps == []
         assert filtered == 0
+
+
+class TestErlangMkSpellings:
+    @staticmethod
+    def _read(root: Path, text: str) -> tuple[list[tuple[str, str, str, str]], set[str]]:
+        """The dependencies of a Makefile (name, constraint, group, origin) and its gaps."""
+        makefile = root / "Makefile"
+        makefile.write_bytes(f"PROJECT = app\n{text}\ninclude erlang.mk\n".encode())
+        with collect_read_diagnostics() as diagnostics:
+            deps, _ = discover_erlang_mk_dependencies(root)
+        assert all(d.is_gap and d.path == makefile for d in diagnostics)
+        rows = [(d.name, d.version_constraint, d.group.value, d.origin) for d in deps]
+        return rows, {d.reason for d in diagnostics}
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param(
+                "DEPS = a\nifneq ($(WITH_B),no)\n  DEPS += b\nendif", id="in-a-conditional"
+            ),
+            pytest.param("DEPS = a\nifdef B\n\tDEPS += b\nendif", id="after-a-tab"),
+            pytest.param("all:: app\n\t@echo DEPS = no\n\nDEPS = a b", id="after-a-rule"),
+            pytest.param(
+                "all: app\nifdef B\n\tDEPS = no\nendif\nDEPS = a b", id="command-in-a-conditional"
+            ),
+            pytest.param("export DEPS := a\noverride DEPS ::= b", id="modifiers"),
+            pytest.param("DEPS ?= a\nDEPS += b", id="operators"),
+            pytest.param("MORE = b\nDEPS = a $(MORE)", id="variable"),
+            pytest.param(
+                "DEPS = a ${MORE}\nMORE = $(B)\nB = b $(MORE)", id="variable-of-variables"
+            ),
+            pytest.param("DEPS := a\nDEPS := $(DEPS) b", id="own-value"),
+            pytest.param("DEPS = $(if $(CI),a,$(if $(B),b))", id="if"),
+            pytest.param("DEPS = a \\\n  b # \\\n  no", id="comment-over-a-continuation"),
+            pytest.param("# DEPS = no \\\nDEPS = no\nDEPS = a b", id="comment-with-a-continuation"),
+            pytest.param("DEPS = a \\\r\n b\r", id="carriage-returns"),
+            pytest.param("TITLE = x \\\\\nDEPS = a b", id="escaped-backslash"),
+        ],
+    )
+    def test_dependencies_are_found(self, tmp_path, text):
+        rows, gaps = self._read(tmp_path, text)
+        assert (_names(rows), gaps) == (["a", "b"], set())
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "a $(MORE)",
+            "a $(filter-out x,$(ALL))",
+            "a $(shell cat deps)",
+            "a $(PREFIX)_b",
+            "a $(if $(CI),$(MORE))",
+            "a $(DEPS_$(TARGET))",
+            "a $X",
+            "a $(MORE",
+            "a b,c",
+            "a (KNOWN)",
+        ],
+    )
+    def test_names_that_are_not_in_the_file_are_a_gap(self, tmp_path, value):
+        rows, gaps = self._read(tmp_path, f"KNOWN = no\nPREFIX = no\nDEPS = {value}")
+        assert (_names(rows), gaps) == (["a"], {_gap(_NOT_IN_MAKEFILE)})
+
+    def test_output_of_a_command_is_a_gap(self, tmp_path):
+        assert self._read(tmp_path, "DEPS != cat deps") == ([], {_gap(_NOT_IN_MAKEFILE)})
+
+    def test_fetch_line_in_a_conditional_keeps_the_package_off_the_registry(self, tmp_path):
+        text = "DEPS = a\nifndef UPSTREAM\n  dep_a = git https://example.org/a.git v1\nendif"
+        rows, _ = self._read(tmp_path, text)
+        assert rows == [("a", "", "prod", "git+https://example.org/a.git@v1")]
+
+    def test_every_fetch_line_counts(self, tmp_path):
+        text = (
+            "DEPS = a\nifdef FORK\ndep_a = git https://example.org/a.git v1\n"
+            "else\ndep_a = hex 1.0.0\nendif\ndep_a = hex 1.0.0"
+        )
+        rows, _ = self._read(tmp_path, text)
+        assert rows == [
+            ("a", "", "prod", "git+https://example.org/a.git@v1"),
+            ("a", "==1.0.0", "prod", ""),
+        ]
+
+    def test_name_that_no_application_has(self, tmp_path):
+        # erlang.mk's own plugins have such names. hex.pm has no package of
+        # one, and nothing is asked about it there.
+        text = "TEST_DEPS = ci.erlang.mk own.mk\ndep_own.mk = git https://example.org/own.mk main"
+        rows, _ = self._read(tmp_path, text)
+        assert rows == [
+            ("ci.erlang.mk", "", "dev", UNRECORDED),
+            ("own.mk", "", "dev", "git+https://example.org/own.mk@main"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("fetch", "row"),
+        [
+            ("hex $(A_VSN)", ("a", "==1.2.3", "prod", "")),
+            ("git $(BASE)/a.git $(A_VSN)", ("a", "", "prod", "git+https://x.org/a.git@1.2.3")),
+            ("git https://x.org/a.git $(NO)", ("a", "", "prod", "git+https://x.org/a.git")),
+            ("git $(NO)/a.git v1", ("a", "", "prod", UNRECORDED)),
+            ("git ${TWICE}/a.git v1", ("a", "", "prod", UNRECORDED)),
+            ("git $(LONG)/a.git v1", ("a", "", "prod", UNRECORDED)),
+            ("cp $(NO)/a", ("a", "", "prod", UNRECORDED)),
+            ("$(NO) https://x.org/a.git", ("a", "", "prod", UNRECORDED)),
+        ],
+    )
+    def test_variables_in_a_fetch_line(self, tmp_path, fetch, row):
+        variables = (
+            "A_VSN = 1.2.3\nBASE = https://x.org\nTWICE = x\nTWICE = y\n"
+            f"LONG = https://x.org/{'x' * 2_000}\n"
+        )
+        rows, gaps = self._read(tmp_path, f"{variables}DEPS = a\ndep_a = {fetch}")
+        assert (rows, gaps) == ([row], set())
+
+    @pytest.mark.parametrize(
+        ("fetch", "origin"), [("hex $(NO)", ""), ("hex 1.0.0 $(NO)", UNRECORDED)]
+    )
+    def test_hex_version_or_name_that_is_not_in_the_file(self, tmp_path, fetch, origin):
+        rows, gaps = self._read(tmp_path, f"DEPS = a\ndep_a = {fetch}")
+        assert [(name, group, source) for name, _, group, source in rows] == [("a", "prod", origin)]
+        assert gaps == {
+            _gap("a dependency whose version or package name is not in the file"),
+        }
+
+    def test_commented_include_is_not_erlang_mk(self, tmp_path):
+        (tmp_path / "Makefile").write_text("DEPS = a\n# include erlang.mk\n", encoding="utf-8")
+        assert discover_erlang_mk_dependencies(tmp_path) == ([], 0)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "DEPS = " + "$(if x," * 20_000,
+            "DEPS = " + "$(" * 20_000 + ")" * 20_000,
+            "".join(f"V{n} = $(V{n + 1}) $(V{n + 1})\n" for n in range(5_000)) + "DEPS = $(V0)",
+            "DEPS " + " " * 300_000 + "x",
+            "DEPS = " + "\\" * 300_000,
+            "export " * 100_000,
+        ],
+        ids=["if", "nested", "doubling", "spaces", "backslashes", "modifiers"],
+    )
+    def test_reading_ends(self, tmp_path, text):
+        rows, _ = self._read(tmp_path, text)
+        assert len(rows) <= 1
 
 
 class TestParseDepDef:
@@ -1340,7 +1491,7 @@ class TestErlangMkLogicalLines:
         assert lines[1] == "FOO = x"
 
     def test_comment_stripped(self):
-        assert _logical_lines("DEPS = a # comment\n") == ["DEPS = a "]
+        assert _logical_lines("DEPS = a # comment\nFOO = \\# x") == ["DEPS = a ", "FOO = \\# x"]
 
     def test_trailing_backslash_flushed_at_eof(self):
         # A continuation with no following line flushes the pending buffer.

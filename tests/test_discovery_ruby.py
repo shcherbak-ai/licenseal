@@ -1012,6 +1012,12 @@ class TestGemfileGitSource:
             ),
             ('git_source(:internal) { |repo| "https://x" }', 'internal: "team/x"', UNRECORDED),
             ("git_source(:internal) { |repo| url(repo) }", 'internal: "team/x"', UNRECORDED),
+            # Repeated for every gem that names it.
+            (
+                f'git_source(:internal) {{ |repo| "https://x/{"y" * 2_000}/#{{repo}}" }}',
+                'internal: "team/x"',
+                UNRECORDED,
+            ),
             ("git_source(NAME) { |repo| repo }", 'internal: "team/x"', UNRECORDED),
             ("", 'internal: "team/x"', UNRECORDED),
             # Bundler's own meaning stands where the block is not read.

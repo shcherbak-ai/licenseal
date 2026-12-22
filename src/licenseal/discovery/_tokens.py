@@ -1,7 +1,7 @@
-"""Tokens of the manifests that are program code: Ruby, Elixir, and Erlang.
+"""Tokens of the manifests that are program code: Ruby, Elixir, Erlang, and Make.
 
-A Gemfile, a ``mix.exs``, or a ``rebar.config`` is source code, which
-licenseal reads and never runs. A pattern applied to the text takes a comment
+A Gemfile, a ``mix.exs``, a ``rebar.config``, or a Makefile is source code,
+which licenseal reads and never runs. A pattern applied to the text takes a comment
 for code, a bracket inside a string for a bracket, and a line break for the
 end of a call. So each format has a scanner that turns the text into tokens
 first, by its own rules for comments and literals, and the parsers look at
@@ -66,8 +66,13 @@ Range = tuple[int, int]
 UNENDED = "a string or another literal that is not closed"
 UNPAIRED = "a bracket or a block that is not closed"
 
+# The longest value that a parser takes from another place of the file for a
+# name in a declaration. No version, URL, or path is as long, and a longer one
+# would be repeated in memory for each declaration that names it.
+LONGEST_NAMED_VALUE = 1_000
+
 # What closes an opening token. Any other one opens a block, up to ``end``.
-_CLOSERS = {"(": ")", "[": "]", "{": "}", "%{": "}", "<<": ">>"}
+_CLOSERS = {"(": ")", "[": "]", "{": "}", "%{": "}", "<<": ">>", "$(": ")", "${": "}"}
 
 
 def _closer(token: Token) -> str:

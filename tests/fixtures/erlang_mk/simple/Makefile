@@ -8,7 +8,7 @@ DEPS = cowlib ranch \
 DEPS += jsx
 REL_DEPS = recon
 
-# Test / build tooling — dev. The $(if ...) Make-function token is skipped.
+# Test / build tooling — dev.
 TEST_DEPS = $(if $(CI),ci.erlang.mk) meck proper
 BUILD_DEPS = rebar3
 

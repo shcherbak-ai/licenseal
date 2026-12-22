@@ -13,7 +13,7 @@ import re
 from collections import defaultdict
 from collections.abc import Iterator
 
-from licenseal.discovery._tokens import Code, Kind, Range, Scanner, Token
+from licenseal.discovery._tokens import LONGEST_NAMED_VALUE, Code, Kind, Range, Scanner, Token
 
 # White space, comments, and a line break that a backslash takes away.
 _BLANK_RE = re.compile(r"(?:[^\S\n]|\\\r?\n|#[^\n]*+)++")
@@ -250,11 +250,12 @@ class Module:
 
     def literal(self, start: int, end: int) -> str:
         """The string or the atom an expression is, or an empty string."""
-        start, end = self.value(start, end)
-        if end - start != 1 or self.code.kind(start) not in (Kind.STRING, Kind.SYMBOL):
+        first, last = self.value(start, end)
+        if last - first != 1 or self.code.kind(first) not in (Kind.STRING, Kind.SYMBOL):
             return ""
-        token = self.code.tokens[start]
-        return token.text.strip() if token.readable else ""
+        token = self.code.tokens[first]
+        too_long = first != start and len(token.text) > LONGEST_NAMED_VALUE
+        return token.text.strip() if token.readable and not too_long else ""
 
     def literals(self, start: int, end: int) -> list[str]:
         """The strings or atoms of a list, with an empty one for any other element.

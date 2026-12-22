@@ -46,7 +46,7 @@ from licenseal.discovery._origin import (
     path_origin,
 )
 from licenseal.discovery._read import decode_text, record_unread_declaration
-from licenseal.discovery._tokens import UNENDED, UNPAIRED, Kind, Range
+from licenseal.discovery._tokens import LONGEST_NAMED_VALUE, UNENDED, UNPAIRED, Kind, Range
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.ruby._code import Call, read_call, read_ruby, read_string, read_strings
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
@@ -306,7 +306,8 @@ class _GemfileReader:
         if names and body[1] - body[0] == 1 and code.kind(body[0]) is Kind.STRING:
             interpolated = f"#{{{code.text(opener + 2)}}}"
             before, found, after = code.tokens[body[0]].text.partition(interpolated)
-            if found and "#{" not in before + after:
+            fixed = before + after
+            if found and "#{" not in fixed and len(fixed) <= LONGEST_NAMED_VALUE:
                 self.git_sources[names[0]] = (before, after)
 
     def _gemspec(self, call: Call) -> None:

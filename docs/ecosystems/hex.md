@@ -23,6 +23,8 @@ These count as dev dependencies:
 
 A `mix.exs` is Elixir code, which licenseal does not run. It reads the `deps:` list of the project through the functions, module attributes, `++`, and `if` branches of the file, and reports every dependency it finds there. Any other code in the list (`Enum.filter`, a function of another module, options in a variable) is an [analysis gap](../concepts/check-failures.md#analysis-gaps), and what can be read of it is reported.
 
+In an erlang.mk `Makefile`, every assignment of a variable counts, whatever `ifdef` it is in, and so does every branch of an `$(if …)`. A name that comes from another function, or from a variable the file does not assign, is an analysis gap.
+
 ## Off-registry dependencies
 
 These are reported as [off-registry dependencies](../concepts/off-registry.md):
@@ -30,7 +32,7 @@ These are reported as [off-registry dependencies](../concepts/off-registry.md):
 - a `mix.lock` entry that is not a `:hex` tuple;
 - `git:` / `github:` / `path:` in `mix.exs`;
 - a source tuple other than `{pkg, …}` in `rebar.config` and `rebar.lock`;
-- an erlang.mk dependency fetched by a method other than `hex`.
+- an erlang.mk dependency fetched by a method other than `hex`, or whose name no hex.pm package can have (`ci.erlang.mk`).
 
 Umbrella apps are the project's own code.
 
