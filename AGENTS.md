@@ -187,6 +187,7 @@ A direct dependency must resolve to one version in both modes: the registry walk
 - `--dev` only adds rows: each row that `--no-dev` reports is in the `--dev` report as `prod`, with the same version, origin, license, and source (`tests/test_dev_adds_rows.py`). A choice among declarations takes a production one first.
 - `direct_ancestors` holds every direct dep in the report that reaches the row, the dev ones of a `prod` row included.
 - In the registry walks attribution is per resolved version, not per name.
+- A direct dependency that could not be read from its manifest is PROD, never DEV: `DEPENDENCIES` of a `Gemfile.lock` names it, and while a gap on a `mix.exs` can hide one (`_read.partly_read_files`), nothing in its `mix.lock` is DEV.
 - `Pipfile.lock` carries no per-package edges, so group is attributed by section (`default` → PROD, `develop` → DEV, a package category by its name) and `direct_ancestors` stays empty.
 
 **Lockfiles.**

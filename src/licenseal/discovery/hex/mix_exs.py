@@ -53,6 +53,10 @@ _VERSION_NAMES = frozenset(
 )
 
 
+# What a gap names when a dependency is reported and an argument of it is not read.
+_UNREAD_ARGUMENT = "a dependency with an argument that is not a literal"
+
+
 class _Declaration:
     """One entry of the dependency list: ``{:name, "constraint", opts}``."""
 
@@ -193,7 +197,7 @@ class _MixExsReader:
         if origin == "" and "hex" in declaration.options and not registry_name:
             origin = UNRECORDED
         if origin == UNRECORDED or (declaration.computed and origin == ""):
-            self.unread.append("a dependency with an argument that is not a literal")
+            self.unread.append(_UNREAD_ARGUMENT)
         if origin is None:
             self.own.append(name)
             return
@@ -249,7 +253,7 @@ def discover_mix_exs_dependencies(
         mix = _parse_mix_exs_text(text, source, mix_exs.parent, project_path)
         filtered += sum(_key(name) in workspace_names for name in mix.own)
         for what in mix.unread:
-            record_unread_declaration(mix_exs, what)
+            record_unread_declaration(mix_exs, what, all_named=what == _UNREAD_ARGUMENT)
         for dep in mix.deps:
             if is_own_by_name(dep.identity, dep.origin, workspace_names):
                 filtered += 1

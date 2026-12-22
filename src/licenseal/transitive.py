@@ -44,6 +44,7 @@ from licenseal._graph import compute_direct_ancestors
 from licenseal.discovery._origin import UNRECORDED, is_own_by_name, is_remote, same_source
 from licenseal.discovery._read import (
     decode_text,
+    partly_read_files,
     record_missing_lockfile,
     record_unlisted_dependencies,
     record_unread_declaration,
@@ -932,12 +933,18 @@ def resolve_transitive(
         )
 
         locked = []
+        partly_read = partly_read_files("mix.exs")
         for mix_lock in mix_locks:
+            # A mix.lock does not say which of its packages the project itself
+            # requires. While a mix.exs beside or below it can hide one, what
+            # only a dev dependency is known to need can be that one: nothing
+            # in the lockfile is DEV.
+            hides_a_root = any(mix_lock.parent in mix_exs.parents for mix_exs in partly_read)
             locked.extend(
                 parse_mix_lock(
                     mix_lock,
                     direct_names=direct_hex_names,
-                    dev_direct_names=dev_direct_hex_names,
+                    dev_direct_names=set() if hides_a_root else dev_direct_hex_names,
                     include_dev=include_dev,
                     scan_root=project_path,
                 )

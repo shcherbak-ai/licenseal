@@ -51,7 +51,9 @@ parameter. ``Gemfile.lock`` carries no dev/prod marker; the Gemfile-discovered
 dev-name set is used as the DEV-root for reverse-BFS through the edge graph.
 A dep reachable from any PROD root becomes PROD; otherwise from a DEV root
 becomes DEV; otherwise (orphan) PROD by conservative default — matches the
-posture used elsewhere for orphan attribution.
+posture used elsewhere for orphan attribution. DEPENDENCIES names the gems
+that the Gemfile declares, in no group: one that was not read from the Gemfile
+is a direct dep, and PROD.
 
 A name that the lockfile holds at two versions (one for each platform) or
 from two sources has a row for each.
@@ -157,7 +159,9 @@ def parse_gemfile_lock(
 
     ``direct_names`` is the set of gem names (identity keys) declared at the
     top level of any Gemfile in the project. Used to mark entries as
-    depth=0 vs depth=1 and as roots for direct-ancestor attribution.
+    depth=0 vs depth=1 and as roots for direct-ancestor attribution. The
+    lockfile's own DEPENDENCIES are added to it: a Gemfile is code, and can
+    declare a gem in a form that is not read.
 
     ``dev_direct_names`` is the subset of ``direct_names``
     declared only in dev groups (``:development``, ``:test``). Used to
@@ -182,6 +186,7 @@ def parse_gemfile_lock(
 
     section: str = ""
     options: dict[str, str] = {}
+    listed: set[str] = set()  # name keys of the gems under DEPENDENCIES
     in_specs = False
     current_spec: str | None = None  # name key of the most recent 4-space spec
     # Lines where the lockfile names a gem: inside a ``specs:`` block, or
@@ -236,17 +241,11 @@ def parse_gemfile_lock(
             continue
 
         # ``DEPENDENCIES`` section: 2-space indent for each line, ``name``
-        # or ``name (constraint)``, optional trailing ``!``. We don't
-        # strictly need these entries — direct_names from the Gemfile is
-        # the authoritative root set — but if direct_names is empty (no
-        # Gemfile, library-only repo with just a gemspec), fall back here.
+        # or ``name (constraint)``, optional trailing ``!``.
         if section == "DEPENDENCIES":
             entries += 1
-            if _indent_level(line) == 2 and not direct_names:
-                content = line.strip().rstrip("!").strip()
-                child_name = _parse_dep_line(content)
-                if child_name:  # pragma: no branch
-                    direct_names = {*direct_names, _key(child_name)}
+            if _indent_level(line) == 2:
+                listed.add(_key(_parse_dep_line(line)))
 
         # Other sections (PLATFORMS / RUBY VERSION / BUNDLED WITH / CHECKSUMS)
         # are informational — no per-line action needed.
@@ -258,10 +257,9 @@ def parse_gemfile_lock(
     # What the project's own gems require is in their gemspecs, which are code
     # and can declare it in a form that is not read. The lockfile lists it: it
     # is a production dependency of the project, whatever else needs it.
-    own_requirements = {
-        child for name, _version, origin in specs if origin is None for child in edges[_key(name)]
-    }
-    direct_names = direct_names | own_requirements
+    own = {_key(name) for name, _version, origin in specs if origin is None}
+    own_requirements = {child for name in own for child in edges[name]}
+    direct_names = direct_names | (listed - own) | own_requirements
     dev_direct_names = dev_direct_names - own_requirements
 
     # Attribute group via reverse-BFS. PROD roots first (a dep reachable

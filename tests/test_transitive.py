@@ -9932,3 +9932,116 @@ class TestGoToolsAndUnreadModules:
         for include_dev in (False, True):
             groups, _ = self._groups(tmp_path, include_dev=include_dev)
             assert groups == {"lib": self.PROD, "tool": self.PROD}
+
+
+class TestDependencyThatAManifestHides:
+    """A direct dependency that could not be read from its manifest is never a dev one.
+
+    ``test-tool`` is a test dependency and requires ``hidden``, which the
+    project requires as well, in code that is not read.
+    """
+
+    PROD = DependencyGroup.PROD
+    DEV = DependencyGroup.DEV
+
+    @staticmethod
+    def _rows(root: Path, *, include_dev: bool) -> dict[str, tuple[DependencyGroup, int]]:
+        """``name: (group, depth)`` of each row."""
+        with collect_read_diagnostics() as diags, httpx.Client() as client:
+            deps = resolve_transitive(
+                discover_all_dependencies(root)[0],
+                root,
+                include_dev=include_dev,
+                max_depth=50,
+                client=client,
+            )
+        assert any(diag.is_gap for diag in diags)
+        return {dep.name: (dep.group, dep.depth) for dep in deps}
+
+    _GEMFILE_LOCK = (
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n"
+        "    hidden (1.0.0)\n      hidden-child (>= 0)\n    hidden-child (1.0.0)\n"
+        "    lone (1.0.0)\n    test-child (1.0.0)\n"
+        "    test-tool (1.0.0)\n      hidden (>= 0)\n      test-child\n\n"
+        "DEPENDENCIES\n  hidden (~> 1.0)\n  lone!\n  test-tool\n"
+    )
+
+    @pytest.mark.parametrize("include_dev", [True, False])
+    @pytest.mark.parametrize(
+        "code",
+        [
+            'eval_gemfile "shared.rb"',
+            "%w[hidden lone].each { |name| gem name }",
+            "gem ENV['NAME']",
+            'group :test do\n  eval_gemfile "shared.rb"\nend',
+        ],
+    )
+    def test_gemfile_lock_lists_the_direct_gems(self, tmp_path, code, include_dev):
+        _write(tmp_path / "Gemfile", f'{code}\ngroup :test do\n  gem "test-tool"\nend\n')
+        _write(tmp_path / "Gemfile.lock", self._GEMFILE_LOCK)
+        dev_rows = {"test-tool": (self.DEV, 0), "test-child": (self.DEV, 1)}
+        assert self._rows(tmp_path, include_dev=include_dev) == {
+            "hidden": (self.PROD, 0),
+            "hidden-child": (self.PROD, 1),
+            "lone": (self.PROD, 0),
+            **(dev_rows if include_dev else {}),
+        }
+
+    _MIX_EXS = (
+        "defmodule App.MixProject do\n  use Mix.Project\n"
+        "  def project, do: [app: :app, deps: deps()]\n  defp deps, do: {0}\nend\n"
+    )
+    _MIX_LOCK = (
+        '%{\n  "hidden": {:hex, :hidden, "1.0.0", "h", [:mix], [], "hexpm", "h"},\n'
+        '  "test_tool": {:hex, :test_tool, "1.0.0", "h", [:mix], '
+        '[{:hidden, "~> 1.0", [hex: :hidden]}], "hexpm", "h"},\n}\n'
+    )
+    _TEST_TOOL = '[{:test_tool, "1.0.0", only: :test}]'
+    _ALL_PROD = {"hidden": (DependencyGroup.PROD, 1), "test_tool": (DependencyGroup.PROD, 0)}
+
+    @pytest.mark.parametrize("include_dev", [True, False])
+    @pytest.mark.parametrize(
+        "mix_exs",
+        [
+            _MIX_EXS.format(f"{_TEST_TOOL} ++ Shared.deps()"),
+            _MIX_EXS.format(f"[{{@name, []}} | {_TEST_TOOL}]"),
+            _MIX_EXS.format(_TEST_TOOL) + "[",
+            _MIX_EXS.format(_TEST_TOOL) + '"',
+        ],
+        ids=["code-in-the-list", "computed-name", "bracket-not-closed", "string-not-closed"],
+    )
+    def test_mix_lock_is_production_while_a_mix_exs_hides_one(self, tmp_path, mix_exs, include_dev):
+        _write(tmp_path / "mix.exs", mix_exs)
+        _write(tmp_path / "mix.lock", self._MIX_LOCK)
+        assert self._rows(tmp_path, include_dev=include_dev) == self._ALL_PROD
+
+    @pytest.mark.parametrize(
+        ("project", "unread", "group"),
+        [(".", "apps/web/mix.exs", PROD), ("tools/one", "tools/two/mix.exs", DEV)],
+        ids=["umbrella", "sibling-project"],
+    )
+    def test_mix_exs_hides_from_the_lockfiles_beside_and_above_it(
+        self, tmp_path, project, unread, group
+    ):
+        _write(tmp_path / project / "mix.exs", self._MIX_EXS.format(self._TEST_TOOL))
+        _write(tmp_path / project / "mix.lock", self._MIX_LOCK)
+        # A file with a NUL character is not text, and is not read at all.
+        _write(tmp_path / unread, "\0")
+        assert self._rows(tmp_path, include_dev=True) == {
+            "hidden": (group, 1),
+            "test_tool": (group, 0),
+        }
+
+    def test_argument_that_is_not_read_hides_no_dependency(self, tmp_path):
+        entries = '[{:app_dep, Version.latest()}, {:test_tool, "1.0.0", only: :test}]'
+        _write(tmp_path / "mix.exs", self._MIX_EXS.format(entries))
+        lock = self._MIX_LOCK.replace(
+            "%{\n", '%{\n  "app_dep": {:hex, :app_dep, "1.0.0", "h", [:mix], [], "hexpm", "h"},\n'
+        )
+        _write(tmp_path / "mix.lock", lock)
+        assert self._rows(tmp_path, include_dev=False) == {"app_dep": (self.PROD, 0)}
+        assert self._rows(tmp_path, include_dev=True) == {
+            "app_dep": (self.PROD, 0),
+            "hidden": (self.DEV, 1),
+            "test_tool": (self.DEV, 0),
+        }

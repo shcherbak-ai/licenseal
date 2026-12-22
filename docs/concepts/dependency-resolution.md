@@ -26,6 +26,7 @@ Transitive is the default. `--no-transitive` audits only the dependencies you de
 
 - A transitive is `prod` when a production dependency pulls it in, otherwise `dev` when a dev dependency does, otherwise not reported. A scan without `--dev` therefore leaves out what only dev dependencies pull in.
 - A dependency declared as dev that a production dependency also pulls in is `prod`, and `--dev` adds rows without changing a `prod` row to `dev`.
+- A direct dependency that could not be read from its manifest is `prod`. `Gemfile.lock` lists the direct dependencies; `mix.lock` does not, so while part of the dependency list of a `mix.exs` could not be read, everything in its `mix.lock` is `prod`.
 - When a lockfile holds none of the direct dependencies found in the manifests, all its packages are reported, as `prod` unless the lockfile format records its own dev/prod split.
 
 Which declarations count as dev is listed on each [ecosystem page](../ecosystems/index.md). What a dev dependency does to a verdict is under [How licenseal decides](verdicts.md#dev-dependencies).

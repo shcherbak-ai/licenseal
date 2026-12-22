@@ -113,13 +113,15 @@ class ReadDiagnostic:
     dependency-bearing file was *lost* (incomplete analysis → ``--strict``
     fails) versus merely *recovered with a caveat* (latin-1 fallback).
     ``missing_lockfile`` marks the gap :func:`record_missing_lockfile`
-    records, the only one a flag can accept.
+    records, the only one a flag can accept. ``hides_dependencies`` marks a
+    gap that can keep a dependency the file declares out of the report.
     """
 
     path: Path
     reason: str
     is_gap: bool
     missing_lockfile: bool = False
+    hides_dependencies: bool = False
 
 
 _DIAGNOSTICS: contextvars.ContextVar[list[ReadDiagnostic] | None] = contextvars.ContextVar(
@@ -149,14 +151,35 @@ def collect_read_diagnostics() -> Generator[list[ReadDiagnostic]]:
         _DIAGNOSTICS.reset(token)
 
 
-def _record(path: Path, reason: str, *, is_gap: bool, missing_lockfile: bool = False) -> None:
+def _record(
+    path: Path,
+    reason: str,
+    *,
+    is_gap: bool,
+    missing_lockfile: bool = False,
+    all_named: bool = False,
+) -> None:
+    """Record a diagnostic; ``all_named`` for a gap in a file whose dependencies are all known."""
     sink = _DIAGNOSTICS.get()
     if sink is not None:
         sink.append(
             ReadDiagnostic(
-                path=path, reason=reason, is_gap=is_gap, missing_lockfile=missing_lockfile
+                path=path,
+                reason=reason,
+                is_gap=is_gap,
+                missing_lockfile=missing_lockfile,
+                hides_dependencies=is_gap and not all_named,
             )
         )
+
+
+def partly_read_files(name: str) -> list[Path]:
+    """The files called ``name`` with a gap that can hide a dependency they declare.
+
+    None outside :func:`collect_read_diagnostics`, where nothing is recorded.
+    """
+    recorded = _DIAGNOSTICS.get() or []
+    return [diag.path for diag in recorded if diag.hides_dependencies and diag.path.name == name]
 
 
 def record_parse_failure(path: Path, fmt: str) -> None:
@@ -345,7 +368,7 @@ def record_missing_lockfile(manifest: Path, *, off_registry: bool = False) -> No
         else "declares dependencies that no lockfile covers; their versions and "
         "transitive dependencies are estimated from the registry"
     )
-    _record(manifest, reason, is_gap=True, missing_lockfile=True)
+    _record(manifest, reason, is_gap=True, missing_lockfile=True, all_named=True)
 
 
 def record_unread_dependencies(manifest: Path, name: str, version: str) -> None:
@@ -363,6 +386,7 @@ def record_unread_dependencies(manifest: Path, name: str, version: str) -> None:
         f"the dependencies of {package} could not be read from the registry; "
         "its transitive dependencies may be missing",
         is_gap=True,
+        all_named=True,
     )
 
 
@@ -399,7 +423,12 @@ def record_unlisted_dependencies(manifest: Path, why: str, remedy: str) -> None:
     nor by a lockfile. ``why`` says which ones and why they cannot be listed;
     ``remedy`` says what makes the scan complete.
     """
-    _record(manifest, f"{why}; what they depend on is not in this report ({remedy})", is_gap=True)
+    _record(
+        manifest,
+        f"{why}; what they depend on is not in this report ({remedy})",
+        is_gap=True,
+        all_named=True,
+    )
 
 
 def record_unmapped_repositories(
@@ -422,10 +451,11 @@ def record_unmapped_repositories(
         "was read for it: those packages cannot be told from registry packages and may have "
         f"been resolved from {registry}",
         is_gap=True,
+        all_named=True,
     )
 
 
-def record_unread_declaration(manifest: Path, what: str) -> None:
+def record_unread_declaration(manifest: Path, what: str, *, all_named: bool = False) -> None:
     """Record that ``manifest`` declares dependencies in a form that is not read (a gap).
 
     The parser recognised a declaration, or code that produces some, and
@@ -433,12 +463,14 @@ def record_unread_declaration(manifest: Path, what: str) -> None:
     ``mix.exs``, a ``setup.py`` or a Makefile runs, a requirement line that
     is not a requirement. What could be read is in the report. ``what`` names
     the construct in the parser's own words; of the manifest's text it holds
-    at most a coordinate or the start of a requirement line.
+    at most a coordinate or the start of a requirement line. ``all_named``
+    says that it hides no dependency: the report has the one it is about.
     """
     _record(
         manifest,
         f"holds {what}, which is not read; dependencies may be missing or incomplete",
         is_gap=True,
+        all_named=all_named,
     )
 
 
