@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from licenseal.discovery.ruby.lockfiles import (
     find_gemfile_lockfiles,
     parse_gemfile_lock,
@@ -248,6 +250,95 @@ class TestParseGemfileLock:
             include_dev=False,
         )
         assert {d.name for d in deps} == {"real"}
+
+
+class TestOwnGemOfTheLockfile:
+    """``PATH`` specs inside the scanned directory: the project's own gems."""
+
+    _LOCK = (
+        "PATH\n"
+        "  remote: .\n"
+        "  specs:\n"
+        "    acme (0.1.0)\n"
+        "      acme-core (= 0.1.0)\n"
+        "      runtime-gem (~> 1.0)\n"
+        "    acme-core (0.1.0)\n"
+        "      core-gem (~> 1.0)\n"
+        "\n"
+        "GEM\n"
+        "  remote: https://rubygems.org/\n"
+        "  specs:\n"
+        "    child-gem (1.0.0)\n"
+        "    core-gem (1.0.0)\n"
+        "    runtime-gem (1.0.0)\n"
+        "      child-gem (>= 1.0)\n"
+        "    test-child (1.0.0)\n"
+        "    test-tool (2.0.0)\n"
+        "      core-gem (>= 1.0)\n"
+        "      runtime-gem (>= 1.0)\n"
+        "      test-child\n"
+        "\n"
+        "DEPENDENCIES\n"
+        "  acme!\n"
+        "  test-tool\n"
+    )
+
+    @pytest.mark.parametrize("include_dev", [True, False])
+    def test_what_it_requires_is_a_production_dependency(self, tmp_path, include_dev):
+        # The gemspec declares ``runtime-gem`` and ``core-gem`` in a form that
+        # is not read, so the test tool is all that discovery found.
+        (tmp_path / "Gemfile.lock").write_text(self._LOCK)
+        deps = parse_gemfile_lock(
+            tmp_path / "Gemfile.lock",
+            direct_names={"test-tool", "core-gem"},
+            dev_direct_names={"test-tool", "core-gem"},
+            include_dev=include_dev,
+        )
+        rows = {d.name: (d.group.value, d.depth, d.direct_ancestors) for d in deps}
+        dev_rows = {
+            "test-tool": ("dev", 0, ()),
+            "test-child": ("dev", 1, ("test-tool",)),
+        }
+        assert rows == {
+            "runtime-gem": ("prod", 0, ()),
+            "core-gem": ("prod", 0, ()),
+            "child-gem": ("prod", 1, ("runtime-gem", "test-tool")),
+            **(dev_rows if include_dev else {}),
+        }
+
+
+class TestNameTwiceInTheLockfile:
+    def test_each_version_and_each_source_is_a_row(self, tmp_path):
+        (tmp_path / "Gemfile.lock").write_text(
+            "GIT\n"
+            "  remote: https://git.example.org/team/two.git\n"
+            "  revision: abc\n"
+            "  specs:\n"
+            "    two (1.0.0)\n"
+            "\n"
+            "GEM\n"
+            "  remote: https://rubygems.org/\n"
+            "  specs:\n"
+            "    child (1.0)\n"
+            "    one (1.0.0-java)\n"
+            "    one (1.1.0-x86_64-linux)\n"
+            "      child (>= 0)\n"
+            "    one (1.1.0-arm64-darwin)\n"
+            "    two (2.0.0)\n"
+        )
+        deps = parse_gemfile_lock(
+            tmp_path / "Gemfile.lock",
+            direct_names={"one", "two"},
+            dev_direct_names={"two"},
+            include_dev=True,
+        )
+        assert [(d.name, d.version_constraint, d.origin, d.group.value) for d in deps] == [
+            ("two", "==1.0.0", "git+https://git.example.org/team/two.git@abc", "dev"),
+            ("child", "==1.0", "", "prod"),
+            ("one", "==1.0.0", "", "prod"),
+            ("one", "==1.1.0", "", "prod"),
+            ("two", "==2.0.0", "", "dev"),
+        ]
 
 
 class TestParseSpecLineHelpers:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from licenseal.discovery.hex.mix_lock import (
     _extract_edges,
     _first_atom,
@@ -43,6 +45,42 @@ class TestFindMixLockfiles:
 
     def test_empty_when_absent(self, tmp_path):
         assert find_mix_lockfiles(tmp_path) == []
+
+
+class TestMixLockWithANameTwice:
+    def test_each_version_and_each_source_is_a_row(self, tmp_path):
+        (tmp_path / "mix.lock").write_text(
+            "%{\n"
+            '  "a": {:hex, :a, "1.0.0", "h", [:mix], [{:b, "~> 1.0", []}], "hexpm", "h"},\n'
+            '  "a": {:hex, :a, "2.0.0", "h", [:mix], [{:c, "~> 1.0", []}], "hexpm", "h"},\n'
+            '  "a": {:hex, :a, "2.0.0", "h", [:mix], [], "hexpm", "h"},\n'
+            '  "a": {:git, "https://git.example.org/team/a.git", "abc", []},\n'
+            '  "b": {:hex, :b, "1.0.0", "h", [:mix], [], "hexpm", "h"},\n'
+            '  "c": {:hex, :c, "1.0.0", "h", [:mix], [], "hexpm", "h"},\n'
+            "}\n"
+        )
+        deps = parse_mix_lock(
+            tmp_path / "mix.lock", direct_names={"a"}, dev_direct_names=set(), include_dev=False
+        )
+        assert [(d.name, d.version_constraint, d.origin, d.direct_ancestors) for d in deps] == [
+            ("a", "==1.0.0", "", ()),
+            ("a", "==2.0.0", "", ()),
+            ("a", "", "git+https://git.example.org/team/a.git@abc", ()),
+            ("b", "==1.0.0", "", ("a",)),
+            ("c", "==1.0.0", "", ("a",)),
+        ]
+
+
+class TestMixLockLineThatTookForever:
+    @pytest.mark.parametrize("spaces", ["{}" + " " * 300_000 + "x", "{}" + " }" * 300_000 + "x"])
+    def test_a_line_that_is_no_entry(self, tmp_path, spaces):
+        (tmp_path / "mix.lock").write_text(
+            f'%{{\n  "a": {spaces}\n  "b": {{:hex, :b, "1.0.0"}},\n}}\n'
+        )
+        deps = parse_mix_lock(
+            tmp_path / "mix.lock", direct_names=set(), dev_direct_names=set(), include_dev=False
+        )
+        assert [d.name for d in deps] == ["b"]
 
 
 class TestParseMixLock:

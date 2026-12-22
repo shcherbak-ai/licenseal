@@ -30,7 +30,7 @@ from licenseal.discovery._read import (
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.r._dcf import parse_dcf, parse_package_list
 from licenseal.discovery.r._lock import (
-    SpecInfo,
+    LockSpec,
     build_lock_dependencies,
     hosted_origin,
     source_label_origin,
@@ -110,7 +110,7 @@ def parse_packrat_lock(
     declared = headers[0]["PackratFormat"] if headers else None
     check_lockfile_version(path, declared, _PACKRAT_FORMATS)
 
-    spec_info: SpecInfo = {}
+    specs: list[LockSpec] = []
     edges: dict[str, set[str]] = {}
     for record in records:
         name = record.get("Package", "").strip()
@@ -122,12 +122,12 @@ def parse_packrat_lock(
         # packrat Source values: CRAN, github, bitbucket, Bioconductor, source.
         origin = _record_origin(record, project_dir, scan_root)
         child_names = [child for child, _c in parse_package_list(record.get("Requires", ""))]
-        spec_info.setdefault(normalized, (name, version, origin))
+        specs.append((name, version, origin))
         edges.setdefault(normalized, set()).update(_key(c) for c in child_names)
-    record_unread_entries(path, len(records) - len(headers), len(spec_info))
+    record_unread_entries(path, len(records) - len(headers), len(specs))
 
     return build_lock_dependencies(
-        spec_info,
+        specs,
         edges,
         direct_names=direct_names,
         dev_direct_names=dev_direct_names,

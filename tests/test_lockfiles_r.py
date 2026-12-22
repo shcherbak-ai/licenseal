@@ -463,10 +463,49 @@ class TestParsePackratLock:
 
 
 class TestBuildLockDependencies:
-    def test_empty_spec_info(self):
+    def test_what_an_own_package_requires_is_a_production_dependency(self):
+        # Discovery found the test tool only: the own package's DESCRIPTION
+        # could not be read.
+        specs = [
+            ("Own", "0.1", None),
+            ("Runtime", "1.0", ""),
+            ("child", "1.0", ""),
+            ("tool", "1.0", ""),
+        ]
+        edges = {"own": {"runtime"}, "runtime": {"child"}, "child": set(), "tool": {"runtime"}}
+        deps = build_lock_dependencies(
+            specs,
+            edges,
+            direct_names={"tool", "runtime"},
+            dev_direct_names={"tool", "runtime"},
+            include_dev=True,
+        )
+        assert [(d.name, d.group.value, d.depth) for d in deps] == [
+            ("Runtime", "prod", 0),
+            ("child", "prod", 1),
+            ("tool", "dev", 0),
+        ]
+
+    def test_each_version_and_each_source_of_a_name_is_a_row(self):
+        specs = [
+            ("a", "1.0", ""),
+            ("a", "2.0", ""),
+            ("a", "2.0", ""),
+            ("a", "2.0", "git+https://git.example.org/team/a.git"),
+        ]
+        deps = build_lock_dependencies(
+            specs, {"a": set()}, direct_names={"a"}, dev_direct_names=set(), include_dev=False
+        )
+        assert [(d.version_constraint, d.origin) for d in deps] == [
+            ("==1.0", ""),
+            ("==2.0", ""),
+            ("==2.0", "git+https://git.example.org/team/a.git"),
+        ]
+
+    def test_no_specs(self):
         assert (
             build_lock_dependencies(
-                {}, {}, direct_names=set(), dev_direct_names=set(), include_dev=True
+                [], {}, direct_names=set(), dev_direct_names=set(), include_dev=True
             )
             == []
         )
@@ -474,16 +513,11 @@ class TestBuildLockDependencies:
     def test_diamond_dependency_revisit(self):
         # a → b, c; b → d; c → d. ``d`` is reached via two paths, exercising
         # the "already reachable" short-circuit in the BFS.
-        spec_info = {
-            "a": ("a", "1.0", ""),
-            "b": ("b", "1.0", ""),
-            "c": ("c", "1.0", ""),
-            "d": ("d", "1.0", ""),
-        }
+        specs = [("a", "1.0", ""), ("b", "1.0", ""), ("c", "1.0", ""), ("d", "1.0", "")]
         edges = {"a": {"b", "c"}, "b": {"d"}, "c": {"d"}, "d": set()}
         deps = _by_name(
             build_lock_dependencies(
-                spec_info, edges, direct_names={"a"}, dev_direct_names=set(), include_dev=True
+                specs, edges, direct_names={"a"}, dev_direct_names=set(), include_dev=True
             )
         )
         assert set(deps) == {"a", "b", "c", "d"}
@@ -494,15 +528,15 @@ class TestBuildLockDependencies:
         # renv.lock-only layout (no DESCRIPTION → empty direct_names): packages
         # not required by any other become the direct (depth-0) roots, so the
         # closure still gets sensible depth / ancestor attribution.
-        spec_info = {
-            "app": ("app", "1.0", ""),  # graph root (required by nobody)
-            "helper": ("helper", "2.0", ""),  # required by app
-            "leaf": ("leaf", "3.0", ""),  # required by helper
-        }
+        specs = [
+            ("app", "1.0", ""),  # graph root (required by nobody)
+            ("helper", "2.0", ""),  # required by app
+            ("leaf", "3.0", ""),  # required by helper
+        ]
         edges = {"app": {"helper"}, "helper": {"leaf"}, "leaf": set()}
         deps = _by_name(
             build_lock_dependencies(
-                spec_info, edges, direct_names=set(), dev_direct_names=set(), include_dev=True
+                specs, edges, direct_names=set(), dev_direct_names=set(), include_dev=True
             )
         )
         assert set(deps) == {"app", "helper", "leaf"}

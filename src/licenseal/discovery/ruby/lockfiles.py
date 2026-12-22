@@ -43,8 +43,8 @@ canonicalize to the base version.
 A GIT or PLUGIN SOURCE spec, and a PATH spec that the scan does not read,
 is not a rubygems.org gem: it is emitted with an ``origin`` (``remote`` plus
 ``revision`` for GIT, the path for PATH) and is never looked up. A PATH spec
-that the scan reads is the project's own code: it stays in the edge
-graph and gets no row.
+that the scan reads is the project's own code: it gets no row, and what
+it requires is required by the project itself.
 
 Group attribution is the load-bearing reason for the ``dev_direct_names``
 parameter. ``Gemfile.lock`` carries no dev/prod marker; the Gemfile-discovered
@@ -52,6 +52,9 @@ dev-name set is used as the DEV-root for reverse-BFS through the edge graph.
 A dep reachable from any PROD root becomes PROD; otherwise from a DEV root
 becomes DEV; otherwise (orphan) PROD by conservative default — matches the
 posture used elsewhere for orphan attribution.
+
+A name that the lockfile holds at two versions (one for each platform) or
+from two sources has a row for each.
 """
 
 from __future__ import annotations
@@ -171,9 +174,9 @@ def parse_gemfile_lock(
         return []
     scan_root = scan_root or path.parent
 
-    # Spec metadata: name key -> (name_orig, version, origin). The origin
-    # is empty for a registry gem and None for a PATH spec of this project.
-    spec_info: dict[str, tuple[str, str, str | None]] = {}
+    # The specs: (name, version, origin), each once. The origin is empty for
+    # a registry gem and None for a PATH spec of this project.
+    specs: dict[tuple[str, str, str | None], None] = {}
     # Edges: name key -> set of child name keys.
     edges: dict[str, set[str]] = {}
 
@@ -220,11 +223,10 @@ def parse_gemfile_lock(
                 name, version = _parse_spec_line(content)
                 if not name:
                     continue
-                normalized = _key(name)
                 origin = _section_origin(section, options, path.parent, scan_root)
-                spec_info.setdefault(normalized, (name, version, origin))
-                current_spec = normalized
-                edges.setdefault(normalized, set())
+                specs[name, version, origin] = None
+                current_spec = _key(name)
+                edges.setdefault(current_spec, set())
             elif indent == 6 and current_spec is not None:
                 # ``<child> (<constraint>)`` — edge from current_spec.
                 child_name = _parse_dep_line(content)
@@ -249,13 +251,22 @@ def parse_gemfile_lock(
         # Other sections (PLATFORMS / RUBY VERSION / BUNDLED WITH / CHECKSUMS)
         # are informational — no per-line action needed.
 
-    record_unread_entries(path, entries, len(spec_info))
-    if not spec_info:
+    record_unread_entries(path, entries, len(specs))
+    if not specs:
         return []
+
+    # What the project's own gems require is in their gemspecs, which are code
+    # and can declare it in a form that is not read. The lockfile lists it: it
+    # is a production dependency of the project, whatever else needs it.
+    own_requirements = {
+        child for name, _version, origin in specs if origin is None for child in edges[_key(name)]
+    }
+    direct_names = direct_names | own_requirements
+    dev_direct_names = dev_direct_names - own_requirements
 
     # Attribute group via reverse-BFS. PROD roots first (a dep reachable
     # from any PROD root is PROD); then DEV roots; remainder defaults to PROD.
-    name_case = {lower: orig for lower, (orig, _ver, _origin) in spec_info.items()}
+    name_case = {_key(name): name for name, _version, _origin in specs}
 
     prod_root_names = direct_names - dev_direct_names
     dev_root_names = dev_direct_names & direct_names
@@ -268,9 +279,10 @@ def parse_gemfile_lock(
     ancestors = compute_direct_ancestors(edges, roots_for_attribution)
 
     out: list[Dependency] = []
-    for normalized, (orig_name, version, origin) in spec_info.items():
+    for orig_name, version, origin in specs:
         if origin is None:
             continue
+        normalized = _key(orig_name)
         is_direct = normalized in direct_names
         if normalized in dev_reachable:
             group = DependencyGroup.DEV

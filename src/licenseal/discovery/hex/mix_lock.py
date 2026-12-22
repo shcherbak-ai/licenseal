@@ -23,6 +23,9 @@ So group attribution mirrors the Bundler model: the Mix-discovered dev-name set
 is the DEV-root for reverse-BFS propagation through the lock's edge graph (a dep
 reachable from any PROD root is PROD; otherwise from a DEV root is DEV;
 otherwise — an orphan — PROD by conservative default).
+
+A name that the map holds twice, as an unfinished merge leaves it, has a row for
+each version and source.
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ _key = Ecosystem.HEX.identity
 # ``"name": {<tuple>}``; the equivalent map-literal ``"name" => {<tuple>}`` form
 # is accepted too. The greedy body capture takes everything up to the final
 # ``}`` on the line, tolerating a trailing comma.
-_ENTRY_RE = re.compile(r'^\s*"(?P<name>[^"]+)"\s*(?::|=>)\s*\{(?P<body>.*)\}\s*,?\s*$')
+_ENTRY_RE = re.compile(r'^\s*"(?P<name>[^"]+)"\s*(?::|=>)\s*\{(?P<body>.*)\}\s*+(?:,\s*+)?$')
 
 _ATOM_RE = re.compile(r":(\w+)")
 _STRING_RE = re.compile(r'"([^"]*)"')
@@ -246,9 +249,10 @@ def parse_mix_lock(
         return []
     scan_root = scan_root or path.parent
 
-    # name_lower -> (orig_name, registry_name, version, origin). The origin is
-    # empty for a hex.pm package and None for a path entry of this project.
-    spec_info: dict[str, tuple[str, str, str, str | None]] = {}
+    # The entries: (orig_name, registry_name, version, origin), each once. The
+    # origin is empty for a hex.pm package and None for a path entry of this
+    # project.
+    specs: dict[tuple[str, str, str, str | None], None] = {}
     edges: dict[str, set[str]] = {}
     entries = 0
     for raw_line in text.splitlines():
@@ -270,14 +274,14 @@ def parse_mix_lock(
         # as `registry_name` so license resolution targets the right package.
         # Empty when not renamed (byte-identical output for the common case).
         reg_name = hex_name if hex_name and _key(hex_name) != normalized else ""
-        spec_info.setdefault(normalized, (name, reg_name, version, origin))
+        specs[name, reg_name, version, origin] = None
         edges.setdefault(normalized, set()).update(_key(c) for c in child_names)
 
-    record_unread_entries(path, entries, len(spec_info))
-    if not spec_info:
+    record_unread_entries(path, entries, len(specs))
+    if not specs:
         return []
 
-    name_case = {lower: orig for lower, (orig, _reg, _ver, _origin) in spec_info.items()}
+    name_case = {_key(name): name for name, _reg, _version, _origin in specs}
     prod_root_names = direct_names - dev_direct_names
     dev_root_names = dev_direct_names & direct_names
     prod_reachable = _reachable(edges, prod_root_names)
@@ -287,9 +291,10 @@ def parse_mix_lock(
     ancestors = compute_direct_ancestors(edges, roots_for_attribution)
 
     out: list[Dependency] = []
-    for normalized, (orig_name, reg_name, version, origin) in spec_info.items():
+    for orig_name, reg_name, version, origin in specs:
         if origin is None:
             continue
+        normalized = _key(orig_name)
         is_direct = normalized in direct_names
         if normalized in dev_reachable:
             group = DependencyGroup.DEV

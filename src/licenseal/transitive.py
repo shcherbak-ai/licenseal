@@ -1359,7 +1359,7 @@ def _r_index_closure(
         frontier = nxt
 
     closure = build_lock_dependencies(
-        spec_info,
+        spec_info.values(),
         edges,
         direct_names=prod_roots | dev_roots,
         dev_direct_names=dev_roots,

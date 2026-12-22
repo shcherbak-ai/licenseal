@@ -36,7 +36,7 @@ from licenseal.discovery._read import (
 )
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.r._lock import (
-    SpecInfo,
+    LockSpec,
     build_lock_dependencies,
     hosted_origin,
     source_label_origin,
@@ -129,7 +129,7 @@ def parse_renv_lock(
     scan_root = scan_root or path.parent
     packages = typed_field(path, data, "Packages", dict, '"Packages"') or {}
 
-    spec_info: SpecInfo = {}
+    specs: list[LockSpec] = []
     edges: dict[str, set[str]] = {}
     for key, entry in packages.items():
         if not isinstance(entry, dict):
@@ -149,12 +149,12 @@ def parse_renv_lock(
         if not all(isinstance(r, str) for r in reqs):
             record_unexpected_type(path, _PACKAGES_ENTRY)
         child_names = [r.strip() for r in reqs if isinstance(r, str) and r.strip()]
-        spec_info.setdefault(normalized, (name, version, origin))
+        specs.append((name, version, origin))
         edges.setdefault(normalized, set()).update(_key(c) for c in child_names)
-    record_unread_entries(path, len(packages), len(spec_info))
+    record_unread_entries(path, len(packages), len(specs))
 
     return build_lock_dependencies(
-        spec_info,
+        specs,
         edges,
         direct_names=direct_names,
         dev_direct_names=dev_direct_names,

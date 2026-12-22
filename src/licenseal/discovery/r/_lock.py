@@ -7,18 +7,23 @@ edges but carry no prod/dev marker — group attribution comes from the
 Bundler paths use. A package a lockfile does not source from CRAN (GitHub,
 GitLab, Bitbucket, Bioconductor, a URL, a local path) is emitted with an
 ``origin`` and is never looked up in the CRAN index. A local path inside the
-scanned directory is the project's own code and gets no row.
+scanned directory is the project's own code: it gets no row, and what it
+requires is required by the project itself.
 """
 
 from __future__ import annotations
+
+from collections.abc import Iterable
 
 from licenseal._graph import compute_direct_ancestors
 from licenseal.discovery._origin import UNRECORDED, hosted_git_origin
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
-# name_lower -> (orig_name, version, origin). The origin is empty for a CRAN
+# (name, version, origin) of a lockfile entry. The origin is empty for a CRAN
 # package and None for a local package of this project.
-SpecInfo = dict[str, "tuple[str, str, str | None]"]
+LockSpec = tuple[str, str, "str | None"]
+
+_key = Ecosystem.R.identity
 
 # The git hosting sites a lockfile names as a package source, and their hosts.
 _GIT_HOSTS = {"github": "github.com", "gitlab": "gitlab.com", "bitbucket": "bitbucket.org"}
@@ -64,7 +69,7 @@ def _reachable(edges: dict[str, set[str]], roots: set[str]) -> set[str]:
 
 
 def build_lock_dependencies(
-    spec_info: SpecInfo,
+    specs: Iterable[LockSpec],
     edges: dict[str, set[str]],
     *,
     direct_names: set[str],
@@ -79,9 +84,12 @@ def build_lock_dependencies(
     PROD; otherwise from a DEV root is DEV; an orphan (no path from any root)
     is PROD by conservative default. With ``include_dev=False`` the
     DEV-attributed entries are filtered out.
+
+    A package that ``specs`` holds at two versions or from two sources has a
+    row for each.
     """
-    if not spec_info:
-        return []
+    specs = dict.fromkeys(specs)
+    name_case = {_key(name): name for name, _version, _origin in specs}
 
     # renv.lock / packrat.lock carry no explicit "direct dependency" marker.
     # When the project also declares no direct deps (a lock-only layout with no
@@ -91,9 +99,15 @@ def build_lock_dependencies(
     # stays meaningful instead of collapsing every package to an orphan.
     if not direct_names:
         required = {child for children in edges.values() for child in children}
-        direct_names = {name for name in spec_info if name not in required}
+        direct_names = {name for name in name_case if name not in required}
+    else:
+        # The lockfile lists what the project's own packages require, also
+        # where their DESCRIPTION could not be read.
+        own = [_key(name) for name, _version, origin in specs if origin is None]
+        own_requirements = {child for name in own for child in edges[name]}
+        direct_names = direct_names | own_requirements
+        dev_direct_names = dev_direct_names - own_requirements
 
-    name_case = {lower: orig for lower, (orig, _ver, _origin) in spec_info.items()}
     prod_root_names = direct_names - dev_direct_names
     dev_root_names = dev_direct_names & direct_names
     prod_reachable = _reachable(edges, prod_root_names)
@@ -103,9 +117,10 @@ def build_lock_dependencies(
     ancestors = compute_direct_ancestors(edges, roots_for_attribution)
 
     out: list[Dependency] = []
-    for normalized, (orig_name, version, origin) in spec_info.items():
+    for orig_name, version, origin in specs:
         if origin is None:
             continue
+        normalized = _key(orig_name)
         is_direct = normalized in direct_names
         if normalized in dev_reachable:
             group = DependencyGroup.DEV
