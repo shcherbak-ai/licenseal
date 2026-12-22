@@ -8,43 +8,52 @@ default_stages: [pre-commit]
 # afresh, past the cooldown of the lockfiles and their advisory check.
 repos:
   # These run from the project environment: uv.lock is their only version pin.
+  # pre-commit puts the names of the files after `args`, so a hook that is given
+  # them ends its `args` with `--`: a file named `-h` is then a file.
   - repo: local
     hooks:
       - id: trailing-whitespace
         name: trim trailing whitespace
         entry: uv run trailing-whitespace-fixer
+        args: [--]
         language: system
         types: [text]
       - id: end-of-file-fixer
         name: fix end of files
         entry: uv run end-of-file-fixer
+        args: [--]
         language: system
         types: [text]
       - id: check-yaml
         name: check yaml
         entry: uv run check-yaml
+        args: [--]
         language: system
         types: [yaml]
       - id: check-toml
         name: check toml
         entry: uv run check-toml
+        args: [--]
         language: system
         types: [toml]
       - id: ruff-check
         name: ruff check
         entry: uv run ruff check --force-exclude --fix
+        args: [--]
         language: system
         types_or: [python, pyi, jupyter]
         require_serial: true
       - id: ruff-format
         name: ruff format
         entry: uv run ruff format --force-exclude
+        args: [--]
         language: system
         types_or: [python, pyi, jupyter, markdown]
         require_serial: true
       - id: bandit
         name: bandit
         entry: uv run bandit -c pyproject.toml
+        args: [--]
         language: system
         types: [python]
         require_serial: true
@@ -56,6 +65,7 @@ repos:
       - id: omerta
         name: omerta (no value of .env in the tracked files)
         entry: uv run omerta check
+        args: [--]
         language: system
         types: []
         types_or: [file, symlink]
@@ -126,19 +136,20 @@ repos:
 
   # These run on the Node that npm needs for the development tools
   # (package.json): markdownlint from node_modules (npm ci), with
-  # package-lock.json its only version pin, and the tests of the Claude Code
-  # hook that keeps the agents' browser files in one folder, and of the
-  # settings that start it, with Node's own runner.
+  # package-lock.json its only version pin, through a script that keeps it from
+  # reading a file's name as a glob; and, with Node's own runner, the tests of
+  # that script, of the Claude Code hook that keeps the agents' browser files
+  # in one folder, and of the settings that start it.
   - repo: local
     hooks:
       - id: markdownlint-cli2
         name: markdownlint-cli2
-        entry: node node_modules/markdownlint-cli2/markdownlint-cli2-bin.mjs
+        entry: node scripts/markdownlint.mjs
         language: system
         types: [markdown]
-      - id: claude-hooks
-        name: claude hooks tests
-        entry: node --test .claude/hooks/playwright-files.test.mjs
+      - id: node-tests
+        name: tests of the Node scripts
+        entry: node --test .claude/hooks/playwright-files.test.mjs scripts/markdownlint.test.mjs
         language: system
-        files: ^\.claude/(hooks/|settings\.json$)
+        files: ^\.claude/(hooks/|settings\.json$)|^scripts/markdownlint\.|^package-lock\.json$
         pass_filenames: false
