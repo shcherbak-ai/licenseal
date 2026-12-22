@@ -796,6 +796,222 @@ class TestParseUvLock:
         )
         assert {d.name for d in deps} == {"a", "b", "c"}
 
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_one_version_from_two_sources_is_two_rows(self, tmp_path, reverse):
+        # uv writes an entry for each source of a package. What any of them
+        # requires is reported, whichever comes first.
+        forks = [
+            """
+            [[package]]
+            name = "lib"
+            version = "1.0.0"
+            source = { git = "https://example.org/team/lib?tag=v1#abc123" }
+            dependencies = [{ name = "only-in-fork" }]
+
+            [package.optional-dependencies]
+            fast = [{ name = "fork-speedups" }]
+            """,
+            """
+            [[package]]
+            name = "lib"
+            version = "1.0.0"
+            source = { registry = "https://pypi.org/simple" }
+            dependencies = [{ name = "only-in-release" }]
+
+            [package.optional-dependencies]
+            fast = [{ name = "release-speedups" }]
+            """,
+            """
+            [[package]]
+            name = "Lib"
+            version = "1.0.0"
+            source = { registry = "https://download.example.org/simple" }
+            dependencies = [{ name = "only-in-mirror" }]
+            """,
+        ]
+        children = ("only-in-fork", "fork-speedups", "only-in-release", "release-speedups")
+        path = self._write(
+            tmp_path,
+            'version = 1\n[[package]]\nname = "app"\nsource = { virtual = "." }\n'
+            'dependencies = [{ name = "lib", extra = ["fast"] }]\n'
+            + "".join(textwrap.dedent(e) for e in (reversed(forks) if reverse else forks))
+            + "".join(
+                f'[[package]]\nname = "{name}"\nversion = "2.0"\n'
+                for name in (*children, "only-in-mirror")
+            ),
+        )
+        deps = parse_uv_lock(path, {"lib"}, set(), include_dev=False)
+        assert sorted((d.version_constraint, d.origin) for d in deps if d.depth == 0) == [
+            ("==1.0.0", ""),
+            ("==1.0.0", "git+https://example.org/team/lib@abc123"),
+        ]
+        assert {d.name for d in deps if d.depth} == {*children, "only-in-mirror"}
+
+
+class TestOwnPackageRequirements:
+    """What uv.lock and poetry.lock record for the project's own packages are roots.
+
+    Discovery passes no root here, as for a project whose manifest does not
+    list its dependencies in a form it reads.
+    """
+
+    def _rows(self, tmp_path, content, *, prod=(), dev=(), name="uv.lock"):
+        path = tmp_path / name
+        path.write_text(textwrap.dedent(content), encoding="utf-8")
+        with_dev, without = (
+            parse_python_lockfile(path, set(prod), set(dev), include_dev)
+            for include_dev in (True, False)
+        )
+        rows = {d.name: (d.group.value, d.depth, d.direct_ancestors) for d in with_dev}
+        assert {d.name for d in without} == {n for n, row in rows.items() if row[0] == "prod"}
+        return rows
+
+    _PROJECT = """\
+        version = 1
+        [[package]]
+        name = "app"
+        source = { editable = "." }
+        dependencies = [{ name = "Core.Lib" }]
+
+        [package.optional-dependencies]
+        fast = [{ name = "speedups" }]
+        test = [{ name = "pytest" }]
+
+        [package.dev-dependencies]
+        dev = [{ name = "pytest" }, { name = "mypy" }]
+        typing = [{ name = "mypy" }]
+        gpu = [{ name = "gpu-runtime" }, { name = "mypy" }]
+
+        [[package]]
+        name = "core-lib"
+        version = "1.0"
+        dependencies = [{ name = "leaf" }]
+        [[package]]
+        name = "speedups"
+        version = "1.0"
+        [[package]]
+        name = "pytest"
+        version = "1.0"
+        dependencies = [{ name = "leaf" }, { name = "iniconfig" }]
+        [[package]]
+        name = "mypy"
+        version = "1.0"
+        [[package]]
+        name = "gpu-runtime"
+        version = "1.0"
+        [[package]]
+        name = "leaf"
+        version = "1.0"
+        [[package]]
+        name = "iniconfig"
+        version = "1.0"
+        [[package]]
+        name = "stale"
+        version = "1.0"
+        """
+
+    @pytest.mark.parametrize("dev", [(), ("mypy",)])
+    def test_uv_project(self, tmp_path, dev):
+        # ``mypy`` is production: the group ``gpu`` requires it, and no
+        # development group holds all that ``gpu`` does. ``typing`` alone,
+        # whose one requirement ``dev`` has too, would leave it development.
+        assert self._rows(tmp_path, self._PROJECT, dev=dev) == {
+            "core-lib": ("prod", 0, ()),
+            "speedups": ("prod", 0, ()),
+            "pytest": ("dev", 0, ()),
+            "mypy": ("prod", 0, ()),
+            "gpu-runtime": ("prod", 0, ()),
+            "leaf": ("prod", 1, ("core-lib",)),
+            "iniconfig": ("dev", 1, ("pytest",)),
+        }
+
+    def test_uv_group_that_a_development_group_includes_is_development(self, tmp_path):
+        rows = self._rows(
+            tmp_path,
+            self._PROJECT.replace('gpu = [{ name = "gpu-runtime" }, { name = "mypy" }]', ""),
+        )
+        assert rows["mypy"] == ("dev", 0, ())
+        assert "gpu-runtime" not in rows
+
+    def test_uv_workspace(self, tmp_path):
+        # The requirements of every member count, and so do the groups of a
+        # workspace root that is no package.
+        (tmp_path / "packages" / "a").mkdir(parents=True)
+        rows = self._rows(
+            tmp_path,
+            """\
+            version = 1
+
+            [manifest]
+            members = ["a"]
+
+            [manifest.dependency-groups]
+            dev = [{ name = "server", extras = ["standard"], specifier = ">=1" }]
+
+            [[package]]
+            name = "a"
+            version = "1.0"
+            source = { editable = "packages/a" }
+            dependencies = [{ name = "alpha" }]
+            [[package]]
+            name = "alpha"
+            version = "1.0"
+            [[package]]
+            name = "server"
+            version = "1.0"
+            [package.optional-dependencies]
+            standard = [{ name = "reloader" }]
+            [[package]]
+            name = "reloader"
+            version = "1.0"
+            """,
+        )
+        assert rows == {
+            "alpha": ("prod", 0, ()),
+            "server": ("dev", 0, ()),
+            "reloader": ("dev", 1, ("server",)),
+        }
+
+    def test_poetry_path_package_in_the_project(self, tmp_path):
+        (tmp_path / "libs" / "own").mkdir(parents=True)
+        rows = self._rows(
+            tmp_path,
+            """\
+            [[package]]
+            name = "own"
+            version = "0.1"
+            [package.dependencies]
+            Core_Lib = ">=1"
+            speedups = {version = "*", optional = true}
+            split = [
+                {version = ">=2", markers = "os_name == 'nt'"},
+                {version = ">=1", optional = true},
+            ]
+            [package.source]
+            type = "directory"
+            url = "libs/own"
+            [[package]]
+            name = "core-lib"
+            version = "1.0"
+            [[package]]
+            name = "split"
+            version = "2.0"
+            [[package]]
+            name = "speedups"
+            version = "1.0"
+            [[package]]
+            name = "pytest"
+            version = "1.0"
+            """,
+            dev=["pytest"],
+            name="poetry.lock",
+        )
+        assert rows == {
+            "core-lib": ("prod", 0, ()),
+            "split": ("prod", 0, ()),
+            "pytest": ("dev", 0, ()),
+        }
+
 
 class TestParsePoetryLock:
     def _write(self, tmp_path, content):
@@ -1006,6 +1222,43 @@ class TestParsePoetryLock:
         assert by_name["httpx"].direct_ancestors == ()
         assert by_name["httpcore"].direct_ancestors == ("httpx",)
         assert by_name["certifi"].direct_ancestors == ("httpx",)
+
+    def test_one_version_from_two_sources_is_two_rows(self, tmp_path):
+        path = self._write(
+            tmp_path,
+            """\
+            [[package]]
+            name = "lib"
+            version = "1.0.0"
+            [package.dependencies]
+            only-in-release = "*"
+
+            [[package]]
+            name = "Lib"
+            version = "1.0.0"
+            [package.dependencies]
+            only-in-fork = "*"
+            [package.source]
+            type = "git"
+            url = "https://example.org/team/lib.git"
+            resolved_reference = "abc123"
+
+            [[package]]
+            name = "only-in-release"
+            version = "1.0"
+
+            [[package]]
+            name = "only-in-fork"
+            version = "1.0"
+            """,
+        )
+        deps = parse_poetry_lock(path, {"lib"}, set(), include_dev=False)
+        assert [(d.name, d.origin, d.direct_ancestors) for d in deps] == [
+            ("lib", "", ()),
+            ("Lib", "git+https://example.org/team/lib.git@abc123", ()),
+            ("only-in-release", "", ("Lib",)),
+            ("only-in-fork", "", ("Lib",)),
+        ]
 
 
 class TestParsePythonLockfileDispatch:

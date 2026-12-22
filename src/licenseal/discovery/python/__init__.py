@@ -87,6 +87,15 @@ def table_spec(path: Path, spec: object, what: str) -> tuple[str, frozenset[str]
     return version, frozenset(extra for extra in extras if isinstance(extra, str))
 
 
+def group_for(name: str) -> DependencyGroup:
+    """The group of what an extra, a dependency group, or a package category requires.
+
+    Names are compared under PEP 503, as the tools that read them do.
+    """
+    dev = Ecosystem.PYTHON.identity(name) in DEV_GROUP_NAMES
+    return DependencyGroup.DEV if dev else DependencyGroup.PROD
+
+
 def parse_pep508_dep(dep_str: str) -> tuple[str, str, frozenset[str]]:
     """Parse a PEP 508 string into ``(name, version_constraint, extras)``.
 
