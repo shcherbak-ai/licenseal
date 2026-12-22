@@ -26,6 +26,7 @@ from licenseal.report import (
     _REPORT_NOTE,
     _actionability,
     _detected_license_label,
+    _escape_md,
     _grouped_results,
     _license_url,
     _markdown_license_label,
@@ -212,6 +213,8 @@ def _hostile_report() -> AnalysisReport:
         ],
     )
 
+
+_MIT_LINK = "[MIT](https://spdx.org/licenses/MIT.html)"
 
 # Half of a UTF-16 pair on its own: what an unpaired ``\uD800``-style escape in
 # JSON decodes to. No text encoding can write it.
@@ -2083,6 +2086,42 @@ class TestUntrustedStrings:
         terminal, _ = _make_terminal_console()
         render_table(report, terminal)
 
+    def test_table_prints_emoji_codes_and_markup_as_written(self):
+        # ``:warning:`` is an emoji code of the console and ``[red]`` a tag of
+        # its markup. In a line as in a cell they are characters of the text.
+        text = ":warning: [red]a[/red] [/x] :no_entry: \\[b]"
+        report = AnalysisReport(
+            project_license=text,
+            project_license_assumption=text,
+            results=[
+                _make_result(
+                    text,
+                    text,
+                    RiskLevel.UNKNOWN,
+                    CompatibilityVerdict.UNKNOWN,
+                    reason=f"reason {text}",
+                    source=text,
+                    license_raw=f"raw {text}",
+                    reviewed_license_id=text,
+                    review_note=f"note {text}",
+                )
+            ],
+            read_diagnostics=[
+                ReportDiagnostic(path=f"{kind} {text}", reason=f"why {text}", severity=kind)
+                for kind in ("gap", "estimate")
+            ],
+        )
+        console, buf = _make_console(width=400)
+        render_table(report, console)
+        output = buf.getvalue()
+        assert f"Project license: {text} (assumed: {text})" in output
+        assert f"    gap {text}: why {text}\n" in output
+        assert f"    estimate {text}: why {text}\n" in output
+        assert f"    ? reason {text}\n" in output
+        assert f"(raw: raw {text})" in output
+        assert f"note {text}" in output
+        assert "\u26a0" not in output and "\u26d4" not in output
+
     def test_table_link_targets_are_percent_encoded(self):
         report = AnalysisReport(
             project_license="MIT",
@@ -2140,29 +2179,84 @@ class TestUntrustedStrings:
         assert "**Project license:** \\<b\\>MIT\\</b\\>" in lines
         row = next(line for line in lines if line.startswith("|[a"))
         assert row == (
-            "|[a\\](https://evil.example)\\[b (1.0.0)]"
+            "|[a\\](https\\://evil.example)\\[b (1.0.0)]"
             "(https://www.npmjs.com/package/a%5D%28https%3A//evil.example%29%5Bb)"
             "|npm|prod|[my dir/(group)/package.json](my%20dir/%28group%29/package.json)"
-            "|!\\[x\\](https://evil.example/p.png)\\<img/src=x\\>\\|\\`code\\`\\\\"
+            "|!\\[x\\](https\\://evil.example/p.png)\\<img/src=x\\>\\|\\`code\\`\\\\"
             "|unknown|?|"
         )
         child = next(line for line in lines if "└─ [child (2.0.0)]" in line)
-        assert "(also: \\[other\\](https://evil.example))|npm|" in child
+        assert "(also: \\[other\\](https\\://evil.example))|npm|" in child
         assert (
-            "- ? a\\](https://evil.example)\\[b declares "
-            "'!\\[x\\](https://evil.example/p.png)\\<img/src=x\\>\\|\\`code\\`\\\\' "
+            "- ? a\\](https\\://evil.example)\\[b declares "
+            "'!\\[x\\](https\\://evil.example/p.png)\\<img/src=x\\>\\|\\`code\\`\\\\' "
             "which did not resolve"
         ) in lines
         assert (
             "|[child (2.0.0)](https://www.npmjs.com/package/child)"
             "|UNKNOWN (raw: \\<script\\>\\|raw)|[MIT](https://spdx.org/licenses/MIT.html)"
-            "|see \\[the notes\\](https://evil.example) \\| \\`x\\` \\<b\\>|"
+            "|see \\[the notes\\](https\\://evil.example) \\| \\`x\\` \\<b\\>|"
         ) in lines
         # No cell can add or remove a column: with escaped pipes set aside,
         # each dependency row still has its eight delimiters.
         for line in lines:
             if "|npm|" in line:
                 assert len(re.sub(r"\\.", "", line).split("|")) == 9
+
+    @pytest.mark.parametrize(
+        ("text", "escaped"),
+        [
+            # A character reference, which would show another character.
+            ("a &#x202E; b", "a \\&#x202E; b"),
+            ("&amp;lt;", "\\&amp;lt;"),
+            ("this & that", "this & that"),
+            # What GitHub makes a link of without any markup.
+            ("see http://example.test/x", "see http\\://example.test/x"),
+            ("HTTPS://example.test", "HTTPS\\://example.test"),
+            ("www.example.test WWW.example.test", "www\\.example.test WWW\\.example.test"),
+            # A backslash does not stop GitHub from linking an e-mail address.
+            ("by some.one+x@mail.example.test", "by some.one+x<!-- -->@mail.example.test"),
+            ("mailto:a@b_.test", "mailto:a<!-- -->@b\\_.test"),
+            ("a@b@example.test", "a@b<!-- -->@example.test"),
+            # Not addresses: a scope, and a version, which ends in a digit.
+            ("@scope/pkg.js pkg@1.2.3", "@scope/pkg.js pkg@1.2.3"),
+            # Emphasis and strikethrough; an underscore inside a word is neither.
+            ("__init__ _x_ a_b a__b", "\\_\\_init\\_\\_ \\_x\\_ a_b a\\_\\_b"),
+            ("~~gone~~", "\\~\\~gone\\~\\~"),
+        ],
+    )
+    def test_markdown_leaves_nothing_live(self, text, escaped):
+        report = AnalysisReport(
+            project_license="MIT",
+            results=[
+                _make_result(
+                    text,
+                    "MIT",
+                    RiskLevel.PERMISSIVE,
+                    CompatibilityVerdict.UNKNOWN,
+                    ecosystem=Ecosystem.NPM,
+                    reason=f"reason {text}",
+                    source=text,
+                    license_raw=text,
+                    reviewed_license_id="MIT",
+                    review_note=f"note {text}",
+                )
+            ],
+            read_diagnostics=[_gap(f"path {text}", f"why {text}")],
+        )
+        lines = render_markdown(report).splitlines()
+        assert f"- ? reason {escaped}" in lines
+        assert any(
+            line.endswith(f"|MIT (raw: {escaped})|{_MIT_LINK}|note {escaped}|") for line in lines
+        )
+        assert any(f"|[{escaped}](" in line and f"|npm|prod|[{escaped}](" in line for line in lines)
+        assert any(line.startswith(f"|[path {escaped}](") for line in lines)
+        assert any(line.endswith(f"|why {escaped}|") for line in lines)
+
+    def test_markdown_escape_of_long_text_is_linear(self):
+        # Text that keeps the look-ahead for an address going, but holds none.
+        for text in ("@" * 200_000, "a@" + "1." * 100_000, "a@b" * 60_000, "a@" + "_" * 200_000):
+            assert _escape_md(text).replace("\\", "") == text
 
     def test_markdown_shows_asterisks_as_characters(self):
         report = AnalysisReport(
@@ -2461,7 +2555,7 @@ class TestAnalysisGaps:
         assert (
             "|[we\\|ird \\[dir\\]/\\<b\\>/pyproject.toml]"
             "(we%7Cird%20%5Bdir%5D/%3Cb%3E/pyproject.toml)"
-            "|references '\\[x\\](https://evil.example)\\\\x1b\\[2J', "
+            "|references '\\[x\\](https\\://evil.example)\\\\x1b\\[2J', "
             "which is not \\`relative\\` \\| \\<i\\>|"
         ) in md.splitlines()
         assert not _RAW_CONTROL.search(md)

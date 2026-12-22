@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path, PurePath
 from typing import Any
 from urllib.parse import SplitResult, quote, urlsplit
 
 from rich.console import Console
-from rich.markup import escape as _escape_markup
 from rich.style import Style
 from rich.table import Table
 from rich.text import Text
@@ -43,7 +43,17 @@ _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # and isolate controls. The zero-width characters are not among them: a
 # joiner is part of the spelling in some scripts.
 _SHOWN_AS_CODE_POINT = re.compile(r"[\ud800-\udfff\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
-_MARKDOWN_SPECIALS = re.compile(r"[\\`\[\]<>|*]")
+_MARKDOWN_SPECIALS = re.compile(
+    r"""
+    [\\`\[\]<>|*~]
+    | &(?=[\#0-9A-Za-z])           # a character reference
+    | (?<![^\W_])_ | _(?![^\W_])  # emphasis, which no underscore inside a word starts
+    | :(?=//)                     # a bare URL
+    | (?<=www)\.                  # a bare host
+    | (?<=[0-9A-Za-z.+_-])@(?=[0-9A-Za-z._-]*\.[0-9A-Za-z_-]*[A-Za-z])  # an e-mail address
+    """,
+    re.VERBOSE | re.IGNORECASE,
+)
 
 
 def _printable(value: str) -> str:
@@ -76,18 +86,21 @@ def _escape_md(value: str) -> str:
 
     Backslash-escapes what would end the cell (``|``) or start markup the
     string must not introduce: a link or an image (``[``, ``]``), a code span
-    (a backtick), raw HTML or an autolink (``<``, ``>``), emphasis (``*``),
-    and the backslash itself. Parentheses only act as link syntax directly
-    after a closing bracket, which is escaped, so they are left alone. So is
-    an underscore: it is common in package names, and inside a word it
-    starts no emphasis.
+    (a backtick), raw HTML or an autolink (``<``, ``>``), a character
+    reference (``&``), emphasis (``*``, ``_``), strikethrough (``~``), and the
+    backslash itself. Parentheses only act as link syntax directly after a
+    closing bracket, which is escaped, so they are left alone. So is an
+    underscore inside a word: it is common in package names.
+
+    A bare URL, a ``www.`` host and an e-mail address become links without
+    any markup. The first two are stopped by a backslash. GitHub links an
+    address in the text it has already unescaped, so an empty comment, which
+    is not displayed, splits the address instead.
     """
-    return _MARKDOWN_SPECIALS.sub(r"\\\g<0>", _printable(value))
-
-
-def _rich_escape(value: str) -> str:
-    """Escape a string for interpolation into Rich console markup."""
-    return _escape_markup(_printable(value))
+    return _MARKDOWN_SPECIALS.sub(
+        lambda match: "<!-- -->@" if match.group() == "@" else f"\\{match.group()}",
+        _printable(value),
+    )
 
 
 def _url_quote(value: str) -> str:
@@ -447,19 +460,19 @@ def _license_mark(result: CompatibilityResult) -> str:
     return _ESTIMATE_MARK if "license" in _estimated_fields(result) else ""
 
 
-def _package_label(result: CompatibilityResult) -> str:
+def _package_label(result: CompatibilityResult, escape: Callable[[str], str] = _printable) -> str:
     """Render the package label with the resolved version when available.
 
-    An estimated version is written ``~1.2.3``. The mark is ASCII and is not
-    one of the characters the Markdown escaping rewrites, so it reads the same
-    in every format and on every stdout encoding.
+    An estimated version is written ``~1.2.3``. The mark is ASCII, and
+    ``escape`` is applied to the name and the version only, so the mark reads
+    the same in every format and on every stdout encoding.
     """
-    name = result.license_info.dependency.name
+    name = escape(result.license_info.dependency.name)
     resolved_version = result.license_info.resolved_version
     if not resolved_version:
         return name
     mark = _ESTIMATE_MARK if "version" in _estimated_fields(result) else ""
-    return f"{name} ({mark}{resolved_version})"
+    return f"{name} ({mark}{escape(resolved_version)})"
 
 
 def _rich_link(label: str, url: str) -> Text:
@@ -478,10 +491,17 @@ def _markdown_link(label: str, url: str) -> str:
     ``url`` must already be percent-encoded (see :func:`_url_quote`): a space
     or an unbalanced parenthesis in it would end the link target early.
     """
-    escaped = _escape_md(label)
-    if not url:
-        return escaped
-    return f"[{escaped}]({url})"
+    return _markdown_target(_escape_md(label), url)
+
+
+def _markdown_package_link(result: CompatibilityResult) -> str:
+    """Render the package label as a Markdown link to the package's page."""
+    return _markdown_target(_package_label(result, _escape_md), _package_url(result))
+
+
+def _markdown_target(escaped_label: str, url: str) -> str:
+    """Put a label that is Markdown already on ``url``, when there is one."""
+    return f"[{escaped_label}]({url})" if url else escaped_label
 
 
 def _markdown_row(values: list[str]) -> str:
@@ -849,19 +869,20 @@ def render_table(
     )
     console.print()
 
-    # A reason is printed as written (``highlight=False``): the console's own
-    # highlighting would style the number inside a license ID, a quoted
-    # value, or a path, in colours that mean a verdict elsewhere in the report.
+    # A reason is printed as written, in a ``Text``. In a plain string the
+    # console would read markup tags and emoji codes, and its highlighting
+    # would style the number inside a license ID, a quoted value, or a path,
+    # in colours that mean a verdict elsewhere in the report.
     if gaps:
         console.print(f"  [bold]Analysis gaps[/bold] ({_GAP_NOTE}):")
         for label, _, reason in _gap_rows(gaps):
-            console.print(f"    {_rich_escape(label)}: {_rich_escape(reason)}", highlight=False)
+            console.print(Text(f"    {_printable(label)}: {_printable(reason)}"))
         console.print()
 
     if estimates:
         console.print(f"  [bold]Estimates[/bold] ({_ESTIMATE_NOTE}):")
         for label, _, reason in _gap_rows(estimates):
-            console.print(f"    {_rich_escape(label)}: {_rich_escape(reason)}", highlight=False)
+            console.print(Text(f"    {_printable(label)}: {_printable(reason)}"))
         console.print()
 
     # Show reasons for non-ok results
@@ -869,8 +890,8 @@ def render_table(
     if detail_results:
         console.print("  [bold]Details:[/bold]")
         for result in detail_results:
-            icon = _glyphs(_VERDICT_ICONS[result.verdict], console.encoding)
-            console.print(f"    {icon} {_rich_escape(result.reason)}", highlight=False)
+            icon = Text.from_markup(_glyphs(_VERDICT_ICONS[result.verdict], console.encoding))
+            console.print(Text.assemble("    ", icon, f" {_printable(result.reason)}"))
         console.print()
 
     reviewed_results = _reviewed_results(grouped)
@@ -985,7 +1006,7 @@ def render_markdown(report: AnalysisReport, *, encoding: str = "utf-8") -> str:
     for result in grouped:
         dep = result.license_info.dependency
         icon = _VERDICT_MD_ICONS[result.verdict]
-        link = _markdown_link(_package_label(result), _package_url(result))
+        link = _markdown_package_link(result)
         suffix = _escape_md(_other_ancestors_suffix(result))
         package_cell = (
             f"{_TRANSITIVE_PREFIX}{link}{suffix}" if dep.is_transitive else f"{link}{suffix}"
@@ -1065,7 +1086,7 @@ def render_markdown(report: AnalysisReport, *, encoding: str = "utf-8") -> str:
             lines.append(
                 _markdown_row(
                     [
-                        _markdown_link(_package_label(result), _package_url(result)),
+                        _markdown_package_link(result),
                         _escape_md(_detected_license_label(result)),
                         _markdown_license_label(result.license_info.reviewed_license_id),
                         _escape_md(result.license_info.review_note),

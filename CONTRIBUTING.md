@@ -35,7 +35,7 @@ Runs automatically on every commit:
 - **vulture** — dead-code detection on `src/`
 - **validate-spdx-ids** — verify SPDX IDs referenced in `src/licenseal/analysis/` exist in the vendored canonical list
 - **file hygiene** — `trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-toml`
-- **tests of the Node scripts** — the tests of the Claude Code hook in `.claude/hooks/`, of the settings that start it, and of the script that runs markdownlint, with `node --test`
+- **tests of the Node scripts** — the tests of the Claude Code hook in `.claude/hooks/`, of the settings that start it, of the script that runs markdownlint, and of the Markdown report as a Markdown reader renders it, with `node --test`
 - **commitizen** — commit messages follow Conventional Commits (`fix: …`, `feat: …`)
 
 Manual run:

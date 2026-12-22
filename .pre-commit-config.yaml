@@ -139,7 +139,8 @@ repos:
   # package-lock.json its only version pin, through a script that keeps it from
   # reading a file's name as a glob; and, with Node's own runner, the tests of
   # that script, of the Claude Code hook that keeps the agents' browser files
-  # in one folder, and of the settings that start it.
+  # in one folder, of the settings that start it, and of the Markdown report as
+  # a Markdown reader renders it.
   - repo: local
     hooks:
       - id: markdownlint-cli2
@@ -149,7 +150,7 @@ repos:
         types: [markdown]
       - id: node-tests
         name: tests of the Node scripts
-        entry: node --test .claude/hooks/playwright-files.test.mjs scripts/markdownlint.test.mjs
+        entry: node --test .claude/hooks/playwright-files.test.mjs scripts/markdownlint.test.mjs scripts/report_markdown.test.mjs
         language: system
-        files: ^\.claude/(hooks/|settings\.json$)|^scripts/markdownlint\.|^package-lock\.json$
+        files: ^\.claude/(hooks/|settings\.json$)|^scripts/(markdownlint|report_markdown)\.|^src/licenseal/report\.py$|^package-lock\.json$
         pass_filenames: false
