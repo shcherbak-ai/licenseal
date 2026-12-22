@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import textwrap
 
+from licenseal.discovery._origin import UNRECORDED
 from licenseal.discovery.rust.lockfiles import (
     find_rust_lockfiles,
     parse_cargo_lock,
 )
-from licenseal.models import DependencyGroup
+from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
@@ -211,14 +212,16 @@ class TestParseCargoLock:
             """,
         )
         for prod in (set(), {"tokio"}):
-            deps, known = parse_cargo_lock(
+            deps, rowless = parse_cargo_lock(
                 path, prod_root_names=prod, dev_root_names=set(), include_dev=False
             )
             assert {(d.name, d.group, d.depth, d.direct_ancestors) for d in deps} == {
                 ("serde", DependencyGroup.PROD, 1, ()),
                 ("serde_derive", DependencyGroup.PROD, 1, ()),
             }
-            assert known == {"myapp", "serde", "serde_derive"}
+            assert rowless == [
+                Dependency("myapp", "==0.1.0", Ecosystem.RUST, origin=UNRECORDED),
+            ]
 
     def test_dev_attribution_via_dev_root(self, tmp_path):
         path = _write(
@@ -333,11 +336,10 @@ class TestParseCargoLock:
     def test_handles_non_list_packages_field(self, tmp_path):
         path = tmp_path / "Cargo.lock"
         path.write_text("version = 3\npackage = 'oops'\n")
-        deps, known = parse_cargo_lock(
+        result = parse_cargo_lock(
             path, prod_root_names=set(), dev_root_names=set(), include_dev=False
         )
-        assert deps == []
-        assert known == set()
+        assert result == ([], [])
 
     def test_skips_non_dict_package_entries(self, tmp_path):
         # Hand-craft TOML where `package` is a flat array containing non-table
@@ -478,11 +480,9 @@ class TestParseCargoLock:
         2. Track its edges so the BFS reaches its lockfile-resolved
            children — those children ARE registry-sourced and need
            emitting with the patched dep as their direct ancestor.
-        3. Surface the patched dep's name via the returned known-names set
-           so the upstream walker doesn't treat it as uncovered and
-           registry-walk the unpatched crates.io version (which would pull
-           a different transitive set — the phantom-version bug seen on
-           Cargo workspaces with patched crates before this fix).
+        The row covers the declaration, so that the upstream walker does not
+        registry-walk the unpatched crates.io version, which would pull a
+        different transitive set.
         """
         path = _write(
             tmp_path,
@@ -503,7 +503,7 @@ class TestParseCargoLock:
             source = "{_REGISTRY}"
             """,
         )
-        deps, known = parse_cargo_lock(
+        deps, rowless = parse_cargo_lock(
             path,
             prod_root_names={"patched-root"},
             dev_root_names=set(),
@@ -520,5 +520,49 @@ class TestParseCargoLock:
         assert real_child.direct_ancestors == ("patched-root",)
         assert real_child.depth == 1
         assert real_child.group == DependencyGroup.PROD
-        assert "patched-root" in known
-        assert "real-child" in known
+        assert rowless == []
+
+    def test_crate_of_the_scan_has_no_edges(self, tmp_path):
+        # The lockfile lists the dev dependencies of the project's own crate
+        # with the others. The published crate of the same name is a root;
+        # the test tool is the own crate's, and must not become production.
+        path = _write(
+            tmp_path,
+            f"""\
+            version = 4
+
+            [[package]]
+            name = "codec"
+            version = "1.4.0"
+            dependencies = ["codec 2.0.0", "test-tool"]
+
+            [[package]]
+            name = "codec"
+            version = "2.0.0"
+            source = "{_REGISTRY}"
+            dependencies = ["under-codec"]
+
+            [[package]]
+            name = "test-tool"
+            version = "1.0.0"
+            source = "{_REGISTRY}"
+
+            [[package]]
+            name = "under-codec"
+            version = "1.0.0"
+            source = "{_REGISTRY}"
+            """,
+        )
+        deps, rowless = parse_cargo_lock(
+            path,
+            prod_root_names={"codec"},
+            dev_root_names={"test-tool"},
+            include_dev=True,
+            scanned={"codec"},
+        )
+        assert [(d.name, d.version_constraint, d.group, d.depth) for d in deps] == [
+            ("codec", "==2.0.0", DependencyGroup.PROD, 0),
+            ("test-tool", "==1.0.0", DependencyGroup.DEV, 0),
+            ("under-codec", "==1.0.0", DependencyGroup.PROD, 1),
+        ]
+        assert [(d.name, d.version_constraint) for d in rowless] == [("codec", "==1.4.0")]

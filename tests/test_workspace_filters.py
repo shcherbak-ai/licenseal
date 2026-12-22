@@ -130,10 +130,11 @@ class TestCargoMemberNamedInAnotherCase:
     def _project(self, root: Path) -> None:
         _write(root / "Cargo.toml", '[workspace]\nmembers = ["core-lib", "app"]\n')
         _write(root / "core-lib" / "Cargo.toml", _cargo("core-lib"))
-        # A version-only reference to the member, in another case.
+        # A reference to the member, in another case, that does not say where
+        # it is: the workspace root does not declare it.
         _write(
             root / "app" / "Cargo.toml",
-            _cargo("app", 'Core-Lib = "0.1"\nreal = "=1.0.0"\n'),
+            _cargo("app", 'Core-Lib = { workspace = true }\nreal = "=1.0.0"\n'),
         )
         _mock_crate("real", "1.0.0")
         _refuse_everything_else()
@@ -143,7 +144,7 @@ class TestCargoMemberNamedInAnotherCase:
     def test_member_is_not_looked_up(self, tmp_path, mode):
         self._project(tmp_path)
 
-        result, data = _check_json(tmp_path, mode, *_FLAGS)
+        result, data = _check_json(tmp_path, mode, "--no-strict", *_FLAGS)
 
         assert result.exit_code == 0
         assert [dep["name"] for dep in data["dependencies"]] == ["real"]
@@ -218,7 +219,7 @@ _MEMBER_IN_ANOTHER_CASE: dict[str, dict[str, str]] = {
     },
     "rust": {
         "core-lib/Cargo.toml": _cargo("core-lib"),
-        "app/Cargo.toml": _cargo("app", 'Core-Lib = "0.1"\n'),
+        "app/Cargo.toml": _cargo("app", "Core-Lib = { workspace = true }\n"),
     },
     "php": {
         "composer.json": json.dumps(

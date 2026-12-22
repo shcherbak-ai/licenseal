@@ -714,6 +714,104 @@ class TestUvLock:
         assert diags == []
 
 
+_CARGO_MANIFEST = """\
+[package]
+name = "app"
+
+[dependencies]
+serde = "1"
+
+[dev-dependencies]
+tester = "2"
+"""
+_CARGO_UNPINNED = {("serde", "1", PROD), ("tester", "2", DEV)}
+_CARGO_PINNED = {("serde", "==1.0.0", PROD), ("inner", "==0.3.0", PROD), ("tester", "==2.0.0", DEV)}
+
+
+def _cargo(tmp_path: Path, content: str) -> Path:
+    _write(tmp_path / "Cargo.toml", _CARGO_MANIFEST)
+    return _write(tmp_path / "Cargo.lock", content)
+
+
+class TestCargoLock:
+    _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+    _PACKAGES = f"""\
+
+    [[package]]
+    name = "app"
+    version = "0.1.0"
+    dependencies = ["serde", "tester"]
+
+    [[package]]
+    name = "inner"
+    version = "0.3.0"
+    source = "{_REGISTRY}"
+
+    [[package]]
+    name = "serde"
+    version = "1.0.0"
+    source = "{_REGISTRY}"
+    dependencies = ["inner"]
+
+    [[package]]
+    name = "tester"
+    version = "2.0.0"
+    source = "{_REGISTRY}"
+    """
+    _UNREADABLE = '\n[[package]]\nname = "serde"\n\n[[package]]\nname = "tester"\n'
+
+    @pytest.mark.parametrize(
+        ("version", "note"),
+        [("5", _NEWER), ("40", _NEWER), ("2", _UNKNOWN), ('"x"', _UNKNOWN), ("[4]", _UNKNOWN)],
+    )
+    def test_version_not_on_the_list_is_read_and_noted_without_a_gap(
+        self, tmp_path: Path, version, note
+    ):
+        lock = _cargo(tmp_path, f"version = {version}\n" + self._PACKAGES)
+        rows, diags = _resolve(tmp_path)
+        assert rows == _CARGO_PINNED
+        assert _notes(diags) == {(lock, note, False)}
+
+    def test_newer_version_with_no_readable_entry_is_a_gap(self, tmp_path: Path):
+        lock = _cargo(tmp_path, "version = 5\n" + self._UNREADABLE)
+        rows, diags = _resolve(tmp_path)
+        assert rows == _CARGO_UNPINNED
+        assert _notes(diags) == {(lock, _NEWER, False), (lock, _UNREAD, True)}
+
+    @pytest.mark.parametrize("header", ["version = 3\n", "version = 4\n", ""])
+    def test_known_or_undeclared_version_is_read(self, tmp_path: Path, header):
+        # Formats 1 and 2 declare no version.
+        _cargo(tmp_path, header + self._PACKAGES)
+        rows, diags = _resolve(tmp_path)
+        assert rows == _CARGO_PINNED
+        assert diags == []
+
+    def test_no_package_with_a_version_is_a_gap(self, tmp_path: Path):
+        lock = _cargo(tmp_path, "version = 4\n" + self._UNREADABLE)
+        rows, diags = _resolve(tmp_path)
+        assert rows == _CARGO_UNPINNED
+        assert _gaps(diags) == {(lock, _UNREAD)}
+
+    @pytest.mark.parametrize(
+        "packages",
+        ["", '\n[[package]]\nname = "app"\nversion = "0.1.0"\n'],
+        ids=["no-packages", "own-crate-only"],
+    )
+    def test_lockfile_of_a_project_with_no_dependencies_is_clean(self, tmp_path: Path, packages):
+        _write(tmp_path / "Cargo.toml", '[package]\nname = "app"\n')
+        _write(tmp_path / "Cargo.lock", "version = 4\n" + packages)
+        rows, diags = _resolve(tmp_path)
+        assert rows == set()
+        assert diags == []
+
+    def test_only_dev_packages_without_dev_is_clean(self, tmp_path: Path):
+        _write(tmp_path / "Cargo.toml", '[dev-dependencies]\ntester = "2"\n')
+        _write(tmp_path / "Cargo.lock", "version = 4\n" + self._PACKAGES)
+        rows, diags = _resolve(tmp_path, include_dev=False)
+        assert rows == set()
+        assert diags == []
+
+
 class TestPoetryLock:
     _PACKAGES = """\
     [[package]]

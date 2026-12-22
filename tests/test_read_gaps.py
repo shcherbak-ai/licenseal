@@ -551,8 +551,8 @@ class TestCargoLockGaps:
         lock = tmp_path / "Cargo.lock"
         lock.write_text("this is = = not toml", encoding="utf-8")
         with collect_read_diagnostics() as diags:
-            deps, known = parse_cargo_lock(lock, set(), set(), include_dev=True)
-        assert deps == [] and known == set()
+            result = parse_cargo_lock(lock, set(), set(), include_dev=True)
+        assert result == ([], [])
         assert any(d.is_gap and "not valid TOML" in d.reason for d in diags)
 
 

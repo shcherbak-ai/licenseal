@@ -13,7 +13,9 @@ What licenseal reads in a Cargo project. The rules that hold for every ecosystem
 
 ## What is read
 
-With a `Cargo.lock`, the locked graph is reported as it is.
+- With a `Cargo.lock`, the locked graph is reported as it is.
+- `[build_dependencies]` and `[dev_dependencies]`, which cargo accepts before edition 2024, are read like the hyphenated tables. Where a manifest has both spellings, the hyphenated one counts, as it does for cargo.
+- A `workspace = true` dependency has the version and source that the workspace root declares. When the root is not in the scanned directory, the dependency is `UNKNOWN` unless a `Cargo.lock` pins it, and the manifest is an [analysis gap](../concepts/check-failures.md#analysis-gaps): scan the workspace root instead.
 
 ## Dev dependencies
 
@@ -25,7 +27,9 @@ These are reported as [off-registry dependencies](../concepts/off-registry.md):
 
 - a `git = …` dependency;
 - a `path = …` the scan does not read;
-- a crate that a `[patch]` or `[replace]` entry points at either.
+- a crate that a `[patch]` or `[replace]` entry of its workspace points at either.
+
+A dependency declared by version alone is looked up on crates.io, even when the project has a crate of that name.
 
 ## Not evaluated
 

@@ -11,19 +11,26 @@ of the scanned workspace; the lockfile does not say which is which, so such a
 crate is a row only when the caller names an origin for it: the path a
 Cargo.toml of the scan declares it from, when the scan does not read that
 path, or an unrecorded source when a Cargo.toml declares it by version only
-and none locates it. Every crate stays in the edge graph, row or not, so the
-registry crates only it pulls in are attributed to it.
+and none locates it. A crate without a row stays in the edge graph, so the
+registry crates only it pulls in are attributed to it, except a crate of the
+scan, whose Cargo.toml declares them.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Container, Mapping
 from pathlib import Path
 from typing import Any, cast
 
 from licenseal._graph import compute_direct_ancestors
-from licenseal.discovery._origin import git_origin, url_origin
-from licenseal.discovery._read import load_toml
+from licenseal.discovery._origin import UNRECORDED, git_origin, url_origin
+from licenseal.discovery._read import (
+    check_lockfile_version,
+    load_toml,
+    record_unexpected_type,
+    record_unread_entries,
+    typed_field,
+)
 from licenseal.discovery._walk import walk_project_files
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
@@ -34,6 +41,10 @@ _key = Ecosystem.RUST.identity
 # A ``source`` that names a registry: crates.io, or another one. Either way
 # the crate is looked up on crates.io by name.
 _REGISTRY_PREFIXES = ("registry+", "sparse+")
+
+# The formats this parser was written for. Older ones declare no version, and
+# list the same packages.
+_KNOWN_VERSIONS = frozenset({3, 4})
 
 
 def find_rust_lockfiles(
@@ -105,8 +116,9 @@ def parse_cargo_lock(
     dev_root_names: set[str],
     include_dev: bool,
     origins: Mapping[str, str | None] | None = None,
-) -> tuple[list[Dependency], set[str]]:
-    """Parse a `Cargo.lock` into ``(deps_list, all_known_names)``.
+    scanned: Container[str] = frozenset(),
+) -> tuple[list[Dependency], list[Dependency]]:
+    """Parse a `Cargo.lock` into ``(rows, rowless)``.
 
     Reverse-BFS from prod and dev root sets attributes group + direct
     ancestors per crate. A crate no root reaches is dropped, unless the
@@ -123,70 +135,51 @@ def parse_cargo_lock(
     workspace, a path that the scan reads, a path dependency of a crate it
     does not read) is no row.
 
-    ``all_known_names`` is the lowercased names of every package in the
-    lockfile, registry-sourced or not. Callers in ``transitive.py`` use
-    this to decide which discovery-emitted direct deps need a
-    registry-walk fallback: a dep that's in the lockfile under a git or
-    path source (commonly via ``[patch.crates-io]``) appears in this set
-    but not in ``deps_list``, and re-fetching it from crates.io would
-    pull a different version than what's actually built. Without this
-    set, ``_walk_uncovered`` would treat patched deps as uncovered and
-    pull phantom transitives from the registry-latest version: chains
-    of crates the patched build never compiles. Cargo workspaces that
-    patch registry crates are where this shows up.
+    ``rowless`` holds an entry for each crate without a row, at its locked
+    version and with an unrecorded source. It is never reported. It tells
+    ``transitive.py`` that a declaration its version satisfies is built from
+    a path: fetching the crate of that name from crates.io would report
+    another version than what is built, and its different transitive set
+    (chains of crates the project never compiles). A declaration on another
+    version is not covered by it: a crate can depend on another published
+    version of itself.
 
-    A crate with no row is still tracked in the edge graph, so the BFS can
-    traverse through it to its resolved children, and is included in
-    ``all_known_names`` so the coverage check upstream is correct.
+    ``scanned`` holds the names of the crates whose Cargo.toml the scan
+    reads. What such a crate requires is declared there, split into prod and
+    dev; the lockfile lists both together. So a crate without a row that is one
+    of them has no edges: they would make a dev dependency of the project a
+    production dependency of whatever has the crate's name. Any other crate
+    without a row is in the graph, so that the BFS can traverse it.
     """
     data = load_toml(path)
     if data is None:
-        return [], set()
+        return [], []
+    check_lockfile_version(path, data.get("version"), _KNOWN_VERSIONS)
 
-    packages = data.get("package", [])
-    if not isinstance(packages, list):
-        return [], set()
-
+    packages = typed_field(path, data, "package", list) or []
     raw_pkgs: list[tuple[str, str, str]] = []  # (name, version, origin)
+    rowless: list[Dependency] = []
     name_case: dict[str, str] = {}
     edges: dict[str, set[str]] = {}
     seen: set[tuple[str, str, str]] = set()
-    all_known_names: set[str] = set()
     for raw in packages:
         if not isinstance(raw, dict):
+            record_unexpected_type(path, "an entry of package")
             continue
         pkg = cast("dict[str, Any]", raw)
-        name = pkg.get("name")
-        version = pkg.get("version")
-        if not isinstance(name, str) or not isinstance(version, str):
+        name = typed_field(path, pkg, "name", str, "an entry of package")
+        version = typed_field(path, pkg, "version", str, "an entry of package")
+        if not name or not version:
             continue
 
         normalized = _key(name)
-        all_known_names.add(normalized)
 
         # One version of a crate can be locked from two sources (the
         # registry release beside a git fork of it): each is an entry.
-        source = pkg.get("source")
-        source = source if isinstance(source, str) else ""
+        source = typed_field(path, pkg, "source", str, "an entry of package") or ""
         if (normalized, version, source) in seen:
             continue
         seen.add((normalized, version, source))
-
-        deps_field = pkg.get("dependencies", [])
-        children: list[str] = []
-        if isinstance(deps_field, list):
-            for entry in deps_field:
-                if not isinstance(entry, str):
-                    continue
-                # Entries are either "name", "name 1.2.3", or "name 1.2.3 (registry+...)"
-                child_name = entry.split(" ", 1)[0]
-                if child_name:
-                    children.append(_key(child_name))
-
-        # Always populate edges + name_case so BFS can traverse through git /
-        # path / local crates to their registry-sourced children.
-        name_case[normalized] = name
-        edges.setdefault(normalized, set()).update(children)
 
         origin: str | None
         if not source:
@@ -201,8 +194,22 @@ def parse_cargo_lock(
             origin = git_origin(location, commit)
         else:
             origin = url_origin(source)
-        if origin is not None:
+        if origin is None:
+            rowless.append(Dependency(name, f"=={version}", Ecosystem.RUST, origin=UNRECORDED))
+            if normalized in scanned:
+                continue
+        else:
             raw_pkgs.append((name, version, origin))
+
+        name_case[normalized] = name
+        children = edges.setdefault(normalized, set())
+        for entry in typed_field(path, pkg, "dependencies", list, "an entry of package") or []:
+            if isinstance(entry, str):
+                # Entries are either "name", "name 1.2.3", or "name 1.2.3 (registry+...)"
+                children.add(_key(entry.split(" ", 1)[0]))
+            else:
+                record_unexpected_type(path, "an entry of package")
+    record_unread_entries(path, len(packages), len(seen))
 
     group_by_name, ancestors_by_name = _attribute(edges, name_case, prod_root_names, dev_root_names)
 
@@ -226,4 +233,4 @@ def parse_cargo_lock(
                 origin=origin,
             )
         )
-    return out, all_known_names
+    return out, rowless

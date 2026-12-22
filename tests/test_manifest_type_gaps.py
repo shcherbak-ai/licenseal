@@ -463,6 +463,86 @@ class TestPyproject:
         assert _gaps(diags) == {(manifest, _reason("project"))}
 
 
+class TestCargoToml:
+    _GOOD = '\n[build-dependencies]\nkept = "1.0"\n'
+
+    @pytest.mark.parametrize(
+        ("content", "what"),
+        [
+            ('dependencies = ["serde"]\n', "dependencies"),
+            ('dependencies = "serde"\n', "dependencies"),
+            ("dev-dependencies = 3\n", "dev-dependencies"),
+            ("dev_dependencies = 3\n", "dev_dependencies"),
+            ("target = []\n", "target"),
+            ('[target]\n"cfg(unix)" = "x"\n', "an entry of target"),
+            ('[target."cfg(unix)"]\ndependencies = []\n', "target.*.dependencies"),
+            ("[dependencies]\nserde = 1\n", "an entry of dependencies"),
+            ('[dependencies]\nserde = ["1"]\n', "an entry of dependencies"),
+            ("[dependencies]\nserde = { version = 1 }\n", "`version` of an entry of dependencies"),
+            ("[target.x.dependencies]\nserde = 1\n", "an entry of target.*.dependencies"),
+            ("package = []\n", "package"),
+            ("[package]\nname = 3\n", "package.name"),
+            ("workspace = []\n", "workspace"),
+            ("[workspace]\ndependencies = []\n", "workspace.dependencies"),
+            ("patch = []\n", "patch"),
+            ("[patch]\ncrates-io = []\n", "an entry of patch"),
+            ("[patch.crates-io]\nserde = 1\n", "an entry of patch"),
+            ("replace = []\n", "replace"),
+            ('[replace]\n"serde:1.0.0" = 1\n', "an entry of replace"),
+        ],
+    )
+    def test_value_of_the_wrong_type_is_a_gap_and_the_rest_is_read(
+        self, project: Path, content, what
+    ):
+        manifest = _write(project / "svc" / "Cargo.toml", content + self._GOOD)
+
+        deps, diags = _discover(project)
+
+        assert _found(deps) == {("kept", "1.0"), _HEALTHY}
+        assert _gaps(diags) == {(manifest, _reason(what))}
+
+    @pytest.mark.parametrize(
+        ("entry", "key", "origin"),
+        [
+            ("git = 3", "git", "unrecorded source"),
+            ("path = []", "path", "unrecorded source"),
+            ('git = "https://example.org/x"\nrev = 7', "rev", "git+https://example.org/x"),
+            ('git = "https://example.org/x"\npackage = 7', "package", "git+https://example.org/x"),
+        ],
+    )
+    def test_source_of_the_wrong_type_is_a_gap_and_the_row_is_kept(
+        self, project: Path, entry, key, origin
+    ):
+        manifest = _write(
+            project / "svc" / "Cargo.toml", f"[dependencies.serde]\n{entry}\n{self._GOOD}"
+        )
+
+        deps, diags = _discover(project)
+
+        assert _found(deps) == {("serde", ""), ("kept", "1.0"), _HEALTHY}
+        assert [dep.origin for dep in deps if dep.name == "serde"] == [origin]
+        assert _gaps(diags) == {(manifest, _reason(f"`{key}` of an entry of dependencies"))}
+
+    def test_workspace_keys_of_the_wrong_type_are_a_gap(self, project: Path):
+        root = _write(
+            project / "svc" / "Cargo.toml",
+            '[workspace]\nexclude = "m"\n\n[workspace.dependencies]\nserde = "1"\n',
+        )
+        _write(
+            project / "svc" / "m" / "Cargo.toml",
+            '[package]\nname = "m"\n\n[dependencies]\nserde = { workspace = true }\n',
+        )
+        other = _write(project / "other" / "Cargo.toml", "[package]\nworkspace = 3\n")
+
+        deps, diags = _discover(project)
+
+        assert _found(deps) == {("serde", "1"), _HEALTHY}
+        assert _gaps(diags) == {
+            (root, _reason("workspace.exclude")),
+            (other, _reason("package.workspace")),
+        }
+
+
 class TestPipfile:
     @pytest.mark.parametrize(
         ("content", "found", "what"),
@@ -1081,6 +1161,64 @@ class TestUvLock:
         lock = _py_project(tmp_path, "uv.lock", content)
         rows, diags = _resolve(tmp_path)
         assert rows == _PY_ROWS
+        assert _gaps(diags) == {(lock, _reason("an entry of package"))}
+
+
+class TestCargoLock:
+    _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+    _HEALTHY = f"""\
+version = 4
+
+[[package]]
+name = "inner"
+version = "0.3.0"
+source = "{_REGISTRY}"
+
+[[package]]
+name = "serde"
+version = "1.0.0"
+source = "{_REGISTRY}"
+dependencies = ["inner"]
+"""
+    _ROWS = {("serde", "==1.0.0", PROD), ("inner", "==0.3.0", PROD)}
+
+    @staticmethod
+    def _lock(tmp_path: Path, content: str) -> Path:
+        _write(tmp_path / "Cargo.toml", '[dependencies]\nserde = "1"\n')
+        return _write(tmp_path / "Cargo.lock", content)
+
+    @pytest.mark.parametrize("package", ['"serde"', "3", '{ name = "serde" }'])
+    def test_package_of_the_wrong_type_is_a_gap(self, tmp_path: Path, package):
+        lock = self._lock(tmp_path, f"version = 4\npackage = {package}\n")
+        rows, diags = _resolve(tmp_path)
+        assert rows == {("serde", "1", PROD)}
+        assert _gaps(diags) == {(lock, _reason("package"))}
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            'name = 3\nversion = "1.0.0"\n',
+            'name = "x"\nversion = 1\n',
+            'name = "x"\nversion = "1.0.0"\nsource = 3\n',
+            'name = "x"\nversion = "1.0.0"\ndependencies = "inner"\n',
+            'name = "x"\nversion = "1.0.0"\ndependencies = [3]\n',
+        ],
+        ids=["name", "version", "source", "dependencies", "dependency"],
+    )
+    def test_entry_of_the_wrong_type_is_a_gap_and_the_others_are_rows(self, tmp_path: Path, bad):
+        lock = self._lock(tmp_path, self._HEALTHY + "\n[[package]]\n" + bad)
+        rows, diags = _resolve(tmp_path)
+        assert rows == self._ROWS
+        assert _gaps(diags) == {(lock, _reason("an entry of package"))}
+
+    def test_package_list_item_that_is_not_a_table_is_a_gap(self, tmp_path: Path):
+        lock = self._lock(
+            tmp_path,
+            'version = 4\npackage = [{ name = "serde", version = "1.0.0", '
+            f'source = "{self._REGISTRY}" }}, "inner"]\n',
+        )
+        rows, diags = _resolve(tmp_path)
+        assert rows == {("serde", "==1.0.0", PROD)}
         assert _gaps(diags) == {(lock, _reason("an entry of package"))}
 
 

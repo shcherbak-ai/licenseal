@@ -4682,6 +4682,179 @@ class TestCargoLockCrateWithNoSource:
         assert _requests_mentioning("shared") == []
 
 
+class TestCargoCrateOfTheTreeByName:
+    """A crate declared by version is the published one, though the tree holds one of its name."""
+
+    _DECLARED = 'codec_next = { package = "codec", version = "2" }'
+
+    def _project(self, tmp_path: Path, *locked: tuple[str, str, str, tuple[str, ...]]) -> Path:
+        """Crate ``codec`` 1.4, which builds on the published ``codec`` 2."""
+        _write(
+            tmp_path / "Cargo.toml",
+            '[package]\nname = "codec"\nversion = "1.4.0"\nlicense = "MIT"\n\n'
+            f"[dependencies]\n{self._DECLARED}\n",
+        )
+        if locked:
+            (tmp_path / "Cargo.lock").write_text(_cargo_lock(*locked), encoding="utf-8")
+        _mock_crate("codec", "1.4.0", "GPL-3.0-only")
+        _mock_crate("codec", "2.0.0", "AGPL-3.0-only", requires=("under-codec",))
+        _mock_crate("under-codec", "1.0.0")
+        _refuse_everything_else()
+        return tmp_path
+
+    @respx.mock
+    def test_with_a_lockfile(self, tmp_path):
+        project = self._project(
+            tmp_path,
+            ("codec", "1.4.0", "", ("codec 2.0.0",)),
+            ("codec", "2.0.0", _CRATES_IO_INDEX, ("under-codec",)),
+            ("under-codec", "1.0.0", _CRATES_IO_INDEX, ()),
+        )
+        result, data = _check_json(project)
+        assert result.exit_code == 1
+        assert _versions(data) == {"codec": ("", "2.0.0"), "under-codec": ("", "1.0.0")}
+        assert _rows(data)["codec"]["verdict"] == "incompatible"
+        assert data["diagnostics"] == []
+
+    @pytest.mark.parametrize("locked", [(), (("codec", "1.4.0", "", ()),)], ids=["none", "stale"])
+    @respx.mock
+    def test_without_a_lockfile_that_holds_it(self, tmp_path, locked):
+        project = self._project(tmp_path, *locked)
+        result, data = _check_json(project, "--no-require-lockfile")
+        assert result.exit_code == 1
+        assert _versions(data) == {"codec": ("", "2.0.0"), "under-codec": ("", "1.0.0")}
+        assert _rows(data)["codec"]["verdict"] == "incompatible"
+        assert [diag["path"] for diag in data["diagnostics"]] == ["Cargo.toml"]
+
+    @respx.mock
+    def test_required_by_another_workspace_of_the_tree(self, tmp_path):
+        # The lockfile holds ``codec`` as a crate of the root workspace, at a
+        # version ``apart`` admits. That one is a workspace of its own with no
+        # lockfile: it gets the published crate.
+        project = self._project(
+            tmp_path,
+            ("codec", "1.4.0", "", ("codec 2.0.0",)),
+            ("codec", "2.0.0", _CRATES_IO_INDEX, ("under-codec",)),
+            ("under-codec", "1.0.0", _CRATES_IO_INDEX, ()),
+        )
+        _write(
+            project / "apart" / "Cargo.toml",
+            '[package]\nname = "apart"\n\n[workspace]\n\n[dependencies]\ncodec = "=1.4.0"\n',
+        )
+        _, data = _check_json(project)
+        assert sorted(
+            (d["name"], d["resolved_version"], d["source"]) for d in data["dependencies"]
+        ) == [
+            ("codec", "1.4.0", "apart/Cargo.toml"),
+            ("codec", "2.0.0", "Cargo.toml"),
+            ("under-codec", "1.0.0", ""),
+        ]
+        assert [diag["path"] for diag in data["diagnostics"]] == ["apart/Cargo.toml"]
+
+    @respx.mock
+    def test_own_crate_beside_a_fork_of_its_name_is_no_row(self, tmp_path):
+        # ``tool`` takes a fork from git. The lockfile of the workspace that
+        # holds the crate gives it no source: that entry is the crate, not
+        # the fork.
+        _write(
+            tmp_path / "ws" / "Cargo.toml",
+            '[package]\nname = "codec"\nversion = "1.4.0"\nlicense = "MIT"\n',
+        )
+        _write(tmp_path / "ws" / "Cargo.lock", _cargo_lock(("codec", "1.4.0", "", ())))
+        fork = f"{_TEAM}/codec"
+        _write(
+            tmp_path / "tool" / "Cargo.toml",
+            '[package]\nname = "tool"\nversion = "0.1.0"\n\n'
+            f'[dependencies]\ncodec = {{ git = "{fork}" }}\n',
+        )
+        _write(
+            tmp_path / "tool" / "Cargo.lock",
+            _cargo_lock(
+                ("codec", "1.9.0", f"git+{fork}#0123abcd", ()),
+                ("tool", "0.1.0", "", ("codec",)),
+            ),
+        )
+        _refuse_everything_else()
+        _, data = _check_json(tmp_path)
+        assert [(d["origin"], d["resolved_version"]) for d in data["dependencies"]] == [
+            (f"git+{fork}@0123abcd", "1.9.0")
+        ]
+        assert respx.calls.call_count == 0
+
+
+class TestCargoMemberScannedAlone:
+    """The scanned directory is a workspace member; its root is above it."""
+
+    @staticmethod
+    def _project(tmp_path: Path) -> Path:
+        _write(
+            tmp_path / "Cargo.toml",
+            '[workspace]\nmembers = ["api"]\n\n[workspace.dependencies]\nshared = "1.0"\n',
+        )
+        _write(
+            tmp_path / "api" / "Cargo.toml",
+            '[package]\nname = "api"\nversion = "0.1.0"\nlicense = "MIT"\n\n'
+            '[dependencies]\nshared = { workspace = true }\nplain = "1.0"\n',
+        )
+        _mock_crate("shared", "1.0.0", "AGPL-3.0-only")
+        _mock_crate("plain", "1.0.0")
+        _refuse_everything_else()
+        return tmp_path / "api"
+
+    @pytest.mark.parametrize("mode", ["--transitive", "--no-transitive"])
+    @respx.mock
+    def test_inherited_dependency_is_an_unknown_row_and_a_gap(self, tmp_path, mode):
+        project = self._project(tmp_path)
+        result, data = _check_json(project, mode, "--no-require-lockfile")
+        assert result.exit_code == 1
+        rows = _rows(data)
+        assert set(rows) == {"shared", "plain"}
+        assert (rows["shared"]["license"], rows["shared"]["resolved_version"]) == ("UNKNOWN", "")
+        assert [(diag["path"], diag["severity"]) for diag in _file_diagnostics(data)] == [
+            ("Cargo.toml", "gap")
+        ]
+        assert "workspace root that was not read" in _file_diagnostics(data)[0]["reason"]
+
+    @respx.mock
+    def test_lockfile_pins_it(self, tmp_path):
+        project = self._project(tmp_path)
+        lock = _cargo_lock(
+            ("api", "0.1.0", "", ("plain", "shared")),
+            ("plain", "1.0.0", _CRATES_IO_INDEX, ()),
+            ("shared", "1.0.0", _CRATES_IO_INDEX, ()),
+        )
+        _write(project / "Cargo.lock", lock)
+        result, data = _check_json(project)
+        assert result.exit_code == 1
+        assert _versions(data) == {"shared": ("", "1.0.0"), "plain": ("", "1.0.0")}
+        assert _rows(data)["shared"]["verdict"] == "incompatible"
+        # The row is the lockfile's. What the manifest refers to is still not
+        # known, and stays on record.
+        assert [diag["severity"] for diag in data["diagnostics"]] == ["gap"]
+
+
+class TestCargoPatchOfAnotherWorkspace:
+    @respx.mock
+    def test_patch_applies_to_the_graph_of_its_own_workspace(self, tmp_path):
+        # Both require ``regular``, which requires ``deep``. One workspace
+        # patches ``deep`` to its own code, and the other gets the release.
+        crate = '[package]\nname = "{0}"\nversion = "0.1.0"\n\n[dependencies]\nregular = "1.0"\n'
+        _dirs(tmp_path, "forks/deep")
+        patch = '\n[patch.crates-io]\ndeep = { path = "../forks/deep" }\n'
+        _write(tmp_path / "one" / "Cargo.toml", crate.format("one") + patch)
+        _mock_crate("regular", "1.0.0", requires=("deep",))
+        _mock_crate("deep", "1.0.0", "AGPL-3.0-only")
+        _refuse_everything_else()
+        result, data = _check_json(tmp_path, "--no-require-lockfile")
+        assert result.exit_code == 0
+        assert _versions(data) == {"regular": ("", "1.0.0")}
+
+        _write(tmp_path / "two" / "Cargo.toml", crate.format("two"))
+        result, data = _check_json(tmp_path, "--no-require-lockfile")
+        assert result.exit_code == 1
+        assert _versions(data) == {"regular": ("", "1.0.0"), "deep": ("", "1.0.0")}
+
+
 # ---------------------------------------------------------------- PHP: Composer
 
 _VENDOR_GIT = "https://git.example.org/acme"

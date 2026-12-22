@@ -33,7 +33,7 @@ import posixpath
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import click
 import httpx
@@ -546,6 +546,26 @@ def resolve_transitive(
     def _stamp_sources(deps: list[Dependency]) -> list[Dependency]:
         return [_with_declared_source(d, declarations) for d in deps]
 
+    def _walk(ecosystem: Ecosystem, seeds: list[Dependency]) -> list[Dependency]:
+        """Walk the registry from ``seeds``; those of a Cargo workspace under its own redirects."""
+        scopes = cargo.scopes(seeds) if ecosystem == Ecosystem.RUST else [(seeds, {})]
+        return [
+            row
+            for scoped, origins in scopes
+            for row in _walk_registry(
+                scoped,
+                ecosystem,
+                project_path=project_path,
+                max_depth=max_depth,
+                client=client,
+                max_workers=max_workers,
+                fetcher=fetcher,
+                text_fetcher=pom_fetcher,
+                on_wave=on_wave,
+                origins=origins,
+            )
+        ]
+
     # --- lockfile-first ---
 
     # When a lockfile covers an ecosystem we still need to walk the direct
@@ -556,11 +576,9 @@ def resolve_transitive(
     # its own lockfile has fallen behind. The lockfile gives the precise
     # resolved graph for what's in it; the registry walk fills in what's not.
     #
-    # ``lockfile_names`` is the union of every name the lockfile mentions,
-    # with a row or not. A Rust path crate of the project has no row and no
-    # version to compare, so it is covered by name: walking it would fetch
-    # a registry package of the same name and its different transitive set
-    # (phantom-version bug — see ``parse_cargo_lock`` docstring).
+    # ``lockfile_names`` holds the names that are covered whatever version
+    # their declaration asks for: the lockfile says that the package does not
+    # come from the registry, and nothing says where it does come from.
     #
     # ``rowless`` tells the uncovered deps that no lockfile of their tool
     # ever holds a row for and whose requirements a lockfile records all the
@@ -569,7 +587,6 @@ def resolve_transitive(
         ecosystem: Ecosystem,
         lockfile_output: list[Dependency],
         lockfile_names: set[str],
-        origins: Mapping[str, str | None] | None = None,
         rowless: Callable[[Dependency], bool] | None = None,
     ) -> list[Dependency]:
         uncovered = [
@@ -586,18 +603,7 @@ def resolve_transitive(
         _record_missing_lockfiles(
             project_path, [d for d in uncovered if not (rowless and rowless(d))]
         )
-        return _walk_registry(
-            uncovered,
-            ecosystem,
-            project_path=project_path,
-            max_depth=max_depth,
-            client=client,
-            max_workers=max_workers,
-            fetcher=fetcher,
-            text_fetcher=pom_fetcher,
-            on_wave=on_wave,
-            origins=origins,
-        )
+        return _walk(ecosystem, uncovered)
 
     # A lockfile is read whenever it exists, whether or not discovery found a
     # direct dep for its ecosystem: the manifest beside it can be missing, or
@@ -651,24 +657,23 @@ def resolve_transitive(
         # The origin of a crate that a Cargo.lock gives no ``source``: such a
         # crate is built from a path the lockfile does not record. One that a
         # manifest declares by version only is located by no manifest of the
-        # scan either, so its source is unrecorded. The project's own path
-        # dependencies have no row, and a crate that a manifest declares
-        # from, or redirects to, git or a path keeps that origin.
+        # scan either, so its source is unrecorded. The project's own crates
+        # have no row, and a crate that a manifest declares from, or
+        # redirects to, git or a path keeps that origin.
         sourceless: dict[str, str | None] = {
             **dict.fromkeys(
                 (d.identity for d in direct_deps if d.ecosystem == Ecosystem.RUST), UNRECORDED
             ),
-            **dict.fromkeys(cargo.prod_roots | cargo.dev_roots),
             **cargo.origins,
         }
         locked = []
-        rust_known_names: set[str] = set()
+        rowless: list[Dependency] = []
         for rust_lock in rust_locks:
             # A path dependency that the scan reads has no row, but
             # the lockfile records the registry crates it pulls in. It is a
             # root of the lockfile graph all the same; without it those
             # crates are unreachable and dropped as orphans.
-            lock_deps, lock_known = parse_cargo_lock(
+            lock_deps, lock_rowless = parse_cargo_lock(
                 rust_lock,
                 prod_root_names=names_by_group(Ecosystem.RUST, DependencyGroup.PROD)
                 | cargo.prod_roots,
@@ -676,15 +681,29 @@ def resolve_transitive(
                 | cargo.dev_roots,
                 include_dev=include_dev,
                 origins=sourceless,
+                scanned=cargo.crates,
             )
             locked.extend(_stamp_sources(lock_deps))
-            rust_known_names.update(lock_known)
+            # A crate of the scan is in the lockfile of its workspace whether
+            # or not something requires it. It stands for a declaration of
+            # that workspace only: another one that asks for the name by
+            # version gets the published crate.
+            root = PurePosixPath(rust_lock.relative_to(project_path).parent.as_posix())
+            asked = [d for d in direct_deps if cargo.declares(root, d)]
+            rowless.extend(
+                row
+                for row in lock_rowless
+                if row.identity not in cargo.crates
+                or any(d.identity == row.identity and _meets(row, d) is not False for d in asked)
+            )
         out.extend(locked)
-        # A crate built from an unrecorded path is covered by name, like the
-        # project's own path crates: crates.io is not asked about it,
-        # whatever version its declaration asks for.
+        # A crate built from an unrecorded path is covered by name: crates.io
+        # is not asked about it, whatever version its declaration asks for.
+        # One without a row covers a declaration that its version satisfies:
+        # a crate can require another version of itself.
+        unlocated = {row.identity for row in locked if row.origin == UNRECORDED}
         compared = [row for row in locked if row.origin != UNRECORDED]
-        out.extend(_walk_uncovered(Ecosystem.RUST, compared, rust_known_names, cargo.patches))
+        out.extend(_walk_uncovered(Ecosystem.RUST, [*compared, *rowless], unlocated))
         handled.add(Ecosystem.RUST)
 
     if Ecosystem.JAVA in ecosystems_present or find_gradle_lockfiles(
@@ -921,19 +940,7 @@ def resolve_transitive(
         if not seeds:
             continue
         _record_missing_lockfiles(project_path, seeds)
-        walked = _walk_registry(
-            seeds,
-            ecosystem,
-            project_path=project_path,
-            max_depth=max_depth,
-            client=client,
-            max_workers=max_workers,
-            fetcher=fetcher,
-            text_fetcher=pom_fetcher,
-            on_wave=on_wave,
-            origins=cargo.patches if ecosystem == Ecosystem.RUST else None,
-        )
-        out.extend(walked)
+        out.extend(_walk(ecosystem, seeds))
 
     return _dedupe(_keep_declared_origins(out, direct_deps))
 

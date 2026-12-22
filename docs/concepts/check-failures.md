@@ -29,14 +29,15 @@ An **analysis gap** is something the scan could not read, so a dependency may be
 
 - a manifest or lockfile that cannot be read (permission or I/O error, not a regular file, a symbolic link out of the scanned directory, or larger than 128 MiB), decoded, or parsed, and a directory that cannot be traversed;
 - a value of a type its format does not allow (`"dependencies": []` in `package.json`): the value is ignored and the rest of the file is read;
-- a dependency that a `Gemfile`, gemspec, `mix.exs`, `rebar.config`, erlang.mk `Makefile`, `go.mod`, or the `Remotes` field of a `DESCRIPTION` declares in a form licenseal cannot read, such as one that is known only when the code runs;
+- a dependency that a `Gemfile`, gemspec, `mix.exs`, `rebar.config`, erlang.mk `Makefile`, `go.mod`, `Cargo.toml`, or the `Remotes` field of a `DESCRIPTION` declares in a form licenseal cannot read, such as one that is known only when the code runs;
 - a lockfile that cannot be used: a format version licenseal does not read (`pnpm-lock.yaml` below `lockfileVersion` 6), no entry in a readable form, or merge-conflict markers.
     - The direct dependencies it would have covered are resolved through the registry instead.
     - A JavaScript lockfile that is read except for an entry or a line of it is a gap as well, and the rest of it is reported.
-    - These three checks are not made for `Cargo.lock`, `packages.lock.json`, `project.assets.json`, `paket.lock`, or `rebar.lock`: an entry of one of those that cannot be read is skipped without a diagnostic;
+    - These three checks are not made for `packages.lock.json`, `project.assets.json`, `paket.lock`, or `rebar.lock`: an entry of one of those that cannot be read is skipped without a diagnostic;
 - a reference to another file that is not followed:
     - an MSBuild `<Import>` or `go.work` `use` that is not a relative path, or a `use` that leaves the scanned directory through a link;
     - a requirements `-r` include or setuptools `file:` directive that is a URL, is not a relative path, is not a file, or leaves the scanned directory;
+    - a Cargo `workspace = true` or `package.workspace` whose workspace root is not in the scanned directory (see [Rust](../ecosystems/rust.md#what-is-read));
 - a package whose dependency list the registry did not return during a [registry walk](dependency-resolution.md): the package is reported, and what it requires may be missing. `--no-require-lockfile` does not waive this one;
 - three ecosystem-specific cases: a `composer.json` with repositories and no `composer.lock` (see [PHP](../ecosystems/php.md)), a `go.mod` below `go 1.17` with `go.sum` rows missing (see [Go](../ecosystems/go.md)), and a Python requirement or `setup.py` value that cannot be read (see [Python](../ecosystems/python.md#not-evaluated));
 - a [manifest without a lockfile](#a-manifest-without-a-lockfile), described below.

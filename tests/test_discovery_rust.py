@@ -3,21 +3,54 @@
 from __future__ import annotations
 
 import textwrap
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+import pytest
 
 from licenseal.discovery import ProjectLicense, detect_project_license
+from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery.rust.cargo_toml import (
     cargo_sources,
     detect_project_license_cargo_toml,
     discover_cargo_toml_dependencies,
 )
 from licenseal.models import DependencyGroup, Ecosystem
+from tests._helpers import _gaps
+from tests._helpers import _write as _write_file
+
+PROD = DependencyGroup.PROD
+DEV = DependencyGroup.DEV
 
 
 def _write(tmp_path, content):
     path = tmp_path / "Cargo.toml"
     path.write_text(textwrap.dedent(content))
     return path
+
+
+def _scan(project: Path) -> tuple[list[tuple[str, str, str, DependencyGroup]], set, int]:
+    """``(rows, gaps, filtered)``: ``(name, version, source, group)`` rows, ``(file, reason)`` gaps.
+
+    Files are relative to ``project``.
+    """
+    with collect_read_diagnostics() as diags:
+        deps, filtered = discover_cargo_toml_dependencies(project)
+    gaps = {(path.relative_to(project).as_posix(), reason) for path, reason in _gaps(diags)}
+    rows = sorted((d.name, d.version_constraint, d.source, d.group) for d in deps)
+    return rows, gaps, filtered
+
+
+# What a manifest is recorded with for a reference to a workspace it cannot have
+# from the scan, and what stands where the version would.
+_INHERITED = "workspace = true"
+_NO_ROOT = (
+    "references 'workspace = true', which stands for a dependency of a workspace root "
+    "that was not read; not followed"
+)
+_NOT_DECLARED = (
+    "references 'workspace = true', which stands for a dependency the workspace root "
+    "does not declare; not followed"
+)
 
 
 class TestDiscoverCargoToml:
@@ -249,9 +282,9 @@ class TestDiscoverCargoToml:
         # entry points outside the scanned directory and carries its origin.
         assert {d.name: d.origin for d in deps} == {"real-crate": "", "path-entry": "../local"}
 
-    def test_workspace_ref_without_catalog_entry_dropped(self, tmp_path):
-        # A `workspace = true` ref with no matching catalog entry (broken
-        # manifest — cargo itself would error) has no version to resolve.
+    def test_workspace_ref_with_no_workspace_root_is_a_row_and_a_gap(self, tmp_path):
+        # A member scanned on its own: its workspace root is above the
+        # scanned directory, and it alone knows the version.
         _write(
             tmp_path,
             """\
@@ -262,10 +295,61 @@ class TestDiscoverCargoToml:
             [dependencies]
             ghost = { workspace = true }
             serde = "1.0"
+
+            [dev-dependencies]
+            test-ghost = { workspace = true, features = ["x"] }
             """,
         )
-        deps, _ = discover_cargo_toml_dependencies(tmp_path)
-        assert {d.name for d in deps} == {"serde"}
+        assert _scan(tmp_path) == (
+            [
+                ("ghost", _INHERITED, "Cargo.toml", PROD),
+                ("serde", "1.0", "Cargo.toml", PROD),
+                ("test-ghost", _INHERITED, "Cargo.toml", DEV),
+            ],
+            {("Cargo.toml", _NO_ROOT)},
+            0,
+        )
+
+    def test_workspace_ref_the_catalog_does_not_hold_is_a_row_and_a_gap(self, tmp_path):
+        _write_file(
+            tmp_path / "Cargo.toml",
+            """\
+            [workspace]
+            members = ["member"]
+
+            [workspace.dependencies]
+            known = "1.0"
+            """,
+        )
+        _write_file(
+            tmp_path / "member" / "Cargo.toml",
+            """\
+            [package]
+            name = "member"
+
+            [dependencies]
+            known = { workspace = true }
+            unknown = { workspace = true }
+            """,
+        )
+        assert _scan(tmp_path) == (
+            [
+                ("known", "1.0", "Cargo.toml", PROD),
+                ("unknown", _INHERITED, "member/Cargo.toml", PROD),
+            ],
+            {("member/Cargo.toml", _NOT_DECLARED)},
+            0,
+        )
+
+    def test_workspace_ref_named_like_a_crate_of_the_tree_is_that_crate(self, tmp_path):
+        # Two members scanned without their root: nothing says where the
+        # reference leads, and the name is a crate of the scan.
+        _write_file(tmp_path / "Core" / "Cargo.toml", '[package]\nname = "core-lib"\n')
+        _write_file(
+            tmp_path / "app" / "Cargo.toml",
+            '[package]\nname = "app"\n\n[dependencies]\nCore-Lib = { workspace = true }\n',
+        )
+        assert _scan(tmp_path) == ([], {("app/Cargo.toml", _NO_ROOT)}, 1)
 
     def test_workspace_ref_resolves_against_nearest_ancestor_catalog(self, tmp_path):
         # Two independent workspaces in one tree: each member's ref resolves
@@ -289,7 +373,7 @@ class TestDiscoverCargoToml:
             "ws-two/Cargo.toml": "2.0",
         }
 
-    def test_skips_non_string_keys_and_invalid_specs(self, tmp_path):
+    def test_entry_without_a_version_or_a_source_is_a_gap(self, tmp_path):
         _write(
             tmp_path,
             """\
@@ -299,12 +383,75 @@ class TestDiscoverCargoToml:
             no-version-table = { features = ["x"] }
             """,
         )
-        deps, _ = discover_cargo_toml_dependencies(tmp_path)
-        names = {d.name for d in deps}
-        assert "valid" in names
-        assert "also-table" in names
-        # `no-version-table` has no version + no path/git → skipped.
-        assert "no-version-table" not in names
+        # Cargo refuses it: there is nothing to look up.
+        assert _scan(tmp_path) == (
+            [("also-table", "2.0", "Cargo.toml", PROD), ("valid", "1.0", "Cargo.toml", PROD)],
+            {
+                (
+                    "Cargo.toml",
+                    "holds an entry of dependencies without a version or a source, which is "
+                    "not read; dependencies may be missing or incomplete",
+                )
+            },
+            0,
+        )
+
+    @pytest.mark.parametrize("package", ["", 'edition = "2021"\n'])
+    def test_underscore_tables_are_read(self, tmp_path, package):
+        # Cargo takes this spelling before edition 2024, in every table.
+        _write(
+            tmp_path,
+            f"""\
+            [package]
+            name = "app"
+            {package}
+            [build_dependencies]
+            build-dep = "1.0"
+
+            [dev_dependencies]
+            dev-dep = "1.0"
+
+            [target.'cfg(unix)'.build_dependencies]
+            unix-build-dep = "1.0"
+
+            [target.'cfg(unix)'.dev_dependencies]
+            unix-dev-dep = "1.0"
+            """,
+        )
+        assert _scan(tmp_path) == (
+            [
+                ("build-dep", "1.0", "Cargo.toml", PROD),
+                ("dev-dep", "1.0", "Cargo.toml", DEV),
+                ("unix-build-dep", "1.0", "Cargo.toml", PROD),
+                ("unix-dev-dep", "1.0", "Cargo.toml", DEV),
+            ],
+            set(),
+            0,
+        )
+
+    def test_underscore_table_beside_the_hyphenated_one_is_ignored(self, tmp_path):
+        # As cargo does, with a warning, and even when the other one is empty.
+        _write(
+            tmp_path,
+            """\
+            [build_dependencies]
+            ignored = "1.0"
+
+            [build-dependencies]
+            used = "1.0"
+
+            [dev_dependencies]
+            also-ignored = "1.0"
+
+            [dev-dependencies]
+            """,
+        )
+        assert _scan(tmp_path) == ([("used", "1.0", "Cargo.toml", PROD)], set(), 0)
+
+    def test_project_table_is_the_package_table_of_an_older_manifest(self, tmp_path):
+        _write_file(tmp_path / "core" / "Cargo.toml", '[project]\nname = "core"\nlicense = "MIT"\n')
+        assert cargo_sources(tmp_path).crates == {"core"}
+        assert detect_project_license_cargo_toml(tmp_path / "core" / "Cargo.toml") == "MIT"
 
     def test_handles_malformed_target_section(self, tmp_path):
         _write(
@@ -397,7 +544,7 @@ class TestCargoSources:
         return {d.name: (d.version_constraint, d.origin, d.group) for d in deps}
 
     def test_no_cargo_toml(self, tmp_path):
-        assert cargo_sources(tmp_path) == (set(), set(), {}, {})
+        assert cargo_sources(tmp_path) == (set(), set(), set(), {}, {}, {})
 
     def test_git_and_path_dependencies_carry_an_origin(self, tmp_path):
         project = tmp_path / "project"
@@ -457,10 +604,22 @@ class TestCargoSources:
         # None of them is inside the scanned directory, so none is a root
         # without a row. Names are lowercased, as the lockfile pass compares
         # them.
-        assert (sources.prod_roots, sources.dev_roots, sources.patches) == (set(), set(), {})
+        assert (sources.prod_roots, sources.dev_roots, sources.redirects) == (set(), set(), {})
         assert sources.origins["forked"] == "git+https://example.org/forked.git@abc123"
         assert sources.origins["sibling"] == "../sibling"
         assert "registry-crate" not in sources.origins
+
+    @pytest.mark.parametrize("path", ["'/opt/core'", r"'C:\core'"])
+    def test_rooted_path_named_like_a_crate_of_the_tree_is_that_crate(self, tmp_path, path):
+        # A rooted path is never looked at, so the name decides.
+        _write_file(tmp_path / "core" / "Cargo.toml", '[package]\nname = "core"\n')
+        _write_file(
+            tmp_path / "app" / "Cargo.toml",
+            f"[dependencies]\ncore = {{ path = {path} }}\nother = {{ path = {path} }}\n",
+        )
+        rows, _, filtered = _scan(tmp_path)
+        assert rows == [("other", "", "app/Cargo.toml", PROD)]
+        assert filtered == 1
 
     def test_renamed_dependency_uses_the_package_name(self, tmp_path):
         # Cargo.lock records the package name, not the local alias.
@@ -514,10 +673,12 @@ class TestCargoSources:
         }
         sources = cargo_sources(project)
         assert (sources.prod_roots, sources.dev_roots) == ({"unscanned"}, {"dev-unscanned"})
+        assert sources.crates == {"app", "core"}
         assert sources.origins == {
             "vendored": "vendor/vendored",
             "missing": "crates/missing",
             "elsewhere": "../elsewhere",
+            **dict.fromkeys(("app", "core", "unscanned", "dev-unscanned")),
         }
 
     def test_workspace_catalog_entries_referenced_by_a_member(self, tmp_path):
@@ -620,7 +781,7 @@ class TestCargoSources:
         # A crate patched to a directory the scan walks is the project's
         # own code: no row, and a root of the lockfile graph.
         assert sources.prod_roots == {"own-fix"}
-        assert sources.patches == {
+        assert sources.redirects[PurePosixPath()] == {
             "serde": "git+https://example.org/serde.git@fix",
             "local-fix": "../local-fix",
             "own-fix": None,
@@ -642,6 +803,138 @@ class TestCargoSources:
         assert (
             cargo_sources(tmp_path, exclude_paths=frozenset({tmp_path / "skipped"})).origins == {}
         )
+
+
+class TestWorkspaceRoot:
+    """Which ``[workspace]`` a manifest takes its dependencies from, as cargo finds it."""
+
+    _ROOT = '[workspace]\n{keys}\n[workspace.dependencies]\nshared = "{version}"\n'
+    _MEMBER = (
+        '[package]\nname = "{name}"\n{keys}\n[dependencies]\nshared = {{ workspace = true }}\n'
+    )
+
+    def _root(self, path: Path, version: str, keys: str = "") -> None:
+        _write_file(path / "Cargo.toml", self._ROOT.format(version=version, keys=keys))
+
+    def _member(self, path: Path, keys: str = "") -> None:
+        _write_file(path / "Cargo.toml", self._MEMBER.format(name=path.name, keys=keys))
+
+    def test_root_that_package_workspace_names(self, tmp_path):
+        # The root is beside the member, not above it. The closer
+        # ``[workspace]`` is not the one it belongs to.
+        self._root(tmp_path, "9.0")
+        self._root(tmp_path / "ws", "1.0")
+        self._member(tmp_path / "member", 'workspace = "../ws"')
+        assert _scan(tmp_path) == ([("shared", "1.0", "ws/Cargo.toml", PROD)], set(), 0)
+
+    def test_root_that_the_manifest_of_a_directory_above_names(self, tmp_path):
+        self._root(tmp_path / "ws", "1.0")
+        _write_file(tmp_path / "a" / "Cargo.toml", '[package]\nname = "a"\nworkspace = "../ws"\n')
+        self._member(tmp_path / "a" / "b")
+        assert _scan(tmp_path) == ([("shared", "1.0", "ws/Cargo.toml", PROD)], set(), 0)
+
+    @pytest.mark.parametrize("named", ["../../ws", "../none", "../plain"])
+    def test_named_root_that_the_scan_does_not_read_is_a_gap(self, tmp_path, named):
+        self._root(tmp_path / "ws", "1.0")
+        project = tmp_path / "project"
+        _write_file(project / "plain" / "Cargo.toml", '[package]\nname = "plain"\n')
+        self._member(project / "member", f'workspace = "{named}"')
+        assert _scan(project) == (
+            [("shared", _INHERITED, "member/Cargo.toml", PROD)],
+            {
+                (
+                    "member/Cargo.toml",
+                    f"references '{named}', which is no workspace root of the scan; not followed",
+                ),
+                ("member/Cargo.toml", _NO_ROOT),
+            },
+            0,
+        )
+
+    @pytest.mark.parametrize("named", [r"\\example.invalid\share", "/ws", r"C:\ws"])
+    def test_named_root_that_is_not_a_relative_path_is_not_followed(self, tmp_path, named):
+        self._member(tmp_path / "member", f"workspace = '{named}'")
+        rows, gaps, _ = _scan(tmp_path)
+        assert rows == [("shared", _INHERITED, "member/Cargo.toml", PROD)]
+        assert ("member/Cargo.toml", _NO_ROOT) in gaps
+        assert len(gaps) == 2
+
+    def test_directory_the_root_excludes_is_not_a_member(self, tmp_path):
+        self._root(tmp_path, "1.0", 'exclude = [3, "apart"]\nmembers = ["apart/but-in"]\n')
+        self._member(tmp_path / "apart" / "out")
+        self._member(tmp_path / "apart" / "but-in")
+        self._member(tmp_path / "apartment")
+        assert _scan(tmp_path) == (
+            [
+                ("shared", "1.0", "Cargo.toml", PROD),
+                ("shared", _INHERITED, "apart/out/Cargo.toml", PROD),
+            ],
+            {
+                ("apart/out/Cargo.toml", _NO_ROOT),
+                ("Cargo.toml", "an entry of workspace.exclude has an unexpected type; ignored"),
+            },
+            0,
+        )
+
+    def test_root_that_cannot_be_parsed_was_not_read(self, tmp_path):
+        _write_file(tmp_path / "Cargo.toml", "[workspace\n")
+        self._member(tmp_path / "member")
+        rows, gaps, _ = _scan(tmp_path)
+        assert rows == [("shared", _INHERITED, "member/Cargo.toml", PROD)]
+        assert ("member/Cargo.toml", _NO_ROOT) in gaps
+
+
+class TestRedirectScope:
+    """A ``[patch]`` or ``[replace]`` table belongs to one workspace."""
+
+    _PATCH = '\n[patch.crates-io]\nshared = { git = "https://example.org/shared.git" }\n'
+
+    @staticmethod
+    def _crate(path: Path, extra: str = "") -> None:
+        _write_file(
+            path / "Cargo.toml",
+            f'[package]\nname = "{path.name}"\n\n[dependencies]\nshared = "1.0"\n{extra}',
+        )
+
+    def _origins(self, project: Path) -> dict[str, str]:
+        deps, _ = discover_cargo_toml_dependencies(project)
+        return {dep.source: dep.origin for dep in deps}
+
+    def test_patch_of_one_workspace_leaves_the_others_alone(self, tmp_path):
+        self._crate(tmp_path / "one", self._PATCH)
+        self._crate(tmp_path / "two")
+        assert self._origins(tmp_path) == {
+            "one/Cargo.toml": "git+https://example.org/shared.git",
+            "two/Cargo.toml": "",
+        }
+
+    def test_patch_of_the_root_applies_to_the_members(self, tmp_path):
+        _write_file(tmp_path / "Cargo.toml", f'[workspace]\nmembers = ["one"]\n{self._PATCH}')
+        self._crate(tmp_path / "one")
+        assert self._origins(tmp_path) == {"one/Cargo.toml": "git+https://example.org/shared.git"}
+
+    def test_patch_of_a_member_applies_to_nothing(self, tmp_path):
+        # Cargo reads the table in the root only, and warns about this one.
+        _write_file(tmp_path / "Cargo.toml", '[workspace]\nmembers = ["one"]\n')
+        self._crate(tmp_path / "one", self._PATCH)
+        assert self._origins(tmp_path) == {"one/Cargo.toml": ""}
+
+    def test_scopes_split_the_dependencies_by_workspace(self, tmp_path):
+        self._crate(tmp_path / "one", "other = '2'\n" + self._PATCH.replace("shared", "deep"))
+        self._crate(tmp_path / "two")
+        self._crate(tmp_path / "three")
+        deps, _ = discover_cargo_toml_dependencies(tmp_path)
+        shared, other = (next(d for d in deps if d.name == name) for name in ("shared", "other"))
+        redirects = {"deep": "git+https://example.org/deep.git"}
+
+        scopes = cargo_sources(tmp_path).scopes([shared, other])
+
+        # What both a patched and an unpatched workspace declare is in the
+        # part of each, once.
+        assert sorted(((sorted(d.name for d in part)), found) for part, found in scopes) == [
+            (["other", "shared"], redirects),
+            (["shared"], {}),
+        ]
 
 
 class TestDetectProjectLicenseCargoToml:
@@ -735,10 +1028,9 @@ class TestRustWorkspaceDiscovery:
         names = {d.name for d in deps}
         assert names == {"serde", "tokio"}
 
-    def test_workspace_internal_refs_filtered(self, tmp_path):
-        # `crate-b` declares `crate-a` as a version-bare dep (rather than a
-        # path dep). Local-name filter must drop it so we don't try to
-        # resolve a non-published crate from crates.io.
+    def test_version_reference_to_a_crate_of_the_tree_is_a_registry_dependency(self, tmp_path):
+        # `crate-b` asks for `crate-a` by version, with no path: cargo takes
+        # the published crate, whatever is in the tree.
         self._write(
             tmp_path / "Cargo.toml",
             """\
@@ -766,10 +1058,14 @@ class TestRustWorkspaceDiscovery:
             tokio = "1.0"
             """,
         )
-        deps, _ = discover_cargo_toml_dependencies(tmp_path)
-        names = {d.name for d in deps}
-        assert names == {"tokio"}
-        assert "crate-a" not in names
+        assert _scan(tmp_path) == (
+            [
+                ("crate-a", "0.1.0", "crate-b/Cargo.toml", PROD),
+                ("tokio", "1.0", "crate-b/Cargo.toml", PROD),
+            ],
+            set(),
+            0,
+        )
 
     def test_walk_skips_examples_dir(self, tmp_path):
         # `examples/<sample>/Cargo.toml` are demo sub-projects, not part of

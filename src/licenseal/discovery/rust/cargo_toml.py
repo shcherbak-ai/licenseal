@@ -3,21 +3,40 @@
 A dependency declared with ``git``, or with a ``path`` that the scan does not
 read, is not a crates.io release: it is emitted with an origin and is
 never looked up. So is a registry dependency that a ``[patch]`` or
-``[replace]`` entry redirects to git or to such a path. A ``path`` the scan
-reads (a directory of the scanned tree that the walk enters) is the project's
-own code and is not a dependency. A ``registry = "…"`` key names another
-registry: that dependency stays a registry one.
+``[replace]`` entry of its workspace redirects to git or to such a path. A
+``path`` the scan reads (a directory of the scanned tree that the walk enters)
+is the project's own code and is not a dependency. A ``registry = "…"`` key
+names another registry: that dependency stays a registry one.
+
+A dependency declared by version is a crates.io release even when a crate of
+its name is in the tree: a crate can depend on another published version of
+itself, and a fork is kept beside what still uses the original.
+
+A ``dep = { workspace = true }`` entry takes its declaration from the root of
+its workspace, which is found as cargo finds it (:func:`_workspace_root`). When
+the root is not in the scanned directory, what the entry stands for is not
+known: it is a dependency without a version, and a gap on the manifest.
 """
 
 from __future__ import annotations
 
+import posixpath
 import re
+from collections.abc import Iterator
 from dataclasses import replace
-from pathlib import Path
+from itertools import chain
+from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, cast
 
-from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin
-from licenseal.discovery._read import load_toml
+from licenseal.discovery._origin import UNRECORDED, git_origin, is_own_by_name, path_origin
+from licenseal.discovery._read import (
+    load_toml,
+    record_unexpected_type,
+    record_unfollowed_reference,
+    record_unread_declaration,
+    rejected_path_reference,
+    typed_field,
+)
 from licenseal.discovery._walk import walk_project_files
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
@@ -25,308 +44,325 @@ from licenseal.models import Dependency, DependencyGroup, Ecosystem
 # ``Ecosystem.identity``).
 _key = Ecosystem.RUST.identity
 
+# The tables of dependencies. Before edition 2024 cargo also takes the two with
+# a hyphen spelled with an underscore, and ignores that spelling where the
+# hyphenated one is present.
+_SECTIONS = (
+    ("dependencies", DependencyGroup.PROD),
+    ("build-dependencies", DependencyGroup.PROD),
+    ("dev-dependencies", DependencyGroup.DEV),
+)
 # The keys that say which revision of a git dependency to take, most
 # specific first.
 _REVISION_KEYS = ("rev", "tag", "branch")
 # What ends the crate name in a ``[replace]`` key (``name:1.0.0``, ``name@1.0.0``).
 _PACKAGE_ID_VERSION_RE = re.compile(r"[:@]")
 
+# The version of a dependency whose workspace root was not read: the entry
+# itself, which no version satisfies. An empty one would stand for any version.
+_INHERITED = "workspace = true"
 
-def _is_off_registry(spec: Any) -> bool:
-    """True for a dependency declared with ``path`` or ``git``.
-
-    There is no crates.io release to look up for it.
-    """
-    return isinstance(spec, dict) and ("path" in spec or "git" in spec)
-
-
-def _spec_origin(spec: dict[str, Any], manifest_dir: Path, scan_root: Path) -> str | None:
-    """Origin of a dependency spec that has ``git`` or ``path``.
-
-    ``git`` is the repository plus ``rev``, ``tag``, or ``branch``. ``path``
-    is relative to ``manifest_dir``; ``None`` when it is inside
-    ``scan_root``. A value that is not a string leaves the source unrecorded.
-    """
-    if "git" in spec:
-        git = spec["git"]
-        if not isinstance(git, str) or not git:
-            return UNRECORDED
-        revision = next(
-            (spec[k] for k in _REVISION_KEYS if isinstance(spec.get(k), str) and spec[k]), ""
-        )
-        return git_origin(git, revision)
-    path = spec["path"]
-    if not isinstance(path, str) or not path:
-        return UNRECORDED
-    return path_origin(path, manifest_dir, scan_root)
+# Crate identity → where a ``[patch]`` or ``[replace]`` entry takes the crate
+# from: an origin, or ``None`` for a path that the scan reads.
+_Redirects = dict[str, str | None]
 
 
-def _spec_to_version(spec: Any) -> str | None:
-    """Extract a version constraint from a cargo dep spec.
+class _Manifest(NamedTuple):
+    """One parsed Cargo.toml."""
 
-    Returns None for path/git deps (no registry license to look up; skip).
-    A spec is either:
-      - a bare string (the version)
-      - a table with `version` (and possibly other fields)
-      - a table without `version` (path/git/workspace) — skip
-    """
-    if isinstance(spec, str):
-        return spec
-    if isinstance(spec, dict) and not _is_off_registry(spec):
-        version = cast("dict[str, Any]", spec).get("version")
-        if isinstance(version, str):
-            return version
-    return None
+    path: Path
+    # Relative to the scanned directory.
+    source: str
+    data: dict[str, Any]
+    package: dict[str, Any]
+    # ``None`` for a manifest that is not the root of a workspace.
+    workspace: dict[str, Any] | None
 
+    @property
+    def directory(self) -> PurePosixPath:
+        """Its directory, relative to the scanned one."""
+        return PurePosixPath(self.source).parent
 
-def _canonical_crate_name(name: str, spec: Any) -> str:
-    """Resolve Cargo's rename-package syntax to the published crate name.
+    def beside(self, written: str) -> PurePosixPath:
+        """The path that ``written`` in it names, relative to the scanned directory.
 
-    A dep can be declared under a local alias while the actual published
-    crate name lives in the ``package`` key of the spec table: ``my_alias =
-    { package = "real_crate", version = "0.4" }``. Cargo.lock records the
-    canonical name, so the lockfile path is fine; in registry-walk-only
-    paths (no Cargo.lock, or workspace member uncovered by the root
-    lockfile) we must use the canonical name or every alias 404s on
-    crates.io.
-    """
-    if isinstance(spec, dict):
-        renamed = cast("dict[str, Any]", spec).get("package")
-        if isinstance(renamed, str) and renamed:
-            return renamed
-    return name
+        Worked out from the text alone: the filesystem is not asked.
+        """
+        return PurePosixPath(posixpath.normpath(self.directory / written.replace("\\", "/")))
 
 
-def _emit_off_registry(
+class _Declared(NamedTuple):
+    """What one entry of a dependency table declares."""
+
+    dep: Dependency
+    # Declared from a path that the scan reads: the project's own code.
+    own: bool
+
+
+def _package(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    """The ``[package]`` table, which older manifests call ``[project]``."""
+    return typed_field(path, data, "package" if "package" in data else "project", dict) or {}
+
+
+def _read_entry(
+    manifest: _Manifest,
+    section: str,
     name: str,
-    spec: dict[str, Any],
+    spec: Any,
     group: DependencyGroup,
-    source: str,
-    manifest_dir: Path,
     scan_root: Path,
-    out: list[Dependency],
-    own: list[tuple[str, DependencyGroup]],
-) -> None:
-    """Emit a git / path dependency with its origin, or record it as own code.
+) -> _Declared | None:
+    """Read ``name = spec`` of a dependency table, or return None when it declares nothing.
 
-    A path that the scan reads is a crate of the project: its name and
-    group go to ``own`` and it is not a dependency.
+    The crate can have another name than the entry (``my_alias = { package =
+    "real_crate", version = "0.4" }``). Cargo.lock and crates.io know it by
+    its own.
+
+    A ``path`` decides over a ``version`` beside it, which cargo uses only in
+    the published crate. A ``git`` or ``path`` that is not a string leaves the
+    source unrecorded.
     """
-    crate = _canonical_crate_name(name, spec)
-    origin = _spec_origin(spec, manifest_dir, scan_root)
-    if origin is None:
-        own.append((crate, group))
-        return
-    out.append(
-        Dependency(
-            name=crate,
-            version_constraint="",
-            ecosystem=Ecosystem.RUST,
-            group=group,
-            source=source,
-            origin=origin,
-        )
+    path = manifest.path
+    if isinstance(spec, str):
+        spec = {"version": spec}
+    if not isinstance(spec, dict):
+        record_unexpected_type(path, f"an entry of {section}")
+        return None
+    table = cast("dict[str, Any]", spec)
+
+    def text(key: str) -> str:
+        """The string at ``key``, or "" when there is none."""
+        return typed_field(path, table, key, str, f"`{key}` of an entry of {section}") or ""
+
+    version, origin = "", None
+    if "git" in table:
+        revision = next(filter(None, map(text, _REVISION_KEYS)), "")
+        origin = git_origin(text("git"), revision) if text("git") else UNRECORDED
+    elif "path" in table:
+        written = text("path")
+        origin = path_origin(written, path.parent, scan_root) if written else UNRECORDED
+    else:
+        version, origin = text("version"), ""
+        if not version:
+            if not table.get("version"):
+                what = f"an entry of {section} without a version or a source"
+                record_unread_declaration(path, what)
+            return None
+    dep = Dependency(
+        name=text("package") or name,
+        version_constraint=version,
+        ecosystem=Ecosystem.RUST,
+        group=group,
+        source=manifest.source,
+        origin=origin or "",
     )
+    return _Declared(dep, own=origin is None)
 
 
-def _emit_deps(
-    section: Any,
-    group: DependencyGroup,
-    source: str,
-    out: list[Dependency],
-    ws_refs: list[tuple[str, DependencyGroup]],
-    own: list[tuple[str, DependencyGroup]],
-    manifest_dir: Path,
-    scan_root: Path,
-) -> None:
-    """Append Dependency objects from a `[dependencies]`-style table.
+def _entries(manifest: _Manifest) -> Iterator[tuple[str, DependencyGroup, str, Any]]:
+    """Every entry of the dependency tables, as ``(section, group, name, spec)``.
 
-    ``dep = { workspace = true }`` entries are not dependencies by
-    themselves — they opt in to the version declared in the enclosing
-    workspace's ``[workspace.dependencies]`` catalog. They are recorded in
-    ``ws_refs`` (alias name + table group) for the caller to stitch against
-    the catalog.
-
-    A git entry, and a path entry that the scan does not read, is emitted
-    with its origin. A path entry that it reads is recorded in ``own``.
+    The target-specific tables (``[target.<cfg>.dependencies]``) count like the
+    others: they gate a platform, not a legal obligation.
     """
-    if not isinstance(section, dict):
-        return
-    # tomllib guarantees string keys, so no per-key isinstance check.
-    for name, spec in cast("dict[str, str | dict[str, Any]]", section).items():
-        if isinstance(spec, dict) and spec.get("workspace") is True:
-            ws_refs.append((name, group))
-            continue
-        version = _spec_to_version(spec)
-        if version is None:
-            if isinstance(spec, dict) and _is_off_registry(spec):
-                _emit_off_registry(name, spec, group, source, manifest_dir, scan_root, out, own)
-            continue
-        out.append(
-            Dependency(
-                name=_canonical_crate_name(name, spec),
-                version_constraint=version,
-                ecosystem=Ecosystem.RUST,
-                group=group,
-                source=source,
-            )
-        )
+    path, data = manifest.path, manifest.data
+    tables = [("", data)]
+    for table in (typed_field(path, data, "target", dict) or {}).values():
+        if isinstance(table, dict):
+            tables.append(("target.*.", cast("dict[str, Any]", table)))
+        else:
+            record_unexpected_type(path, "an entry of target")
+    for prefix, table in tables:
+        for section, group in _SECTIONS:
+            key = section if section in table else section.replace("-", "_")
+            entries = typed_field(path, table, key, dict, prefix + key) or {}
+            for name, spec in entries.items():
+                yield prefix + key, group, name, spec
 
 
-def _parse_cargo_deps(
-    data: dict[str, Any], source: str, manifest_dir: Path, scan_root: Path
-) -> tuple[list[Dependency], list[tuple[str, DependencyGroup]], list[tuple[str, DependencyGroup]]]:
-    """Extract dependencies and workspace-catalog references from one Cargo.toml.
+def _redirects(root: _Manifest, scan_root: Path) -> _Redirects:
+    """The crates the ``[patch]`` and ``[replace]`` tables of a workspace root redirect.
 
-    Returns ``(deps, ws_refs, own)``: the dependencies (registry ones with
-    their version, git ones and unread path ones with their origin), the
-    ``{ workspace = true }`` references this file makes into its workspace's
-    ``[workspace.dependencies]`` catalog (stitched by the caller), and the
-    crate name and group of each path dependency that the scan
-    reads.
-    """
-    deps: list[Dependency] = []
-    ws_refs: list[tuple[str, DependencyGroup]] = []
-    own: list[tuple[str, DependencyGroup]] = []
-
-    # Top-level dependency tables, then the target-specific ones:
-    # [target.<cfg>.dependencies] etc. Cfg gates platform/feature, not legal
-    # obligations — flatten with the matching group, mirroring how PEP 508
-    # markers are ignored elsewhere.
-    tables: list[dict[str, Any]] = [data]
-    target = data.get("target")
-    if isinstance(target, dict):
-        tables.extend(
-            cast("dict[str, Any]", cfg_section)
-            for cfg_section in cast("dict[str, Any]", target).values()
-            if isinstance(cfg_section, dict)
-        )
-    for table in tables:
-        for key, group in (
-            ("dependencies", DependencyGroup.PROD),
-            ("build-dependencies", DependencyGroup.PROD),
-            ("dev-dependencies", DependencyGroup.DEV),
-        ):
-            _emit_deps(table.get(key), group, source, deps, ws_refs, own, manifest_dir, scan_root)
-
-    return deps, ws_refs, own
-
-
-def _patch_origins(
-    data: dict[str, Any], manifest_dir: Path, scan_root: Path
-) -> dict[str, str | None]:
-    """Crates this manifest redirects to git or a path, with the origin of each.
-
-    Reads ``[patch.<registry>]`` and ``[replace]``. The origin is ``None``
-    for a path that the scan reads: that crate is the project's own code.
     An entry that only pins another registry version is not a redirect.
     """
-    tables: list[dict[str, Any]] = []
-    patch = data.get("patch")
-    if isinstance(patch, dict):
-        tables.extend(t for t in cast("dict[str, Any]", patch).values() if isinstance(t, dict))
-    replaced = data.get("replace")
-    if isinstance(replaced, dict):
-        # A key is a package id (``name:1.0.0``, ``<registry>#name@1.0.0``).
-        tables.append(
-            {
-                _PACKAGE_ID_VERSION_RE.split(key.rsplit("#", 1)[-1], maxsplit=1)[0]: spec
-                for key, spec in cast("dict[str, Any]", replaced).items()
-            }
-        )
-    origins: dict[str, str | None] = {}
-    for table in tables:
-        for name, spec in table.items():
-            if isinstance(spec, dict) and _is_off_registry(spec):
-                origins[_canonical_crate_name(name, spec)] = _spec_origin(
-                    spec, manifest_dir, scan_root
-                )
-    return origins
-
-
-def _workspace_catalog(data: dict[str, Any]) -> dict[str, Any] | None:
-    """Return the ``[workspace.dependencies]`` table, if this file declares one."""
-    workspace = data.get("workspace")
-    if isinstance(workspace, dict):
-        table = cast("dict[str, Any]", workspace).get("dependencies")
+    tables: list[tuple[str, dict[str, Any]]] = []
+    for table in (typed_field(root.path, root.data, "patch", dict) or {}).values():
         if isinstance(table, dict):
-            return cast("dict[str, Any]", table)
-    return None
+            tables.append(("patch", cast("dict[str, Any]", table)))
+        else:
+            record_unexpected_type(root.path, "an entry of patch")
+    # A key is a package id (``name:1.0.0``, ``<registry>#name@1.0.0``).
+    replaced = typed_field(root.path, root.data, "replace", dict) or {}
+    names = {
+        _PACKAGE_ID_VERSION_RE.split(key.rsplit("#", 1)[-1], maxsplit=1)[0]: spec
+        for key, spec in replaced.items()
+    }
+    tables.append(("replace", names))
+    redirects: _Redirects = {}
+    for section, table in tables:
+        for name, spec in table.items():
+            entry = _read_entry(root, section, name, spec, DependencyGroup.PROD, scan_root)
+            if entry is not None and (entry.own or entry.dep.origin):
+                redirects[entry.dep.identity] = None if entry.own else entry.dep.origin
+    return redirects
 
 
-def _nearest_catalog_dir(start: Path, catalog_dirs: set[Path], project_path: Path) -> Path | None:
-    """Closest ancestor directory (including ``start``) holding a catalog.
+def _lists(root: _Manifest, key: str, directory: PurePosixPath) -> bool:
+    """Whether ``directory`` is at or below a path the ``[workspace]`` table lists at ``key``.
 
-    Mirrors the closest-ancestor chain used for .NET Directory.Build.props:
-    a member's ``workspace = true`` reference resolves against its own
-    workspace root, not a sibling workspace elsewhere in the tree.
+    The paths are compared as written, as cargo does: a glob stands for itself.
     """
-    d = start
-    while True:
-        if d in catalog_dirs:
-            return d
-        if d == project_path or d.parent == d:
-            return None
-        d = d.parent
+    what = f"workspace.{key}"
+    for entry in typed_field(root.path, root.workspace or {}, key, list, what) or []:
+        if not isinstance(entry, str):
+            record_unexpected_type(root.path, f"an entry of {what}")
+        elif directory.is_relative_to(root.beside(entry)):
+            return True
+    return False
 
 
-def _stitch_workspace_refs(
-    refs: list[tuple[Path, str, DependencyGroup]],
-    catalogs: dict[Path, tuple[str, dict[str, Any]]],
-    project_path: Path,
-    own: list[tuple[str, DependencyGroup]],
-) -> list[Dependency]:
-    """Emit one Dependency per catalog entry that some member actually uses.
+def _workspace_root(manifest: _Manifest, manifests: dict[PurePosixPath, _Manifest]) -> _Manifest:
+    """The manifest at the root of the workspace ``manifest`` belongs to.
+
+    ``manifests`` holds those of the scan by directory. The root is found as
+    cargo finds it: the closest manifest with a ``[workspace]`` table, in the
+    directory of ``manifest`` or one above it, unless that table excludes the
+    directory, or the one that ``package.workspace`` names. A manifest with no
+    root is a workspace of its own, and so is one whose root the scan does not
+    read, since the two look the same.
+    """
+    for directory in (manifest.directory, *manifest.directory.parents):
+        above = manifests.get(directory)
+        if above is None:
+            continue
+        if above.workspace is not None:
+            excluded = _lists(above, "exclude", manifest.directory)
+            if excluded and not _lists(above, "members", manifest.directory):
+                break
+            return above
+        named = typed_field(above.path, above.package, "workspace", str, "package.workspace")
+        if named is None:
+            continue
+        if not rejected_path_reference(above.path, named):
+            root = manifests.get(above.beside(named))
+            if root is not None and root.workspace is not None:
+                return root
+            record_unfollowed_reference(above.path, named, "is no workspace root of the scan")
+        break
+    return manifest
+
+
+class _CargoTree(NamedTuple):
+    """What the Cargo.toml files of the scan declare."""
+
+    # Each dependency, with the directory of the workspace root it is under.
+    deps: list[tuple[PurePosixPath, Dependency]]
+    # The dependencies on a path that the scan reads.
+    own: list[Dependency]
+    # How many dependencies are the project's own by their name alone.
+    filtered: int
+    # Identity of every crate of the scan.
+    crates: set[str]
+    # The redirects of each workspace that has some, by the directory of its root.
+    redirects: dict[PurePosixPath, _Redirects]
+
+
+def _scan_cargo_tomls(project_path: Path, exclude_paths: frozenset[Path]) -> _CargoTree:
+    """Parse every Cargo.toml in the tree.
 
     ``[workspace.dependencies]`` is a version catalog, not a dependency
     list — the Cargo analogue of .NET's Central Package Management
     ``<PackageVersion>`` table. An entry becomes a dependency only when a
-    workspace member opts in with ``dep = { workspace = true }``; an
+    member of the workspace opts in with ``dep = { workspace = true }``; an
     unreferenced entry is inert and must not be emitted (it is often absent
     from Cargo.lock entirely, and emitting it sends the transitive resolver
-    on a registry walk of a dependency tree the project never builds).
-
-    Group attribution comes from the referencing tables: referenced from any
-    prod-side table → PROD, referenced only from dev-dependencies → DEV.
-
-    A referenced git catalog entry, and a path one that the scan does not
-    read, is emitted with its origin; a catalog path is relative to the
-    catalog's own directory. A path entry that the scan reads is
-    appended to ``own``.
+    on a registry walk of a dependency tree the project never builds). It is
+    one dependency however many members refer to it, declared by the root:
+    PROD when a prod-side table refers to it, DEV when only
+    ``dev-dependencies`` do.
     """
-    chosen: dict[tuple[Path, str], DependencyGroup] = {}
-    catalog_dirs = set(catalogs)
-    for file_dir, alias, group in refs:
-        cat_dir = _nearest_catalog_dir(file_dir, catalog_dirs, project_path)
-        if cat_dir is None or alias not in catalogs[cat_dir][1]:
-            continue
-        key = (cat_dir, alias)
-        prev = chosen.get(key)
-        if prev is None or prev == DependencyGroup.DEV:
-            chosen[key] = group
-
-    out: list[Dependency] = []
-    for cat_dir, alias in sorted(chosen, key=lambda k: (str(k[0]), k[1])):
-        source, table = catalogs[cat_dir]
-        spec = table[alias]
-        version = _spec_to_version(spec)
-        if version is None:
-            # path/git catalog entry — no registry lookup.
-            if isinstance(spec, dict) and _is_off_registry(spec):
-                _emit_off_registry(
-                    alias, spec, chosen[(cat_dir, alias)], source, cat_dir, project_path, out, own
-                )
-            continue
-        out.append(
-            Dependency(
-                name=_canonical_crate_name(alias, spec),
-                version_constraint=version,
-                ecosystem=Ecosystem.RUST,
-                group=chosen[(cat_dir, alias)],
-                source=source,
+    manifests: dict[PurePosixPath, _Manifest] = {}
+    for path in walk_project_files(project_path, "Cargo.toml", exclude_paths=exclude_paths):
+        data = load_toml(path)
+        if data is not None:
+            manifest = _Manifest(
+                path=path,
+                source=path.relative_to(project_path).as_posix(),
+                data=data,
+                package=_package(path, data),
+                workspace=typed_field(path, data, "workspace", dict),
             )
-        )
-    return out
+            manifests[manifest.directory] = manifest
+    names = (
+        typed_field(manifest.path, manifest.package, "name", str, "package.name")
+        for manifest in manifests.values()
+    )
+    crates = {_key(name) for name in names if name}
+
+    declared: list[tuple[PurePosixPath, _Declared]] = []
+    catalogs: dict[PurePosixPath, dict[str, Any]] = {}
+    inherited: dict[tuple[PurePosixPath, str], DependencyGroup] = {}
+    filtered = 0
+    for manifest in manifests.values():
+        root = _workspace_root(manifest, manifests)
+        if root.workspace is not None and root.directory not in catalogs:
+            catalogs[root.directory] = (
+                typed_field(
+                    root.path, root.workspace, "dependencies", dict, "workspace.dependencies"
+                )
+                or {}
+            )
+        catalog = catalogs.get(root.directory)
+        for section, group, name, spec in _entries(manifest):
+            if not (isinstance(spec, dict) and spec.get("workspace") is True):
+                entry = _read_entry(manifest, section, name, spec, group, project_path)
+                if entry is not None:
+                    declared.append((root.directory, entry))
+            elif catalog is not None and name in catalog:
+                key = (root.directory, name)
+                if inherited.get(key) != DependencyGroup.PROD:
+                    inherited[key] = group
+            else:
+                record_unfollowed_reference(
+                    manifest.path,
+                    _INHERITED,
+                    "stands for a dependency of a workspace root that was not read"
+                    if catalog is None
+                    else "stands for a dependency the workspace root does not declare",
+                )
+                if _key(name) in crates:
+                    filtered += 1
+                    continue
+                dep = Dependency(name, _INHERITED, Ecosystem.RUST, group, source=manifest.source)
+                declared.append((root.directory, _Declared(dep, own=False)))
+    for (directory, name), group in sorted(inherited.items(), key=lambda item: item[0]):
+        spec = catalogs[directory][name]
+        section = "workspace.dependencies"
+        entry = _read_entry(manifests[directory], section, name, spec, group, project_path)
+        if entry is not None:
+            declared.append((directory, entry))
+
+    # Cargo reads the two tables of redirects in the root of a workspace only.
+    redirects = {
+        directory: found
+        for directory in dict.fromkeys(directory for directory, _ in declared)
+        if (found := _redirects(manifests[directory], project_path))
+    }
+    deps: list[tuple[PurePosixPath, Dependency]] = []
+    own: list[Dependency] = []
+    for directory, (dep, is_own) in declared:
+        redirected = redirects.get(directory, {})
+        if not is_own and not dep.origin and dep.identity in redirected:
+            origin = redirected[dep.identity]
+            is_own = origin is None
+            dep = replace(dep, origin=origin or "", version_constraint="")
+        if is_own:
+            own.append(dep)
+        elif is_own_by_name(dep.identity, dep.origin, crates):
+            filtered += 1
+        else:
+            deps.append((directory, dep))
+    return _CargoTree(deps, own, filtered, crates, redirects)
 
 
 def discover_cargo_toml_dependencies(
@@ -336,45 +372,66 @@ def discover_cargo_toml_dependencies(
 ) -> tuple[list[Dependency], int]:
     """Discover Rust dependencies from every Cargo.toml in the project tree.
 
-    Cargo workspaces declare `[workspace] members = [...]` at the root and
-    per-crate deps in nested Cargo.toml files. Walk the tree, parse each,
-    and filter workspace-internal references (a path dep the scan reads is
-    never emitted; this catches version-bare crate-name refs that match a
-    local crate `[package].name`).
-
-    A dependency declared with ``git``, or with a ``path`` outside the
-    scanned directory, is returned with its origin and no version
-    constraint, and so is a registry dependency that a ``[patch]`` or
-    ``[replace]`` entry of any Cargo.toml in the tree redirects there.
-
-    ``[workspace.dependencies]`` tables are treated as version catalogs:
-    entries are emitted only when some workspace member references them via
-    ``dep = { workspace = true }`` (see :func:`_stitch_workspace_refs`).
+    A dependency declared with ``git``, or with a ``path`` the scan does not
+    read, is returned with its origin and no version constraint, and so is a
+    registry dependency that a ``[patch]`` or ``[replace]`` entry of its
+    workspace redirects there.
 
     Returns ``(deps, filtered_count)`` where ``filtered_count`` is the number
-    of deps removed because their name matched a workspace-local crate.
+    of dependencies left out as the project's own because a crate of the scan
+    has their name and nothing the scan reads says where they come from.
     """
-    deps, _own, _patches, local_names = _scan_cargo_tomls(project_path, exclude_paths)
-    kept = [d for d in deps if d.identity not in local_names]
-    return kept, len(deps) - len(kept)
+    tree = _scan_cargo_tomls(project_path, exclude_paths)
+    return [dep for _directory, dep in tree.deps], tree.filtered
+
+
+# What tells two declarations of one crate apart.
+_DeclarationKey = tuple[str, str, str]
+
+
+def _declaration_key(dep: Dependency) -> _DeclarationKey:
+    return (dep.identity, dep.version_constraint, dep.origin)
 
 
 class CargoSources(NamedTuple):
     """What the Cargo.toml files say about crates that are not registry releases."""
 
-    # Lowercased names of the path dependencies on a directory the scan
-    # walks that holds no Cargo.toml of a crate of that name, by the table
-    # that declares them. They have no row, and are roots of a Cargo.lock
-    # graph.
+    # Identities of the path dependencies on a directory the scan walks that
+    # holds no Cargo.toml of a crate of that name, by the table that declares
+    # them. They have no row, and are roots of a Cargo.lock graph.
     prod_roots: set[str]
     dev_roots: set[str]
-    # Lowercased crate name → origin, for every crate declared from, or
-    # redirected to, git or a path. ``None`` for a path that the scan reads.
+    # Identity of every crate of the scan.
+    crates: set[str]
+    # Crate identity → origin, for every crate declared from, or redirected
+    # to, git or a path, and every crate of the scan. ``None`` when that is
+    # the project's own code everywhere.
     origins: dict[str, str | None]
-    # The subset a ``[patch]`` or ``[replace]`` entry redirects: these apply
-    # to a crate wherever it appears in the graph, not only where it is
-    # declared.
-    patches: dict[str, str | None]
+    # The redirects of each workspace that has some, and the workspaces that
+    # make each declaration, both by the directory of the workspace root.
+    redirects: dict[PurePosixPath, _Redirects]
+    declared_in: dict[_DeclarationKey, list[PurePosixPath]]
+
+    def declares(self, root: PurePosixPath, dep: Dependency) -> bool:
+        """Whether the workspace whose root is in the directory ``root`` declares ``dep``."""
+        return dep.ecosystem == Ecosystem.RUST and root in self.declared_in.get(
+            _declaration_key(dep), []
+        )
+
+    def scopes(self, deps: list[Dependency]) -> list[tuple[list[Dependency], _Redirects]]:
+        """Split ``deps`` by the redirects that apply to them and to what they require.
+
+        A dependency that several workspaces declare is in the part of each.
+        """
+        parts: dict[PurePosixPath | None, list[Dependency]] = {}
+        for dep in deps:
+            declaring = self.declared_in.get(_declaration_key(dep), [])
+            scopes = {root if root in self.redirects else None: None for root in declaring}
+            for scope in scopes or {None: None}:
+                parts.setdefault(scope, []).append(dep)
+        return [
+            (part, {} if scope is None else self.redirects[scope]) for scope, part in parts.items()
+        ]
 
 
 def cargo_sources(
@@ -393,89 +450,29 @@ def cargo_sources(
     name as a root beside the discovered direct deps, so that closure is
     attributed instead of dropped as unreachable. A path dependency on a
     crate whose Cargo.toml is scanned is left out: its dependencies are
-    roots already, split into prod and dev. Cargo.lock lists a workspace
-    member's dev-dependencies among its dependencies; walking the graph
-    through the member would make every one of them a production
-    dependency.
+    roots already, split into prod and dev.
     """
-    deps, own, patches, local_names = _scan_cargo_tomls(project_path, exclude_paths)
-    roots = [(_key(name), group) for name, group in own if _key(name) not in local_names]
-    origins: dict[str, str | None] = dict(patches)
-    origins.update((dep.identity, dep.origin) for dep in deps if dep.origin)
+    tree = _scan_cargo_tomls(project_path, exclude_paths)
+    roots = [dep for dep in tree.own if dep.identity not in tree.crates]
+    origins: dict[str, str | None] = dict.fromkeys([*tree.crates, *(dep.identity for dep in roots)])
+    located = [redirected.items() for redirected in tree.redirects.values()]
+    for name, origin in (*chain(*located), *((d.identity, d.origin) for _, d in tree.deps)):
+        # A Cargo.lock names the repository of a crate that comes from one, so
+        # an entry without a source for a crate of the scan is that crate.
+        from_git = origin is not None and origin.startswith("git+")
+        if origin != "" and not (from_git and name in tree.crates):
+            origins[name] = origin or origins.get(name)
+    declared_in: dict[_DeclarationKey, list[PurePosixPath]] = {}
+    for directory, dep in tree.deps:
+        declared_in.setdefault(_declaration_key(dep), []).append(directory)
     return CargoSources(
-        prod_roots={name for name, group in roots if group == DependencyGroup.PROD},
-        dev_roots={name for name, group in roots if group == DependencyGroup.DEV},
+        prod_roots={dep.identity for dep in roots if dep.group == DependencyGroup.PROD},
+        dev_roots={dep.identity for dep in roots if dep.group == DependencyGroup.DEV},
+        crates=tree.crates,
         origins=origins,
-        patches=patches,
+        redirects=tree.redirects,
+        declared_in=declared_in,
     )
-
-
-def _scan_cargo_tomls(
-    project_path: Path, exclude_paths: frozenset[Path]
-) -> tuple[list[Dependency], list[tuple[str, DependencyGroup]], dict[str, str | None], set[str]]:
-    """Parse every Cargo.toml in the tree.
-
-    Returns ``(deps, own, patches, local_names)``: the dependencies
-    (workspace-catalog references stitched, ``[patch]`` / ``[replace]``
-    redirects applied, workspace-local names not yet filtered); the crate
-    name and group of each dependency that is a path that the scan
-    reads; the crates some manifest redirects to git or a path, with
-    the origin of each; and the ``[package].name`` of every crate in the
-    tree. The last two are keyed by ``Ecosystem.identity``: a crate name
-    is the same crate in any case, in a ``[patch]`` table and in a
-    workspace member's manifest alike.
-    """
-    parsed: list[tuple[Path, dict[str, Any]]] = []
-    for ct in walk_project_files(project_path, "Cargo.toml", exclude_paths=exclude_paths):
-        data = load_toml(ct)
-        if data is not None:
-            parsed.append((ct, data))
-
-    declared: list[Dependency] = []
-    own: list[tuple[str, DependencyGroup]] = []
-    patches: dict[str, str | None] = {}
-    catalogs: dict[Path, tuple[str, dict[str, Any]]] = {}
-    pending_refs: list[tuple[Path, str, DependencyGroup]] = []
-    for ct, data in parsed:
-        source = ct.relative_to(project_path).as_posix()
-        file_deps, ws_refs, file_own = _parse_cargo_deps(data, source, ct.parent, project_path)
-        declared.extend(file_deps)
-        own.extend(file_own)
-        patches.update(
-            (_key(name), origin)
-            for name, origin in _patch_origins(data, ct.parent, project_path).items()
-        )
-        pending_refs.extend((ct.parent, alias, group) for alias, group in ws_refs)
-        catalog = _workspace_catalog(data)
-        if catalog is not None:
-            catalogs[ct.parent] = (source, catalog)
-
-    declared.extend(_stitch_workspace_refs(pending_refs, catalogs, project_path, own))
-
-    # A registry dependency that a [patch] or [replace] entry redirects is
-    # built from that git repository or path, not from the registry.
-    deps: list[Dependency] = []
-    for dep in declared:
-        if dep.origin or dep.identity not in patches:
-            deps.append(dep)
-            continue
-        origin = patches[dep.identity]
-        if origin is None:
-            own.append((dep.name, dep.group))
-        else:
-            deps.append(replace(dep, origin=origin, version_constraint=""))
-    return deps, own, patches, _collect_local_rust_names(parsed)
-
-
-def _collect_local_rust_names(parsed: list[tuple[Path, dict[str, Any]]]) -> set[str]:
-    names: set[str] = set()
-    for _ct, data in parsed:
-        package = data.get("package")
-        if isinstance(package, dict):
-            name = cast("dict[str, Any]", package).get("name")
-            if isinstance(name, str) and name:
-                names.add(_key(name))
-    return names
 
 
 def detect_project_license_cargo_toml(cargo_toml: Path) -> str:
@@ -489,11 +486,9 @@ def detect_project_license_cargo_toml(cargo_toml: Path) -> str:
     data = load_toml(cargo_toml)
     if data is None:
         return ""
-    package = data.get("package")
-    if isinstance(package, dict):
-        license_val = cast("dict[str, Any]", package).get("license")
-        if isinstance(license_val, str) and license_val:
-            return license_val
+    license_val = _package(cargo_toml, data).get("license")
+    if isinstance(license_val, str) and license_val:
+        return license_val
     # Cargo workspace inheritance: the root Cargo.toml of a workspace
     # may declare the license under [workspace.package] (no [package]
     # of its own), with member crates inheriting via license.workspace.
