@@ -8749,8 +8749,10 @@ class TestHexLockfileFirstPath:
         assert jason.ecosystem == Ecosystem.HEX
 
     def test_rebar_lock_drives_deps_level_based(self, tmp_path):
-        # Erlang path: rebar.config (profiles → dev) + rebar.lock (levels →
-        # depth, no edges). Lock covers every config dep so nothing is walked.
+        # Erlang path: rebar.config + rebar.lock (levels → depth, no edges).
+        # rebar3 locks the default profile only, so meck is a production
+        # package that the ``test`` profile names too. The lock covers every
+        # config dep, so nothing is walked.
         (tmp_path / "rebar.config").write_text(
             '{deps, [{cowlib, "2.12.1"}, {jsx, {git, "https://x/y.git", {tag, "v3"}}}]}.\n'
             '{profiles, [{test, [{deps, [{meck, "0.9.2"}]}]}]}.\n'
@@ -8758,29 +8760,19 @@ class TestHexLockfileFirstPath:
         (tmp_path / "rebar.lock").write_text(
             '{"1.2.0",\n'
             '[{<<"cowlib">>,{pkg,<<"cowlib">>,<<"2.12.1">>},0},\n'
-            ' {<<"meck">>,{pkg,<<"meck">>,<<"0.9.2">>},0},\n'
+            ' {<<"meck">>,{pkg,<<"meck">>,<<"0.9.2">>},1},\n'
             ' {<<"telemetry">>,{pkg,<<"telemetry">>,<<"1.2.1">>},1},\n'
             ' {<<"jsx">>,{git,"https://x/y.git",{ref,"abc"}},0}]}.\n'
         )
-        from licenseal.discovery import discover_all_dependencies
-
-        direct_deps, _ = discover_all_dependencies(tmp_path)
-        with httpx.Client() as client:
-            deps = resolve_transitive(
-                direct_deps, tmp_path, include_dev=True, max_depth=50, client=client
-            )
-        by_name = {d.name: d for d in deps if d.ecosystem == Ecosystem.HEX}
-        assert set(by_name) == {"cowlib", "meck", "telemetry", "jsx"}
-        assert by_name["meck"].group == DependencyGroup.DEV  # test profile
-        assert by_name["telemetry"].depth == 1  # level-1 transitive, PROD
-        assert by_name["telemetry"].group == DependencyGroup.PROD
-        assert by_name["jsx"].origin == "git+https://x/y.git@abc"
-        # --no-dev drops the test-profile dep.
-        with httpx.Client() as client:
-            prod_only = resolve_transitive(
-                direct_deps, tmp_path, include_dev=False, max_depth=50, client=client
-            )
-        assert "meck" not in {d.name for d in prod_only}
+        for include_dev in (True, False):
+            rows, diags = _resolve(tmp_path, include_dev=include_dev)
+            assert rows == {
+                ("cowlib", "==2.12.1", DependencyGroup.PROD),
+                ("meck", "==0.9.2", DependencyGroup.PROD),
+                ("telemetry", "==1.2.1", DependencyGroup.PROD),
+                ("jsx", "", DependencyGroup.PROD),
+            }
+            assert diags == []
 
     @respx.mock
     def test_rebar_production_profile_dep_is_walked_beside_the_lock(self, tmp_path):

@@ -213,6 +213,50 @@ def _mock_npm(name: str, license_str: str, version: str = "1.0.0") -> None:
         )
 
 
+def _mock_gem(name: str, version: str, license_id: str = "MIT") -> None:
+    """Answer RubyGems for ``name`` at ``version``; no dependencies."""
+    respx.get(f"https://rubygems.org/api/v2/rubygems/{name}/versions/{version}.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "name": name,
+                "number": version,
+                "licenses": [license_id],
+                "dependencies": {"runtime": [], "development": []},
+            },
+        )
+    )
+
+
+def _mock_hex(name: str, version: str, license_id: str = "MIT") -> None:
+    """Answer hex.pm's package and release endpoints for ``name``; no dependencies."""
+    respx.get(f"https://hex.pm/api/packages/{name}").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "meta": {"licenses": [license_id], "links": {}},
+                "latest_stable_version": version,
+            },
+        )
+    )
+    respx.get(f"https://hex.pm/api/packages/{name}/releases/{version}").mock(
+        return_value=httpx.Response(200, json={"requirements": {}})
+    )
+
+
+def _mock_cran(*packages: tuple[str, str, str]) -> None:
+    """Answer with a CRAN index of ``(name, version, license)`` packages; no dependencies."""
+    respx.get("https://cran.r-project.org/src/contrib/PACKAGES").mock(
+        return_value=httpx.Response(
+            200,
+            text="\n".join(
+                f"Package: {name}\nVersion: {version}\nLicense: {license_id}\n"
+                for name, version, license_id in packages
+            ),
+        )
+    )
+
+
 def _check_json(project: Path, *flags: str) -> tuple[Result, dict]:
     """Run ``licenseal check`` on ``project``; return the result and the JSON report."""
     out = project / "report.json"

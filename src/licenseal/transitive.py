@@ -939,14 +939,7 @@ def resolve_transitive(
                 )
             )
         for rebar_lock in rebar_locks:
-            locked.extend(
-                parse_rebar_lock(
-                    rebar_lock,
-                    dev_direct_names=dev_direct_hex_names,
-                    include_dev=include_dev,
-                    scan_root=project_path,
-                )
-            )
+            locked.extend(parse_rebar_lock(rebar_lock, scan_root=project_path))
         # Drop workspace-internal entries (umbrella siblings). An entry from
         # hex.pm is the published package, whatever is in the tree.
         locked = _settle(

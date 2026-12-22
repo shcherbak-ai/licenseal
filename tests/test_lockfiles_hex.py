@@ -6,23 +6,15 @@ from pathlib import Path
 
 import pytest
 
+from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery.hex._erlang import read_terms
-from licenseal.discovery.hex.mix_lock import (
-    _extract_edges,
-    _first_atom,
-    _parse_lock_tuple,
-    _reachable,
-    _split_top_level,
-    _unquote,
-    find_mix_lockfiles,
-    parse_mix_lock,
-)
+from licenseal.discovery.hex.mix_lock import _reachable, find_mix_lockfiles, parse_mix_lock
 from licenseal.discovery.hex.rebar_lock import (
     _parse_lock_entry,
     find_rebar_lockfiles,
     parse_rebar_lock,
 )
-from licenseal.models import DependencyGroup, Ecosystem
+from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "mix"
 _REBAR_FIXTURES = Path(__file__).parent / "fixtures" / "rebar"
@@ -72,15 +64,26 @@ class TestMixLockWithANameTwice:
 
 
 class TestMixLockLineThatTookForever:
-    @pytest.mark.parametrize("spaces", ["{}" + " " * 300_000 + "x", "{}" + " }" * 300_000 + "x"])
-    def test_a_line_that_is_no_entry(self, tmp_path, spaces):
+    @pytest.mark.parametrize(
+        ("body", "names"),
+        [
+            ("{}" + " " * 300_000 + "x", ["b"]),
+            ("{" * 100_000 + "}" * 100_000, ["b"]),
+            ('{:hex, :a, "1.0.0", ' + "[" * 100_000 + "]" * 100_000 + "}", ["a", "b"]),
+            # Brackets that close nothing, and a string that does not end.
+            ("{}" + " }" * 300_000 + "x", []),
+            ('{"' + " }" * 300_000, []),
+        ],
+        ids=["blanks", "tuples", "lists", "closed-twice", "open-string"],
+    )
+    def test_reading_ends(self, tmp_path, body, names):
         (tmp_path / "mix.lock").write_text(
-            f'%{{\n  "a": {spaces}\n  "b": {{:hex, :b, "1.0.0"}},\n}}\n'
+            f'%{{\n  "a": {body},\n  "b": {{:hex, :b, "1.0.0"}},\n}}\n'
         )
         deps = parse_mix_lock(
             tmp_path / "mix.lock", direct_names=set(), dev_direct_names=set(), include_dev=False
         )
-        assert [d.name for d in deps] == ["b"]
+        assert [d.name for d in deps] == names
 
 
 class TestParseMixLock:
@@ -284,8 +287,7 @@ class TestParseMixLock:
         )
         assert deps[0].group == DependencyGroup.DEV
 
-    def test_non_matching_lines_skipped(self, tmp_path):
-        # The %{ and } framing lines and a comment don't match the entry regex.
+    def test_a_comment_is_no_entry(self, tmp_path):
         (tmp_path / "mix.lock").write_text(
             "%{\n"
             "  # a comment line\n"
@@ -304,8 +306,8 @@ class TestParseMixLock:
         # `mix deps.get` emits the keyword form ``"name":``; the map-literal
         # ``"name" =>`` form is accepted too. Both must yield the pinned dep.
         tuple_body = '{:hex, :jason, "1.4.4", "h", [:mix], [], "hexpm", "h2"}'
-        for sep in (":", "=>"):
-            (tmp_path / "mix.lock").write_text(f'%{{\n  "jason" {sep} {tuple_body},\n}}\n')
+        for sep in (":", " =>"):
+            (tmp_path / "mix.lock").write_text(f'%{{\n  "jason"{sep} {tuple_body},\n}}\n')
             deps = parse_mix_lock(
                 tmp_path / "mix.lock",
                 direct_names={"jason"},
@@ -315,114 +317,140 @@ class TestParseMixLock:
             assert [(d.name, d.version_constraint) for d in deps] == [("jason", "==1.4.4")]
 
 
-class TestMixLockHelpers:
-    """Direct unit tests for the scanner helpers (branch coverage)."""
+class TestMixLockIsReadAsElixir:
+    """A ``mix.lock`` is one map, read whatever its layout is."""
 
-    def test_split_top_level_respects_nesting(self):
-        edges = '[{:a, "~> 1.0", [opt: true]}, {:b, "2.0"}]'
-        body = f':hex, :n, "1.0", "h", [:mix], {edges}, "hexpm", "h2"'
-        parts = _split_top_level(body)
-        assert parts[0] == ":hex"
-        assert parts[2] == '"1.0"'
-        # the edge list stays one element despite its inner commas
-        assert parts[5] == edges
+    @staticmethod
+    def _parse(tmp_path: Path, text: str) -> tuple[list[Dependency], list[str]]:
+        """The rows of a ``mix.lock`` and the reasons of the gaps on it."""
+        (tmp_path / "mix.lock").write_text(text, encoding="utf-8", newline="\n")
+        with collect_read_diagnostics() as diags:
+            deps = parse_mix_lock(
+                tmp_path / "mix.lock", direct_names={"a"}, dev_direct_names=set(), include_dev=False
+            )
+        assert all(diag.is_gap for diag in diags)
+        return deps, [diag.reason for diag in diags]
 
-    def test_split_top_level_empty(self):
-        assert _split_top_level("") == []
+    _A = '"a": {:hex, :a, "1.0.0", "h", [:mix], [{:b, "~> 1.0", [hex: :b]}], "hexpm", "h"}'
+    _B = '"b": {:hex, :b, "2.0.0", "h", [:mix], [], "hexpm", "h"}'
+    _C = '"c": {:git, "https://git.example.org/team/c.git", "abc", []}'
 
-    def test_split_top_level_string_with_comma(self):
-        # A comma inside a string literal must not split.
-        assert _split_top_level('"a, b", :c') == ['"a, b"', ":c"]
+    @pytest.mark.parametrize(
+        "text",
+        [
+            f"%{{\n  {_A},\n  {_B},\n  {_C},\n}}\n",
+            f"%{{{_A},\n  {_B},\n  {_C}}}\n",
+            f"%{{{_A}, {_B}, {_C}}}",
+            f"%{{{_A}, {_B},\n  {_C}}}\n".replace(", [", ",\n    [").replace("{:", "{\n :"),
+            f"# locked\n%{{\n  {_A}, # a, }}\n  {_B}, # {{\n  {_C} # c\n}}\n# end\n",
+            f"%{{\n  {_A},\n  {_B},\n  {_C},\n}}\n".replace("\n", "\r\n"),
+            f"%{{\n  {_A},\n  {_B},\n  {_C},\n}}\n".replace('": {', '" => {'),
+            f"%{{\n  {_A},\n  {_B},\n  {_C},\n}}\n".replace('"a": ', "a: ").replace(
+                '"b": ', ":b\n =>\n "
+            ),
+        ],
+        ids=[
+            "as-written-today",
+            "first-and-last-entry-on-the-line-of-a-brace",
+            "one-line",
+            "entries-over-several-lines",
+            "comments",
+            "crlf",
+            "arrows",
+            "atom-keys",
+        ],
+    )
+    def test_the_layout_does_not_matter(self, tmp_path, text):
+        deps, gaps = self._parse(tmp_path, text)
+        assert [(d.name, d.version_constraint, d.origin, d.direct_ancestors) for d in deps] == [
+            ("a", "==1.0.0", "", ()),
+            ("b", "==2.0.0", "", ("a",)),
+            ("c", "", "git+https://git.example.org/team/c.git@abc", ()),
+        ]
+        assert gaps == []
 
-    def test_first_atom(self):
-        assert _first_atom("{:phoenix, ...}") == "phoenix"
-        assert _first_atom('"no atom here"') == ""
+    @pytest.mark.parametrize(
+        ("value", "origin"),
+        [
+            ('{:git, "https://token@example.org/x/y.git"}', "git+https://example.org/x/y.git"),
+            # Another SCM keeps its own name.
+            ('{:hg, "https://example.org/repo", "tip"}', "hg+https://example.org/repo@tip"),
+            ("{:git}", "unrecorded source"),
+            ("{:custom, [url: 1]}", "unrecorded source"),
+            ("{:path, @dir}", "unrecorded source"),
+        ],
+    )
+    def test_a_tuple_of_another_scm_is_off_registry(self, tmp_path, value, origin):
+        deps, gaps = self._parse(tmp_path, f'%{{\n  "x": {value},\n  {self._B},\n}}\n')
+        assert [(d.name, d.version_constraint, d.origin) for d in deps] == [
+            ("x", "", origin),
+            ("b", "==2.0.0", ""),
+        ]
+        assert gaps == []
 
-    def test_unquote(self):
-        assert _unquote('"1.4.4"') == "1.4.4"
-        assert _unquote("bare") == "bare"
-        assert _unquote('"') == '"'  # too short to be a quoted pair
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            '"x": {:hex, :x}',
+            '"x": {:hex}',
+            '"x": {:hex, :x, version}',
+            '"x": {:hex, "x", "1.0.0"}',
+            '"x": {:hex, :x, "1.0.0"} |> pin()',
+            '"x": {:hex, :x, "1.#{minor}"}',
+            # Mix once wrote a version alone; it is not the location of an SCM.
+            '"x": {:package, "1.0.0"}',
+            '"x": {}',
+            '"x": nil',
+            '"x": {"hex", :x, "1.0.0"}',
+            '"#{name}": {:hex, :x, "1.0.0"}',
+            'key("x") => {:hex, :x, "1.0.0"}',
+            "x",
+        ],
+    )
+    def test_an_entry_in_another_form_is_a_gap_and_the_rest_is_read(self, tmp_path, entry):
+        deps, gaps = self._parse(tmp_path, f"%{{\n  {entry},\n  {self._B},\n}}\n")
+        assert [d.name for d in deps] == ["b"]
+        assert gaps == [
+            "holds an entry in a form that Mix does not write, which is not read; "
+            "dependencies may be missing or incomplete"
+        ]
 
-    def test_extract_edges_content_based(self):
-        elements = _split_top_level(
-            ':hex, :n, "1.0", "h", [:mix], [{:a, "~> 1.0", []}, {:b, "2.0", []}], "hexpm", "h2"'
-        )
-        assert _extract_edges(elements) == ["a", "b"]
+    @pytest.mark.parametrize(
+        "text",
+        [
+            f"%{{\n  {_A},\n  {_B[:30]}",
+            f"%{{\n  {_A},\n  {_B}",
+            f"%{{\n  {_A},\n  {_B},\n",
+            f"%{{\n  {_A},\n  {_B[:25]}\n}}\n",
+            f"  {_A},\n  {_B},\n}}\n",
+            f"%{{\n  {_A},\n}}\n%{{\n  {_B},\n}}\n",
+            f"[{_A}]\n",
+            "x\n",
+        ],
+        ids=[
+            "cut-in-an-entry",
+            "cut-after-an-entry",
+            "cut-before-the-brace",
+            "string-not-closed",
+            "map-not-opened",
+            "two-maps",
+            "keyword-list",
+            "no-map",
+        ],
+    )
+    def test_a_file_that_is_not_one_whole_map_is_skipped_as_a_gap(self, tmp_path, text):
+        assert self._parse(tmp_path, text) == ([], ["is not valid Elixir; skipped"])
 
-    def test_extract_edges_positional_fallback_both_empty(self):
-        # Both list elements empty → can't disambiguate by content; the
-        # second list (deps) is taken positionally → no children.
-        elements = _split_top_level(':hex, :n, "1.0", "h", [], [], "hexpm", "h2"')
-        assert _extract_edges(elements) == []
-
-    def test_extract_edges_single_list_no_deps(self):
-        # Only the build-tools list present (no deps list, <2 lists) → empty.
-        elements = _split_top_level(':hex, :n, "1.0", "h", [:mix]')
-        assert _extract_edges(elements) == []
-
-    def test_extract_edges_skips_atomless_child(self):
-        # A malformed child tuple with no atom is skipped defensively.
-        elements = _split_top_level(
-            ':hex, :n, "1.0", "h", [:mix], [{}, {:b, "2.0", []}], "hexpm", "h2"'
-        )
-        assert _extract_edges(elements) == ["b"]
+    def test_an_edge_that_names_no_package_is_left_out(self, tmp_path):
+        text = f"%{{\n  {self._A.replace('[{:b,', '[{}, nil, {Mod}, {:b,')},\n  {self._B},\n}}\n"
+        deps, gaps = self._parse(tmp_path, text)
+        assert [(d.name, d.direct_ancestors) for d in deps] == [("a", ()), ("b", ("a",))]
+        assert gaps == []
 
     def test_reachable_revisits_diamond(self):
         # A diamond (a→b, a→c, b→d, c→d) exercises the already-seen guard.
         edges = {"a": {"b", "c"}, "b": {"d"}, "c": {"d"}, "d": set()}
         assert _reachable(edges, {"a"}) == {"a", "b", "c", "d"}
-
-    def test_parse_lock_tuple_hex(self, tmp_path):
-        hex_name, version, children, origin = _parse_lock_tuple(
-            ':hex, :n, "1.0", "h", [:mix], [{:a, "~> 1.0", []}], "hexpm", "h2"', tmp_path, tmp_path
-        )
-        assert hex_name == "n"
-        assert version == "1.0"
-        assert children == ["a"]
-        assert origin == ""
-
-    def test_parse_lock_tuple_hex_renamed(self, tmp_path):
-        # Lock key may differ from the hex package name (`hex: :real` rename);
-        # the 2nd tuple element carries the real hex.pm package name.
-        hex_name, version, children, origin = _parse_lock_tuple(
-            ':hex, :real_pkg, "2.0", "h", [:mix], [], "hexpm", "h2"', tmp_path, tmp_path
-        )
-        assert hex_name == "real_pkg"
-        assert version == "2.0"
-        assert origin == ""
-
-    def test_parse_lock_tuple_git(self, tmp_path):
-        hex_name, version, children, origin = _parse_lock_tuple(
-            ':git, "https://github.com/x/y.git", "sha", [branch: "main"]', tmp_path, tmp_path
-        )
-        assert hex_name == ""
-        assert version == ""
-        assert children == []
-        assert origin == "git+https://github.com/x/y.git@sha"
-
-    def test_parse_lock_tuple_git_without_a_commit(self, tmp_path):
-        body = ':git, "https://token@github.com/x/y.git"'
-        assert _parse_lock_tuple(body, tmp_path, tmp_path)[3] == "git+https://github.com/x/y.git"
-
-    def test_parse_lock_tuple_other_scm_keeps_its_name(self, tmp_path):
-        body = ':hg, "https://example.org/repo", "tip"'
-        assert _parse_lock_tuple(body, tmp_path, tmp_path)[3] == "hg+https://example.org/repo@tip"
-
-    def test_parse_lock_tuple_without_a_location_records_no_source(self, tmp_path):
-        assert _parse_lock_tuple(":git", tmp_path, tmp_path)[3] == "unrecorded source"
-
-    def test_parse_lock_tuple_empty(self, tmp_path):
-        assert _parse_lock_tuple("", tmp_path, tmp_path) == ("", "", [], "")
-
-    def test_parse_lock_tuple_hex_no_version(self, tmp_path):
-        # Defensive: a :hex tuple truncated before the version element.
-        hex_name, version, children, origin = _parse_lock_tuple(":hex, :n", tmp_path, tmp_path)
-        assert hex_name == "n"
-        assert version == ""
-        assert origin == ""
-
-    def test_parse_lock_tuple_hex_without_a_name(self, tmp_path):
-        assert _parse_lock_tuple(":hex", tmp_path, tmp_path) == ("", "", [], "")
 
 
 class TestFindRebarLockfiles:
@@ -436,80 +464,37 @@ class TestFindRebarLockfiles:
 
 
 class TestParseRebarLock:
-    def test_level_and_group_attribution(self):
-        deps = parse_rebar_lock(
-            _REBAR_FIXTURES / "simple" / "rebar.lock",
-            dev_direct_names={"meck"},
-            include_dev=True,
-        )
-        by_name = {d.name: d for d in deps}
-        assert set(by_name) == {"cowlib", "meck", "telemetry", "myfork"}
-        # level 0, not a dev-profile dep → PROD direct.
-        assert by_name["cowlib"].group == DependencyGroup.PROD
-        assert by_name["cowlib"].depth == 0
-        # level 0 AND in the rebar.config dev set → DEV.
-        assert by_name["meck"].group == DependencyGroup.DEV
-        assert by_name["meck"].depth == 0
-        # level 1 → transitive, conservative PROD, no ancestors.
-        assert by_name["telemetry"].depth == 1
-        assert by_name["telemetry"].group == DependencyGroup.PROD
-        assert by_name["telemetry"].direct_ancestors == ()
-
-    def test_versions_pinned(self):
-        deps = parse_rebar_lock(
-            _REBAR_FIXTURES / "simple" / "rebar.lock",
-            dev_direct_names={"meck"},
-            include_dev=True,
-        )
-        by_name = {d.name: d.version_constraint for d in deps}
-        assert by_name["cowlib"] == "==2.12.1"
-        assert by_name["telemetry"] == "==1.2.1"  # 4-tuple pkg with hash
+    def test_every_entry_is_prod_at_its_level(self):
+        # The ``test`` profile of the fixture's rebar.config declares meck.
+        # rebar3 locks the default profile only: meck is there for production.
+        deps = parse_rebar_lock(_REBAR_FIXTURES / "simple" / "rebar.lock")
+        assert [(d.name, d.version_constraint, d.depth) for d in deps] == [
+            ("cowlib", "==2.12.1", 0),
+            ("meck", "==0.9.2", 0),
+            ("telemetry", "==1.2.1", 1),  # 4-tuple pkg with hash
+            ("myfork", "", 0),
+        ]
+        assert {d.group for d in deps} == {DependencyGroup.PROD}
+        assert {d.direct_ancestors for d in deps} == {()}
+        assert {d.ecosystem for d in deps} == {Ecosystem.HEX}
 
     def test_git_entry_off_registry(self):
-        deps = parse_rebar_lock(
-            _REBAR_FIXTURES / "simple" / "rebar.lock",
-            dev_direct_names=set(),
-            include_dev=True,
-        )
+        deps = parse_rebar_lock(_REBAR_FIXTURES / "simple" / "rebar.lock")
         myfork = next(d for d in deps if d.name == "myfork")
         assert myfork.origin == "git+https://github.com/me/myfork.git@abc123"
         assert myfork.source == ""
-        assert myfork.version_constraint == ""
-
-    def test_dev_excluded_under_no_dev(self):
-        deps = parse_rebar_lock(
-            _REBAR_FIXTURES / "simple" / "rebar.lock",
-            dev_direct_names={"meck"},
-            include_dev=False,
-        )
-        assert "meck" not in {d.name for d in deps}
-        assert {"cowlib", "telemetry", "myfork"} == {d.name for d in deps}
-
-    def test_ecosystem_hex(self):
-        deps = parse_rebar_lock(
-            _REBAR_FIXTURES / "simple" / "rebar.lock",
-            dev_direct_names=set(),
-            include_dev=True,
-        )
-        assert all(d.ecosystem == Ecosystem.HEX for d in deps)
 
     def test_unreadable_returns_empty(self, tmp_path):
         path = tmp_path / "rebar.lock"
         path.mkdir()
-        assert parse_rebar_lock(path, dev_direct_names=set(), include_dev=False) == []
-
-    def test_truncated_entry_skipped(self, tmp_path):
-        # An entry with no closing brace.
-        (tmp_path / "rebar.lock").write_text('[{<<"truncated">>')
-        deps = parse_rebar_lock(tmp_path / "rebar.lock", dev_direct_names=set(), include_dev=False)
-        assert deps == []
+        assert parse_rebar_lock(path) == []
 
 
 class TestRebarLockHelpers:
     @staticmethod
     def _parse(elements: list[str], tmp_path: Path):
         (code,) = read_terms("{" + ",".join(elements) + "}")
-        return _parse_lock_entry(code, 0, tmp_path, tmp_path)
+        return _parse_lock_entry(code, 0, len(code.tokens), tmp_path, tmp_path)
 
     def test_parse_lock_entry_pkg_three_tuple(self, tmp_path):
         elements = ['<<"cowlib">>', '{pkg,<<"cowlib">>,<<"2.12.1">>}', "0"]
@@ -535,12 +520,22 @@ class TestRebarLockHelpers:
         elements = ['<<"odd">>', "{raw,something}", "0"]
         assert self._parse(elements, tmp_path) == ("odd", "", 0, "unrecorded source")
 
-    def test_parse_lock_entry_pkg_no_binaries_falls_back_to_entry_name(self, tmp_path):
-        # Malformed {pkg} with no name binary → fall back to the entry name.
-        assert self._parse(['<<"x">>', "{pkg}", "0"], tmp_path) == ("x", "", 0, "")
-
-    def test_parse_lock_entry_pkg_only_name_no_version(self, tmp_path):
-        assert self._parse(['<<"x">>', '{pkg,<<"x">>}', "0"], tmp_path) == ("x", "", 0, "")
+    @pytest.mark.parametrize(
+        "elements",
+        [
+            ['<<"x">>', "{pkg}", "0"],
+            ['<<"x">>', '{pkg,<<"x">>}', "0"],
+            ['<<"x">>', "{pkg,<<>>,<<>>}", "0"],
+            ['<<"x">>', '{pkg,<<"x">>,<<"1.0">>}'],
+            ['<<"x">>', '{pkg,<<"x">>,<<"1.0">>}', "zero"],
+            ['<<"x">>', '{pkg,<<"x">>,<<"1.0">>}', "-1"],
+            ["x", '{pkg,<<"x">>,<<"1.0">>}', "0"],
+            ['<<"x">>', '<<"hash">>'],
+        ],
+        ids=lambda elements: ",".join(elements),
+    )
+    def test_parse_lock_entry_in_a_form_rebar3_does_not_write(self, tmp_path, elements):
+        assert self._parse(elements, tmp_path) is None
 
     def test_parse_lock_entry_path_outside_the_scanned_directory(self, tmp_path):
         elements = ['<<"near">>', '{path,"../near",{mtime,<<"2024-01-01T00:00:00Z">>}}', "0"]
@@ -568,7 +563,7 @@ class TestRebarLockPathEntries:
         project = tmp_path / "project"
         (project / "apps" / "own").mkdir(parents=True)
         (project / "rebar.lock").write_text(self._LOCK, encoding="utf-8")
-        deps = parse_rebar_lock(project / "rebar.lock", dev_direct_names=set(), include_dev=True)
+        deps = parse_rebar_lock(project / "rebar.lock")
         assert [(d.name, d.version_constraint, d.origin) for d in deps] == [
             ("cowlib", "==2.12.1", ""),
             ("near", "", "../near"),
@@ -582,7 +577,7 @@ class TestRebarLockPathEntries:
         (project / "near").mkdir()
         lock = project / "sub" / "rebar.lock"
         lock.write_text(self._LOCK, encoding="utf-8")
-        alone = parse_rebar_lock(lock, dev_direct_names=set(), include_dev=True)
+        alone = parse_rebar_lock(lock)
         assert [d.name for d in alone] == ["cowlib", "near"]
-        whole = parse_rebar_lock(lock, dev_direct_names=set(), include_dev=True, scan_root=project)
+        whole = parse_rebar_lock(lock, scan_root=project)
         assert [d.name for d in whole] == ["cowlib"]

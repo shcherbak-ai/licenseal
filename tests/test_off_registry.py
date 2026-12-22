@@ -51,6 +51,9 @@ from tests._helpers import (
     _dirs,
     _file_diagnostics,
     _link,
+    _mock_cran,
+    _mock_gem,
+    _mock_hex,
     _no_registry,
     _record_path_io,
     _write,
@@ -81,47 +84,6 @@ def _requests_mentioning(*names: str) -> list[str]:
 
 def _rows(data: dict) -> dict[str, dict]:
     return {dep["name"]: dep for dep in data["dependencies"]}
-
-
-def _mock_gem(name: str, version: str, license_id: str = "MIT") -> None:
-    respx.get(f"https://rubygems.org/api/v2/rubygems/{name}/versions/{version}.json").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "name": name,
-                "number": version,
-                "licenses": [license_id],
-                "dependencies": {"runtime": [], "development": []},
-            },
-        )
-    )
-
-
-def _mock_hex(name: str, version: str, license_id: str = "MIT") -> None:
-    respx.get(f"https://hex.pm/api/packages/{name}").mock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "meta": {"licenses": [license_id], "links": {}},
-                "latest_stable_version": version,
-            },
-        )
-    )
-    respx.get(f"https://hex.pm/api/packages/{name}/releases/{version}").mock(
-        return_value=httpx.Response(200, json={"requirements": {}})
-    )
-
-
-def _mock_cran(*packages: tuple[str, str, str]) -> None:
-    respx.get("https://cran.r-project.org/src/contrib/PACKAGES").mock(
-        return_value=httpx.Response(
-            200,
-            text="\n".join(
-                f"Package: {name}\nVersion: {version}\nLicense: {license_id}\n"
-                for name, version, license_id in packages
-            ),
-        )
-    )
 
 
 # --------------------------------------------------------------- origin strings

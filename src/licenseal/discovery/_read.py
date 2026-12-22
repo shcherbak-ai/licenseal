@@ -285,7 +285,7 @@ def check_lockfile_version(
     return True
 
 
-def record_unread_entries(path: Path, entries: int, read: int) -> None:
+def record_unread_entries(path: Path, entries: int, read: int, what: str = "") -> None:
     """Record a gap when a lockfile has entries and the parser could read none.
 
     ``entries`` counts what the file holds where its packages go; ``read``
@@ -294,9 +294,14 @@ def record_unread_entries(path: Path, entries: int, read: int) -> None:
     before any dev, workspace, or orphan filtering: a lockfile that is read
     in full and then filters down to nothing is not a gap, and neither is
     one with no entries at all.
+
+    A parser whose two counts are exact passes ``what``, its own words for an
+    entry that is not read: a single one is then a gap, and the rest is read.
     """
     if entries and not read:
         _record(path, "holds no entry in a form that can be read; skipped", is_gap=True)
+    elif what and read < entries:
+        record_unread_declaration(path, what)
 
 
 # A line git writes around the two sides of an unresolved merge.

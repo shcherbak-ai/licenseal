@@ -16,7 +16,7 @@ What licenseal reads in a Mix, rebar, or erlang.mk project. The rules that hold 
 These count as dev dependencies:
 
 - a `mix.exs` dependency whose `only:` does not include `:prod`;
-- the dependencies of the rebar `test` and `dev` profiles;
+- the dependencies of the rebar `test` and `dev` profiles, unless `rebar.lock` lists them: rebar3 locks only what production needs;
 - erlang.mk `TEST_DEPS`, `BUILD_DEPS`, `DOC_DEPS`, and `SHELL_DEPS`.
 
 ## What is not read

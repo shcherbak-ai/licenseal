@@ -1,18 +1,20 @@
 """mix.lock parser.
 
 Elixir's ``mix.lock`` is a static Elixir map literal — licenseal never executes
-it (same rule that applies to every scan target). ``mix deps.get`` writes one
-entry per line::
+it (same rule that applies to every scan target). ``mix deps.get`` writes an
+entry for each dependency::
 
     %{
-      "phoenix" => {:hex, :phoenix, "1.7.10", "innerhash", [:mix],
-                    [{:plug, "~> 1.14", [...]}, ...], "hexpm", "outerhash"},
-      "my_fork" => {:git, "https://github.com/me/dep.git", "commitsha", [branch: "main"]},
+      "phoenix": {:hex, :phoenix, "1.7.10", "innerhash", [:mix],
+                  [{:plug, "~> 1.14", [...]}, ...], "hexpm", "outerhash"},
+      "my_fork": {:git, "https://github.com/me/dep.git", "commitsha", [branch: "main"]},
     }
 
+Mix writes one entry per line today, and wrote the first one on the line of the
+``%{`` before; it reads the map whatever its layout, and so does the parser.
+
 A ``:hex`` tuple is a registry dep; its version is the third element and its
-child-dependency edges are the bracketed list of ``{:child, "req", [opts]}``
-tuples (the second ``[...]`` element, after the ``[:mix]`` build-tools list).
+child-dependency edges are the list of ``{:child, "req", [opts]}`` tuples.
 Any other tuple (``:git``, ``:path``, another SCM) is not a hex.pm package: it
 is emitted with an ``origin`` (the repository URL plus the locked commit for
 ``:git``) and is never looked up. A ``:path`` that the scan reads is
@@ -30,30 +32,45 @@ each version and source.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
+from typing import NamedTuple
 
 from licenseal._graph import compute_direct_ancestors
 from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin
-from licenseal.discovery._read import decode_lockfile_text, record_unread_entries
+from licenseal.discovery._read import (
+    decode_lockfile_text,
+    record_parse_failure,
+    record_unread_entries,
+)
+from licenseal.discovery._tokens import Code, Kind, Range
 from licenseal.discovery._walk import walk_project_files
+from licenseal.discovery.hex._elixir import read_elixir
+
+# An atom, a string, and a tuple have the same tokens in the two languages.
+from licenseal.discovery.hex._erlang import read_atom, read_text, tuple_parts
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Key of a package name in the name sets and graphs below (see
 # ``Ecosystem.identity``).
 _key = Ecosystem.HEX.identity
 
-# A top-level lock entry on one line. ``mix deps.get`` emits the keyword-style
-# ``"name": {<tuple>}``; the equivalent map-literal ``"name" => {<tuple>}`` form
-# is accepted too. The greedy body capture takes everything up to the final
-# ``}`` on the line, tolerating a trailing comma.
-_ENTRY_RE = re.compile(r'^\s*"(?P<name>[^"]+)"\s*(?::|=>)\s*\{(?P<body>.*)\}\s*+(?:,\s*+)?$')
+# What a gap names when the map is read and an entry of it is not.
+_UNREAD_ENTRY = "an entry in a form that Mix does not write"
 
-_ATOM_RE = re.compile(r":(\w+)")
-_STRING_RE = re.compile(r'"([^"]*)"')
 
-# The lines of a lock that hold no entry: blank ones and the map's delimiters.
-_MAP_DELIMITERS = frozenset({"", "%{", "}", "%{}"})
+class _Locked(NamedTuple):
+    """What the tuple of an entry says of its package.
+
+    ``hex_name`` is the name of the package on hex.pm, which differs from the
+    lock key when the dep was renamed via ``hex:`` in ``mix.exs``. Only a
+    ``:hex`` entry has one, with a version and an empty origin. The origin is
+    ``None`` for a path that the scan reads.
+    """
+
+    hex_name: str
+    version: str
+    origin: str | None
+    children: tuple[str, ...] = ()
 
 
 def find_mix_lockfiles(
@@ -65,115 +82,79 @@ def find_mix_lockfiles(
     return walk_project_files(project_path, "mix.lock", exclude_paths=exclude_paths)
 
 
-def _split_top_level(body: str) -> list[str]:
-    """Split a tuple/list body on top-level commas.
+def _map_entries(path: Path, code: Code) -> list[Range]:
+    """The entries of the map that a ``mix.lock`` is.
 
-    Respects nesting of ``() [] {}`` and double-quoted strings, so the commas
-    inside a child-dep's ``[opts]`` list or a nested tuple don't fragment the
-    split. Returns the stripped element substrings.
+    A file that holds anything else, or whose map is cut off, is a gap. One
+    without any code is an empty map.
     """
-    parts: list[str] = []
-    current: list[str] = []
-    depth = 0
-    in_str = False
-    for ch in body:
-        if in_str:
-            current.append(ch)
-            if ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-            current.append(ch)
-        elif ch in "([{":
-            depth += 1
-            current.append(ch)
-        elif ch in ")]}":
-            depth -= 1
-            current.append(ch)
-        elif ch == "," and depth == 0:
-            parts.append("".join(current).strip())
-            current = []
-        else:
-            current.append(ch)
-    tail = "".join(current).strip()
-    if tail:
-        parts.append(tail)
-    return parts
-
-
-def _first_atom(text: str) -> str:
-    """Return the first ``:atom`` name in ``text`` (the leading tuple atom)."""
-    m = _ATOM_RE.search(text)
-    return m.group(1) if m else ""
-
-
-def _unquote(text: str) -> str:
-    """Strip surrounding double quotes from a string-literal element."""
-    stripped = text.strip()
-    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
-        return stripped[1:-1]
-    return stripped
-
-
-def _extract_edges(elements: list[str]) -> list[str]:
-    """Return child dependency names from a ``:hex`` tuple's edge list.
-
-    A ``:hex`` tuple has two bracketed-list elements: the build-tools list
-    (``[:mix]``, bare atoms) and the dependency-edge list (``[{:child, ...}]``,
-    tuples). The edge list is identified by content (its entries start with
-    ``{``); a positional fallback (the second list element) covers the rare
-    case where both are empty. This is robust to the tuple-arity variation
-    across Elixir versions (older locks omit the trailing ``repo`` element).
-    """
-    list_elems = [e for e in elements if e.startswith("[")]
-    edges_elem: str | None = None
-    for elem in list_elems:
-        inner = elem[1:-1].strip()
-        if inner.startswith("{"):
-            edges_elem = elem
-            break
-    if edges_elem is None and len(list_elems) >= 2:
-        edges_elem = list_elems[1]
-    if edges_elem is None:
+    start, end = code.trimmed(0, len(code.tokens))
+    if start == end:
         return []
-    names: list[str] = []
-    for child in _split_top_level(edges_elem[1:-1]):
-        atom = _first_atom(child)
-        if atom:
-            names.append(atom)
-    return names
+    if not (code.ended and code.paired and code.enclosed(start, end, "%{")):
+        record_parse_failure(path, "Elixir")
+        return []
+    return code.split(start + 1, end - 1)
 
 
-def _parse_lock_tuple(
-    body: str, lock_dir: Path, scan_root: Path
-) -> tuple[str, str, list[str], str | None]:
-    """Parse a lock entry's ``{...}`` body → (hex_name, version, child_names, origin).
+def _key_and_value(code: Code, start: int, end: int) -> tuple[str, Range]:
+    """The name an entry is for, empty when it has none that can be read, and its value.
 
-    ``{:hex, :name, "ver", ...}`` → registry dep, with an empty origin. The 2nd
-    element is the hex.pm *package* name (which differs from the lock key when
-    the dep was renamed via ``hex:`` in mix.exs), the 3rd is the version, and
-    the edges are the bracketed child-tuple list.
-
-    Any other tuple has no registry version or edges. ``{:git, "url", "sha",
-    ...}`` → the repository and the locked commit; another SCM atom is read
-    the same way under its own name. ``{:path, "dir", ...}`` → the path, or
-    ``None`` when the scan reads it.
+    ``"name": value``, which Mix writes, and ``"name" => value`` alike.
     """
-    elements = _split_top_level(body)
-    if not elements:
-        return "", "", [], ""
-    if elements[0] == ":hex":
-        hex_name = _first_atom(elements[1]) if len(elements) > 1 else ""
-        version = _unquote(elements[2]) if len(elements) > 2 else ""
-        return hex_name, version, _extract_edges(elements), ""
-    location = _unquote(elements[1]) if len(elements) > 1 else ""
+    key = code.tokens[start]
+    if key.kind is Kind.LABEL:
+        value = start + 1, end
+    elif key.kind in (Kind.STRING, Kind.SYMBOL) and code.text(start + 1) == "=>":
+        value = start + 2, end
+    else:
+        return "", (start, end)
+    return key.text if key.readable else "", value
+
+
+def _children(code: Code, parts: list[Range]) -> tuple[str, ...]:
+    """The names in the ``{:child, "req", [opts]}`` tuples of the lists among ``parts``.
+
+    A ``:hex`` tuple holds a list of build tools as well (``[:mix]``), whose
+    elements are not tuples.
+    """
+    children = (
+        tuple_parts(code, *element)
+        for start, end in parts
+        if code.enclosed(start, end, "[")
+        for element in code.split(start + 1, end - 1)
+    )
+    names = (read_atom(code, *child[0]) for child in children if child)
+    return tuple(name for name in names if name)
+
+
+def _read_tuple(code: Code, value: Range, lock_dir: Path, scan_root: Path) -> _Locked | None:
+    """Read the tuple of an entry, ``None`` for a value that is none Mix writes.
+
+    ``{:hex, :name, "version", …}`` is a registry dep. In any other tuple the
+    first atom names what fetched the dep: ``{:git, "url", "commit", …}`` is
+    the repository and the locked commit, ``{:path, "dir", …}`` the path, and
+    another SCM is read as ``:git`` is, under its own name. A tuple without a
+    string for its location has an unrecorded source.
+    """
+    parts = tuple_parts(code, *value)
+    scm = read_atom(code, *parts[0]) if parts else ""
+    if scm == "hex":
+        name = read_atom(code, *parts[1]) if len(parts) > 1 else ""
+        version = read_text(code, *parts[2]) if len(parts) > 2 else ""
+        return _Locked(name, version, "", _children(code, parts[3:])) if name and version else None
+    if not scm:
+        return None
+    location = read_text(code, *parts[1]) if len(parts) > 1 else ""
     if not location:
-        return "", "", [], UNRECORDED
-    if elements[0] == ":path":
-        return "", "", [], path_origin(location, lock_dir, scan_root)
-    revision = _unquote(elements[2]) if len(elements) > 2 else ""
-    return "", "", [], git_origin(location, revision, vcs=_first_atom(elements[0]) or "git")
+        return _Locked("", "", UNRECORDED)
+    if scm == "path":
+        return _Locked("", "", path_origin(location, lock_dir, scan_root))
+    revision = read_text(code, *parts[2]) if len(parts) > 2 else ""
+    # The one string of an SCM that is not known need not be a location.
+    if scm != "git" and not revision:
+        return None
+    return _Locked("", "", git_origin(location, revision, vcs=scm))
 
 
 def _reachable(edges: dict[str, set[str]], roots: set[str]) -> set[str]:
@@ -223,30 +204,26 @@ def parse_mix_lock(
     # project.
     specs: dict[tuple[str, str, str, str | None], None] = {}
     edges: dict[str, set[str]] = {}
-    entries = 0
-    for raw_line in text.splitlines():
-        # Every line but the map's own delimiters is where an entry goes.
-        entries += raw_line.strip() not in _MAP_DELIMITERS
-        m = _ENTRY_RE.match(raw_line)
-        if m is None:
+    code = read_elixir(text)
+    entries = _map_entries(path, code)
+    read = 0
+    for entry in entries:
+        name, value = _key_and_value(code, *entry)
+        locked = _read_tuple(code, value, path.parent, scan_root) if name else None
+        if locked is None:
             continue
-        name = m.group("name")
+        read += 1
         normalized = _key(name)
-        hex_name, version, child_names, origin = _parse_lock_tuple(
-            m.group("body"), path.parent, scan_root
-        )
-        # A `:hex` tuple's 2nd element is the real hex.pm package name; it
-        # differs from the lock key only when the dep was renamed (`hex:` in
-        # mix.exs). The graph + display stay keyed on the lock key (the app
-        # name) — edges and the mix.exs direct/dev root sets all reference it,
-        # and `_walk_uncovered` covers it — while the dep carries the hex name
+        # The graph + display stay keyed on the lock key (the app name) — edges
+        # and the mix.exs direct/dev root sets all reference it, and
+        # `_walk_uncovered` covers it — while a renamed dep carries the hex name
         # as `registry_name` so license resolution targets the right package.
-        # Empty when not renamed (byte-identical output for the common case).
-        reg_name = hex_name if hex_name and _key(hex_name) != normalized else ""
-        specs[name, reg_name, version, origin] = None
-        edges.setdefault(normalized, set()).update(_key(c) for c in child_names)
+        # Empty when not renamed.
+        reg_name = locked.hex_name if _key(locked.hex_name) != normalized else ""
+        specs[name, reg_name, locked.version, locked.origin] = None
+        edges.setdefault(normalized, set()).update(_key(child) for child in locked.children)
 
-    record_unread_entries(path, entries, len(specs))
+    record_unread_entries(path, len(entries), read, _UNREAD_ENTRY)
     if not specs:
         return []
 

@@ -32,6 +32,7 @@ from tests._helpers import (
     _assert_gap_fails_only_strict,
     _check_json,
     _gaps,
+    _mock_hex,
     _mock_npm,
     _resolve,
     _write,
@@ -43,6 +44,10 @@ DEV = DependencyGroup.DEV
 _VERSION = "declares a lockfile version that is not supported; skipped"
 _UNREAD = "holds no entry in a form that can be read; skipped"
 _CONFLICT = "contains merge-conflict markers; skipped"
+_PART = (
+    "holds an entry in a form that {} does not write, which is not read; "
+    "dependencies may be missing or incomplete"
+)
 _WRONG_TYPE = "{} has an unexpected type; ignored"
 # Recorded without being a gap: the lockfile is read all the same.
 _NEWER = "declares a lockfile version newer than the parser knows; read on a best-effort basis"
@@ -1154,22 +1159,168 @@ class TestMixLock:
         assert _gaps(diags) == {(lock, _CONFLICT)}
 
     def test_no_entry_that_can_be_read_is_a_gap(self, tmp_path: Path):
-        # Each entry broken over two lines, which the one-line pattern skips.
-        content = (
-            '%{\n  "jason": {:hex, :jason, "1.4.4", "inner", [:mix],\n'
-            '    [], "hexpm", "outer"},\n}\n'
-        )
-        lock = self._lock(tmp_path, content)
+        lock = self._lock(tmp_path, '%{\n  "jason": {:package, "1.4.4"},\n}\n')
         rows, diags = _resolve(tmp_path)
         assert rows == set()
         assert _gaps(diags) == {(lock, _UNREAD)}
 
-    @pytest.mark.parametrize("content", ["%{}\n", "%{\n}\n", ""], ids=["inline", "open", "zero"])
+    def test_one_entry_that_cannot_be_read_is_a_gap(self, tmp_path: Path):
+        lock = self._lock(tmp_path, _MIX_LOCK.replace('"1.4.4"', "version"))
+        rows, diags = _resolve(tmp_path)
+        assert rows == {("plug", "==1.15.0", PROD)}
+        assert _gaps(diags) == {(lock, _PART.format("Mix"))}
+
+    @pytest.mark.parametrize("length", [len(_MIX_LOCK) - 2, len(_MIX_LOCK) - 40, 60, 2])
+    def test_file_that_is_cut_off_is_a_gap(self, tmp_path: Path, length):
+        lock = self._lock(tmp_path, _MIX_LOCK[:length])
+        rows, diags = _resolve(tmp_path)
+        assert rows == set()
+        assert _gaps(diags) == {(lock, "is not valid Elixir; skipped")}
+
+    @pytest.mark.parametrize(
+        "content", ["%{}\n", "%{\n}\n", "", "# none\n"], ids=["inline", "open", "zero", "comment"]
+    )
     def test_empty_lockfile_is_clean(self, tmp_path: Path, content):
         self._lock(tmp_path, content)
         rows, diags = _resolve(tmp_path)
         assert rows == set()
         assert diags == []
+
+
+_REBAR_LOCK = """\
+{"1.2.0",
+[{<<"cowlib">>,{pkg,<<"cowlib">>,<<"2.12.1">>},0},
+ {<<"ranch">>,{pkg,<<"ranch">>,<<"1.8.0">>},1}]}.
+[
+{pkg_hash,[
+ {<<"cowlib">>, <<"AA">>},
+ {<<"ranch">>, <<"BB">>}]},
+{pkg_hash_ext,[
+ {<<"cowlib">>, <<"CC">>},
+ {<<"ranch">>, <<"DD">>}]}
+].
+"""
+
+
+class TestRebarLock:
+    _PINNED = {("cowlib", "==2.12.1", PROD), ("ranch", "==1.8.0", PROD)}
+
+    @staticmethod
+    def _lock(tmp_path: Path, content: str) -> Path:
+        lock = tmp_path / "rebar.lock"
+        lock.write_text(content, encoding="utf-8", newline="\n")
+        return lock
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            _REBAR_LOCK,
+            # The oldest format: the entries alone, without a version.
+            _REBAR_LOCK[: _REBAR_LOCK.index("}.")].removeprefix('{"1.2.0",\n') + ".\n",
+            "%% locked\n" + _REBAR_LOCK.replace(",0},\n", ",0}, % direct\n"),
+            _REBAR_LOCK.replace("\n", " "),
+        ],
+        ids=["as-written", "without-a-version", "comments", "one-line"],
+    )
+    def test_healthy_lockfile_is_read(self, tmp_path: Path, content):
+        self._lock(tmp_path, content)
+        rows, diags = _resolve(tmp_path)
+        assert rows == self._PINNED
+        assert diags == []
+
+    @pytest.mark.parametrize(("version", "note"), [('"2.0.0"', _NEWER), ("latest", _UNKNOWN)])
+    def test_version_not_on_the_list_is_read_and_noted_without_a_gap(
+        self, tmp_path: Path, version, note
+    ):
+        lock = self._lock(tmp_path, _REBAR_LOCK.replace('"1.2.0"', version))
+        rows, diags = _resolve(tmp_path)
+        assert rows == self._PINNED
+        assert _notes(diags) == {(lock, note, False)}
+
+    def test_newer_version_with_no_entry_that_can_be_read_is_a_gap(self, tmp_path: Path):
+        lock = self._lock(tmp_path, '{"2.0.0",\n[{lock,<<"cowlib">>,<<"2.12.1">>}]}.\n')
+        rows, diags = _resolve(tmp_path)
+        assert rows == set()
+        assert _notes(diags) == {(lock, _NEWER, False), (lock, _UNREAD, True)}
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            '{<<"ranch">>,{pkg,<<"ranch">>,<<"1.8.0">>}}',
+            '{ranch,{pkg,<<"ranch">>,<<"1.8.0">>},1}',
+            '{<<"ranch">>,{pkg,<<"ranch">>},1}',
+            "ranch",
+        ],
+        ids=["no-level", "atom-as-name", "no-version", "atom"],
+    )
+    def test_one_entry_that_cannot_be_read_is_a_gap(self, tmp_path: Path, entry):
+        lock = self._lock(
+            tmp_path,
+            _REBAR_LOCK.replace('{<<"ranch">>,{pkg,<<"ranch">>,<<"1.8.0">>},1}', entry),
+        )
+        rows, diags = _resolve(tmp_path)
+        assert rows == {("cowlib", "==2.12.1", PROD)}
+        assert _gaps(diags) == {(lock, _PART.format("rebar3"))}
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            _REBAR_LOCK[: _REBAR_LOCK.index("ranch") + 3],
+            _REBAR_LOCK[: _REBAR_LOCK.index(",1}]")],
+            _REBAR_LOCK[: _REBAR_LOCK.index("]}.")],
+            _REBAR_LOCK[: _REBAR_LOCK.index("BB")],
+            '{pkg,<<"ranch">>}.\n',
+            '<<"ranch">>',
+        ],
+        ids=["in-a-name", "in-an-entry", "after-an-entry", "in-the-hashes", "no-list", "no-term"],
+    )
+    def test_file_that_is_cut_off_or_holds_something_else_is_a_gap(self, tmp_path: Path, content):
+        lock = self._lock(tmp_path, content)
+        rows, diags = _resolve(tmp_path)
+        assert rows == set()
+        assert _gaps(diags) == {(lock, "is not valid Erlang; skipped")}
+
+    def test_merge_conflict_markers_are_a_gap(self, tmp_path: Path):
+        ranch = _REBAR_LOCK.splitlines()[2]
+        content = _REBAR_LOCK.replace(
+            ranch,
+            f"<<<<<<< HEAD\n{ranch}\n=======\n{ranch.replace('1.8.0', '2.0.0')}\n>>>>>>> x",
+        )
+        lock = self._lock(tmp_path, content)
+        rows, diags = _resolve(tmp_path)
+        assert rows == set()
+        assert _gaps(diags) == {(lock, _CONFLICT)}
+
+    @pytest.mark.parametrize("content", ["[].\n", '{"1.2.0",[]}.\n', "", "% none\n"])
+    def test_empty_lockfile_is_clean(self, tmp_path: Path, content):
+        self._lock(tmp_path, content)
+        rows, diags = _resolve(tmp_path)
+        assert rows == set()
+        assert diags == []
+
+    @respx.mock
+    @pytest.mark.parametrize("flag", ["--no-dev", "--dev"])
+    def test_test_profile_that_is_not_locked_is_estimated_with_dev_only(self, tmp_path, flag):
+        # rebar3 locks the default profile only: an up-to-date rebar.lock
+        # lists none of what the ``test`` profile alone needs.
+        _write(
+            tmp_path / "rebar.config",
+            """\
+            {deps, [{cowlib, "2.12.1"}]}.
+            {profiles, [{test, [{deps, [{checks, "1.0.0"}]}]}]}.
+            """,
+        )
+        self._lock(tmp_path, _REBAR_LOCK)
+        for name, version in (("cowlib", "2.12.1"), ("ranch", "1.8.0"), ("checks", "1.0.0")):
+            _mock_hex(name, version)
+        result, report = _check_json(tmp_path, flag)
+        rows = {(row["name"], row["group"]) for row in report["dependencies"]}
+        assert {("cowlib", "prod"), ("ranch", "prod")} <= rows
+        assert (("checks", "dev") in rows) is (flag == "--dev")
+        assert [diag["path"] for diag in report["diagnostics"]] == (
+            ["rebar.config"] if flag == "--dev" else []
+        )
+        assert result.exit_code == (flag == "--dev")
 
 
 _GRADLE_LOCK = """\

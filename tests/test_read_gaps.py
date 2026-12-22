@@ -493,7 +493,7 @@ class TestRebarLockGaps:
         ],
         ids=["superscript-digit", "non-ascii-decimal", "oversized"],
     )
-    def test_entry_whose_level_is_not_a_plain_integer_is_skipped(self, tmp_path: Path, level):
+    def test_entry_whose_level_is_not_a_plain_integer_is_recorded(self, tmp_path: Path, level):
         lock = tmp_path / "rebar.lock"
         lock.write_text(
             '{"1.2.0",\n'
@@ -501,8 +501,11 @@ class TestRebarLockGaps:
             ' {<<"meck">>,{pkg,<<"meck">>,<<"0.9.2">>},' + level + "}]}.\n",
             encoding="utf-8",
         )
-        deps = parse_rebar_lock(lock, dev_direct_names=set(), include_dev=True)
+        with collect_read_diagnostics() as diags:
+            deps = parse_rebar_lock(lock)
         assert [(d.name, d.version_constraint) for d in deps] == [("cowlib", "==2.12.1")]
+        assert [(d.path, d.is_gap) for d in diags] == [(lock, True)]
+        assert "an entry in a form that rebar3 does not write" in diags[0].reason
 
     @pytest.mark.parametrize(
         "entry",
@@ -513,14 +516,15 @@ class TestRebarLockGaps:
         ],
         ids=["unterminated-pkg-name", "unterminated-git-name"],
     )
-    def test_entry_whose_name_binary_is_not_closed_is_skipped(self, tmp_path: Path, entry):
+    def test_file_with_a_name_binary_that_is_not_closed_is_skipped(self, tmp_path: Path, entry):
         lock = tmp_path / "rebar.lock"
         lock.write_text(
             '{"1.2.0",\n[{<<"cowlib">>,{pkg,<<"cowlib">>,<<"2.12.1">>},0},\n ' + entry + "]}.\n",
             encoding="utf-8",
         )
-        deps = parse_rebar_lock(lock, dev_direct_names=set(), include_dev=True)
-        assert [(d.name, d.version_constraint) for d in deps] == [("cowlib", "==2.12.1")]
+        with collect_read_diagnostics() as diags:
+            assert parse_rebar_lock(lock) == []
+        assert [(d.path, d.reason) for d in diags] == [(lock, "is not valid Erlang; skipped")]
 
 
 class TestSetupCfgGaps:

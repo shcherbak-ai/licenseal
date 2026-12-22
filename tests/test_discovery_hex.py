@@ -1303,7 +1303,7 @@ class TestErlangTermsThatTookForever:
             (tmp_path / name).write_text(text, encoding="utf-8")
         assert discover_all_dependencies(tmp_path)[0] == []
         lock = tmp_path / "rebar.lock"
-        assert parse_rebar_lock(lock, dev_direct_names=set(), include_dev=True) == []
+        assert parse_rebar_lock(lock) == []
 
 
 class TestDiscoverErlangMk:

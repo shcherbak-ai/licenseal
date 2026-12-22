@@ -1,27 +1,27 @@
 """rebar.lock parser (Erlang / rebar3).
 
 ``rebar.lock`` is an Erlang-terms file. Unlike Elixir's ``mix.lock`` it carries
-a per-entry **depth level** but **no parent→child edges**, so attribution is
-level/section-based (the Pipfile.lock shape), not edge-aware:
+a per-entry **depth level** but **no parent→child edges**, so a transitive
+names no direct ancestors (the Pipfile.lock shape):
 
     {"1.2.0",
     [{<<"cowlib">>,{pkg,<<"cowlib">>,<<"2.12.1">>},0},
-     {<<"meck">>,{pkg,<<"meck">>,<<"0.9.2">>},1}]}.
+     {<<"telemetry">>,{pkg,<<"telemetry">>,<<"1.2.1">>},1}]}.
     [{pkg_hash,[{<<"cowlib">>,<<"...">>}]},{pkg_hash_ext,[...]}].
 
-Each lock entry is ``{<<"name">>, <source>, Level}`` — a 3-tuple whose last
-element is the integer dependency level (0 = direct, ≥1 = transitive). The
-2-tuple ``{<<"name">>,<<"hash">>}`` entries in the trailing ``pkg_hash``
-sections are distinguished by arity and skipped. ``{pkg, …}`` sources are
-registry-backed. Any other source is emitted with an ``origin`` and is never
+The first term holds the entries, in the oldest format without a version
+around them; any term after it holds hashes. Each entry is
+``{<<"name">>, <source>, Level}``, with the dependency level as an integer
+(0 = direct, ≥1 = transitive). ``{pkg, …}`` sources are registry-backed. Any
+other source is emitted with an ``origin`` and is never
 looked up: a source-control one (``{git, …}``, ``{git_subdir, …}``,
 ``{hg, …}``) with the repository URL plus the locked ``{ref, …}``, and
 ``{path, …}`` with the path. A path that the scan reads is the project's own
 code and gets no row.
 
-Group attribution: level-0 (direct) entries are PROD unless the name is in the
-``rebar.config`` test/dev-profile set; level-≥1 transitives default to PROD with
-no ancestors (no edge data — same conservative posture as Pipfile.lock).
+Every entry is PROD: rebar3 locks the dependencies of the default profile
+only, so a dependency of the ``test`` profile is here when a production one
+needs it too.
 """
 
 from __future__ import annotations
@@ -29,7 +29,12 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from licenseal.discovery._read import decode_text
+from licenseal.discovery._read import (
+    check_lockfile_version,
+    decode_lockfile_text,
+    record_parse_failure,
+    record_unread_entries,
+)
 from licenseal.discovery._tokens import Code
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.hex._erlang import (
@@ -41,14 +46,16 @@ from licenseal.discovery.hex._erlang import (
 )
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
-# Key of a package name in the name sets and graphs below (see
-# ``Ecosystem.identity``).
-_key = Ecosystem.HEX.identity
+# The major format versions the parser was written for.
+_KNOWN_VERSIONS = frozenset({1})
 
 # A dependency level: ASCII digits only, and few of them. ``str.isdigit`` also
 # accepts characters ``int()`` rejects, and ``int()`` refuses very long digit
 # strings.
 _LEVEL_RE = re.compile(r"[0-9]{1,9}")
+
+# What a gap names when the lockfile is read and an entry of it is not.
+_UNREAD_ENTRY = "an entry in a form that rebar3 does not write"
 
 
 def find_rebar_lockfiles(
@@ -61,15 +68,15 @@ def find_rebar_lockfiles(
 
 
 def _parse_lock_entry(
-    code: Code, start: int, lock_dir: Path, scan_root: Path
+    code: Code, start: int, end: int, lock_dir: Path, scan_root: Path
 ) -> tuple[str, str, int, str | None] | None:
-    """The tuple that starts at ``start`` → (name, version, level, origin).
+    """The entry that ``tokens[start:end]`` is → (name, version, level, origin).
 
-    ``None`` unless it is an entry, ``{<<"name">>, <source>, Level}``. The
-    origin is empty for a ``{pkg, …}`` source and ``None`` for a
-    ``{path, …}`` source that the scan reads.
+    ``None`` unless it is ``{<<"name">>, <source>, Level}``, with a name and a
+    version in a ``{pkg, …}`` source. The origin is empty for such a source
+    and ``None`` for a ``{path, …}`` source that the scan reads.
     """
-    parts = tuple_parts(code, start, code.closes[start] + 1)
+    parts = tuple_parts(code, start, end)
     name = read_text(code, *parts[0]) if len(parts) == 3 else ""
     if not name:
         return None
@@ -79,63 +86,49 @@ def _parse_lock_entry(
     source = tuple_parts(code, *parts[1])
     if source and read_atom(code, *source[0]) == "pkg":
         # {pkg, <<"hexname">>, <<"version">>[, <<"hash">>]}
-        name = (read_text(code, *source[1]) if len(source) > 1 else "") or name
-        version = read_text(code, *source[2]) if len(source) > 2 else ""
-        return name, version, int(level[0].text), ""
+        name, version = (read_text(code, *source[at]) if len(source) > at else "" for at in (1, 2))
+        return (name, version, int(level[0].text), "") if name and version else None
     # {git, ...} / other → not a hex.pm package, keyed by the entry name.
     return name, "", int(level[0].text), source_origin(code, *parts[1], lock_dir, scan_root)
 
 
-def parse_rebar_lock(
-    path: Path,
-    *,
-    dev_direct_names: set[str],
-    include_dev: bool,
-    scan_root: Path | None = None,
-) -> list[Dependency]:
-    """Parse ``rebar.lock`` into Dependencies (level/section-based attribution).
-
-    ``dev_direct_names`` is the lowercased set of names declared in a
-    ``rebar.config`` test/dev profile; a level-0 entry in that set is DEV.
-    Level-≥1 transitives are PROD (no edge data to attribute them otherwise),
-    with empty ``direct_ancestors``.
+def parse_rebar_lock(path: Path, *, scan_root: Path | None = None) -> list[Dependency]:
+    """Parse ``rebar.lock`` into Dependencies, all PROD and without ``direct_ancestors``.
 
     ``scan_root`` is the scanned directory, the lockfile's own directory when
     omitted. A ``{path, …}`` entry that the scan reads gets no row.
     """
-    text = decode_text(path)
-    if text is None:
+    text = decode_lockfile_text(path)
+    terms = read_terms(text) if text is not None else []
+    if not terms:
         return []
     scan_root = scan_root or path.parent
 
-    # A lock entry is a 3-tuple that ends in the integer level; the 2-tuple
-    # ``{<<"name">>,<<"hash">>}`` hash entries are skipped by arity.
-    entries = [
-        _parse_lock_entry(code, at, path.parent, scan_root)
-        for code in read_terms(text)
-        for at in range(len(code.tokens))
-        if code.text(at) == "{" and code.text(at + 1) == "<<"
-    ]
-    out: list[Dependency] = []
-    for name, version, level, origin in filter(None, entries):
-        if origin is None:
-            continue
-        is_direct = level == 0
-        if is_direct and _key(name) in dev_direct_names:
-            group = DependencyGroup.DEV
-        else:
-            group = DependencyGroup.PROD
-        if group == DependencyGroup.DEV and not include_dev:
-            continue
-        out.append(
-            Dependency(
-                name=name,
-                version_constraint=f"=={version}" if version else "",
-                ecosystem=Ecosystem.HEX,
-                group=group,
-                depth=0 if is_direct else 1,
-                direct_ancestors=(),
-                origin=origin,
-            )
+    code = terms[0]
+    locked = 0, len(code.tokens)
+    versioned = tuple_parts(code, *locked)
+    if len(versioned) == 2:
+        locked = versioned[1]
+    whole = all(term.ended and term.paired for term in terms)
+    if not (whole and code.enclosed(*locked, "[")):
+        record_parse_failure(path, "Erlang")
+        return []
+    if versioned:
+        check_lockfile_version(path, read_text(code, *versioned[0]), _KNOWN_VERSIONS)
+
+    entries = code.split(locked[0] + 1, locked[1] - 1)
+    parsed = [_parse_lock_entry(code, *entry, path.parent, scan_root) for entry in entries]
+    read = [entry for entry in parsed if entry is not None]
+    record_unread_entries(path, len(entries), len(read), _UNREAD_ENTRY)
+    return [
+        Dependency(
+            name=name,
+            version_constraint=f"=={version}" if version else "",
+            ecosystem=Ecosystem.HEX,
+            group=DependencyGroup.PROD,
+            depth=0 if level == 0 else 1,
+            origin=origin,
         )
-    return out
+        for name, version, level, origin in read
+        if origin is not None
+    ]
