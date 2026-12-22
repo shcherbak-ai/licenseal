@@ -293,6 +293,11 @@ class TestReviewModuleEdgeCases:
         apply_reviewed_licenses(infos, contents, flagged)
         assert [info.reviewed for info in infos] == [False, True]
 
+    def test_flagged_entries_from_json_report_that_cannot_be_read(self, tmp_path):
+        # A directory in the file's place: opening it is an OSError everywhere.
+        with pytest.raises(click.ClickException, match="Invalid JSON report at "):
+            flagged_entries_from_json_report(tmp_path)
+
     def test_flagged_entries_from_json_rejects_non_object_root(self, tmp_path):
 
         bad = tmp_path / "bad.json"

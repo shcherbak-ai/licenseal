@@ -316,13 +316,11 @@ def _license_file_hint_url(repository_url: str) -> str:
     others use a flat ``HEAD`` slot), so callers don't need to know whether
     the branch is ``main`` or ``master``. Self-hosted GitLab / Gitea /
     Forgejo / BitBucket Server instances aren't matched — their hostnames
-    are unknown to us — and fall back to the bare URL. A repository URL that
-    is empty or cannot be read yields empty.
+    are unknown to us — and fall back to the bare URL. An empty repository URL
+    yields empty; the caller passes no URL that cannot be read (:func:`_split_url`).
     """
     stripped = repository_url.rstrip("/")
-    parsed = _split_url(stripped)
-    if parsed is None:
-        return ""
+    parsed = urlsplit(stripped)
     host = (parsed.hostname or "").lower()
     if parsed.scheme not in {"http", "https"}:
         return stripped
