@@ -40,7 +40,7 @@ import httpx
 
 from licenseal._concurrency import map_with_context
 from licenseal._graph import compute_direct_ancestors
-from licenseal.discovery._origin import UNRECORDED, is_remote, same_source
+from licenseal.discovery._origin import UNRECORDED, is_own_by_name, is_remote, same_source
 from licenseal.discovery._read import (
     decode_text,
     read_xml_bytes,
@@ -784,7 +784,9 @@ def resolve_transitive(
             # Drop workspace-internal lockfile entries: monorepo siblings
             # (one in-tree gem referencing another). An entry from the
             # registry is the published gem, whatever is in the tree.
-            lock_deps = [d for d in lock_deps if not d.origin or d.identity not in ruby_workspace]
+            lock_deps = [
+                d for d in lock_deps if not is_own_by_name(d.identity, d.origin, ruby_workspace)
+            ]
             locked.extend(_stamp_sources(lock_deps))
         out.extend(locked)
         out.extend(_walk_uncovered(Ecosystem.RUBY, locked, set()))
@@ -810,7 +812,7 @@ def resolve_transitive(
             # manifest sources. An entry from hex.pm is the published
             # package, whatever is in the tree.
             return _stamp_sources(
-                [d for d in lock_deps if not d.origin or d.identity not in hex_workspace]
+                [d for d in lock_deps if not is_own_by_name(d.identity, d.origin, hex_workspace)]
             )
 
         locked = []
@@ -1212,7 +1214,7 @@ def _resolve_r_transitive(
         return [
             _with_declared_source(d, declarations)
             for d in lock_deps
-            if not d.origin or d.identity not in r_workspace
+            if not is_own_by_name(d.identity, d.origin, r_workspace)
         ]
 
     out: list[Dependency] = []
@@ -1247,7 +1249,7 @@ def _resolve_r_transitive(
     uncovered = [
         d
         for d in _uncovered_by(out, direct_r_deps)
-        if d.identity not in r_workspace and (include_dev or d.group != DependencyGroup.DEV)
+        if include_dev or d.group != DependencyGroup.DEV
     ]
     if uncovered:
         # Manifest-only / lock-uncovered closure walks the CRAN index locally;
@@ -1266,8 +1268,6 @@ def _resolve_r_transitive(
         # seeded from, which can be several declarations of one package.
         declared = _declarations(uncovered)
         for row in _r_index_closure(uncovered, cran_index, include_dev):
-            if row.identity in r_workspace:
-                continue
             if row.depth == 0:
                 out.extend(_declared_r_rows(row, declared[row.ecosystem, row.identity]))
             else:

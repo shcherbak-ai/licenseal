@@ -128,15 +128,19 @@ class TestDiscoverGemfileDependencies:
             'gem "by-name"\n'
             'gem "by-path", path: "components/by-path"\n'
             'gem "forked", git: "https://git.example.org/team/forked.git"\n'
+            'gem "somewhere", path: File.join(__dir__, "components", "somewhere")\n'
+            'gem "elsewhere", path: File.join(ROOT, "elsewhere")\n'
         )
         deps, filtered = discover_gemfile_dependencies(
-            tmp_path, workspace_names=frozenset({"by-name", "by-path", "forked"})
+            tmp_path, workspace_names=frozenset({"by-name", "by-path", "forked", "somewhere"})
         )
         assert {d.name: d.origin for d in deps} == {
             "by-name": "",
             "forked": "git+https://git.example.org/team/forked.git",
+            "elsewhere": "unrecorded source",
         }
-        assert filtered == 1
+        # ``somewhere`` has a source that is not read, and is a gem of the tree.
+        assert filtered == 2
 
     def test_comment_stripping(self, tmp_path):
         (tmp_path / "Gemfile").write_text(

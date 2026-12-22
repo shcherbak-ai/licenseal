@@ -29,6 +29,8 @@ These are reported as [off-registry dependencies](../concepts/off-registry.md):
 
 A `Remotes` entry is matched to a dependency by the name of its repository, directory, or archive. One that matches none is an analysis gap and a row of its own; write it as `package=user/repo` when the package has another name than the repository.
 
+A dependency on a package whose `DESCRIPTION` is in the project is the project's own code, unless `Remotes` names another source for it.
+
 ## Not evaluated
 
 The license of a version other than the current one. The CRAN index lists the current version of each package only, so a package pinned to another version is reported at the pinned version with the license of the current one, marked as an [estimate](../concepts/version-resolution.md#estimates).

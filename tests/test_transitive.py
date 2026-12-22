@@ -9110,7 +9110,8 @@ class TestOwnPackageNameInALockfile:
 
     A directory of the project that holds a package of some name (a fork, a
     template, a copy that was checked in) says nothing about the registry
-    package of that name, which the lockfile installs all the same.
+    package of that name, or about a repository's, which the lockfile installs
+    all the same.
     """
 
     _PROJECTS = {
@@ -9177,11 +9178,63 @@ class TestOwnPackageNameInALockfile:
     }
 
     @pytest.mark.parametrize("tool", _PROJECTS)
-    def test_registry_row_is_kept(self, tmp_path, tool):
+    def test_registry_and_repository_rows_are_kept(self, tmp_path, tool):
         for name, text in self._PROJECTS[tool].items():
             _write(tmp_path / name, text)
         rows, _ = _resolve(tmp_path)
-        assert {(name.rstrip("1"), version) for name, version, _ in rows} == {
-            ("base", "==1.0.0"),
-            ("same", "==2.0.0"),
-        }
+        versions = {name.rstrip("1"): version for name, version, _ in rows}
+        assert versions.keys() == {"base", "same", "fork"}
+        assert (versions["base"], versions["same"]) == ("==1.0.0", "==2.0.0")
+
+    # Entries for packages of the tree whose source is local, or not recorded.
+    # The path of ``rooted`` was written on another machine.
+    _OWN_ENTRIES = {
+        "bundler": {
+            "Gemfile": 'source "https://rubygems.org"\ngem "base"\ngem "own", path: "pkgs/own"\n',
+            "Gemfile.lock": "PATH\n  remote: pkgs/own\n  specs:\n    own (0.1.0)\n      base\n\n"
+            "PATH\n  remote: /home/dev/app/pkgs/rooted\n  specs:\n    rooted (0.1.0)\n\n"
+            "GEM\n  remote: https://rubygems.org/\n  specs:\n    base (1.0.0)\n\n"
+            "DEPENDENCIES\n  base\n  own!\n  rooted!\n",
+            "pkgs/own/own.gemspec": 's.name = "own"\n',
+            "pkgs/rooted/rooted.gemspec": 's.name = "rooted"\n',
+        },
+        "renv": {
+            "DESCRIPTION": "Package: app\nVersion: 0.1\nImports: base1, own, rooted, bare\n",
+            "renv.lock": json.dumps(
+                {
+                    "Packages": {
+                        "base1": {"Version": "1.0.0", "Source": "Repository"},
+                        "own": {"Version": "0.1", "Source": "unknown", "Requirements": ["base1"]},
+                        "rooted": {
+                            "Version": "0.1",
+                            "Source": "Local",
+                            "RemoteUrl": "/home/dev/app/pkgs/rooted",
+                        },
+                        "bare": {"Version": "0.1"},
+                    }
+                }
+            ),
+            "pkgs/own/DESCRIPTION": "Package: own\nVersion: 0.1\n",
+            "pkgs/rooted/DESCRIPTION": "Package: rooted\nVersion: 0.1\n",
+            "pkgs/bare/DESCRIPTION": "Package: bare\nVersion: 0.1\n",
+        },
+        "packrat": {
+            "DESCRIPTION": "Package: app\nVersion: 0.1\nImports: base1, own, rooted, bare\n",
+            "packrat/packrat.lock": "PackratFormat: 1.4\n\n"
+            "Package: base1\nSource: CRAN\nVersion: 1.0.0\n\n"
+            "Package: own\nSource: unknown\nVersion: 0.1\nRequires: base1\n\n"
+            "Package: rooted\nSource: source\nVersion: 0.1\nSourcePath: /home/dev/pkgs/rooted\n\n"
+            "Package: bare\nVersion: 0.1\n",
+            "pkgs/own/DESCRIPTION": "Package: own\nVersion: 0.1\n",
+            "pkgs/rooted/DESCRIPTION": "Package: rooted\nVersion: 0.1\n",
+            "pkgs/bare/DESCRIPTION": "Package: bare\nVersion: 0.1\n",
+        },
+    }
+
+    @pytest.mark.parametrize("tool", _OWN_ENTRIES)
+    def test_row_without_a_source_is_the_package_of_the_tree(self, tmp_path, tool):
+        for name, text in self._OWN_ENTRIES[tool].items():
+            _write(tmp_path / name, text)
+        rows, diags = _resolve(tmp_path)
+        assert {(name.rstrip("1"), version) for name, version, _ in rows} == {("base", "==1.0.0")}
+        assert diags == []

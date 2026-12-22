@@ -123,15 +123,16 @@ class TestDiscoverMixExsDependencies:
             "      {:computed_path, path: local_dir()},\n"
             "      {:sibling, in_umbrella: true},\n"
             '      {:not_sibling, "~> 1.0", in_umbrella: false},\n'
-            '      {:versioned_sibling, "~> 1.0"},\n'
+            '      {:same_name, "~> 1.0"},\n'
+            '      {:same_name_repository, git: "https://example.org/same_name.git"},\n'
+            "      {:sibling_somewhere, path: local_dir()},\n"
             '      {:plain, "~> 2.0"}\n'
             "    ]\n"
             "  end\n"
             "end\n"
         )
-        deps, filtered = discover_mix_exs_dependencies(
-            tmp_path, workspace_names=frozenset({"sibling", "versioned_sibling"})
-        )
+        apps = {"sibling", "same_name", "same_name_repository", "sibling_somewhere"}
+        deps, filtered = discover_mix_exs_dependencies(tmp_path, workspace_names=frozenset(apps))
         assert {d.name: d.origin for d in deps} == {
             "by_ref": "git+https://example.org/by_ref.git@abc123",
             "by_tag": "git+https://example.org/by_tag.git@v1.0",
@@ -141,11 +142,14 @@ class TestDiscoverMixExsDependencies:
             "computed_hub": "unrecorded source",
             "computed_path": "unrecorded source",
             "not_sibling": "",
+            # The hex.pm package and the repository, whatever apps the tree holds.
+            "same_name": "",
+            "same_name_repository": "git+https://example.org/same_name.git",
             "plain": "",
         }
         # ``inside`` and ``sibling`` are the project's own apps: neither is a
         # dependency, and only the one that is a workspace app is counted,
-        # beside the workspace app that is declared by version.
+        # beside the workspace app at a path that is not in the file.
         assert filtered == 2
 
     def test_source_options_with_a_quoted_or_paired_key(self, tmp_path):
@@ -793,11 +797,21 @@ class TestDiscoverRebarConfigDependencies:
         for dep in deps:
             assert dep.ecosystem == Ecosystem.HEX
 
-    def test_workspace_filter(self):
-        deps, filtered = discover_rebar_config_dependencies(
-            _REBAR_FIXTURES / "simple", workspace_names=frozenset({"cowlib"})
+    def test_only_a_dep_without_a_known_source_is_taken_for_an_app_of_the_tree(self, tmp_path):
+        (tmp_path / "rebar.config").write_text(
+            '{deps, [{by_version, "1.0.0"}, by_name,\n'
+            '  {repository, {git, "https://example.org/repository.git", {tag, "v1"}}},\n'
+            '  {elsewhere, {git, os:getenv("URL")}}]}.\n'
         )
-        assert "cowlib" not in {d.name for d in deps}
+        deps, filtered = discover_rebar_config_dependencies(
+            tmp_path,
+            workspace_names=frozenset({"by_version", "by_name", "repository", "elsewhere"}),
+        )
+        assert {d.name: d.origin for d in deps} == {
+            "by_version": "",
+            "by_name": "",
+            "repository": "git+https://example.org/repository.git@v1",
+        }
         assert filtered == 1
 
     def test_no_deps_returns_empty(self, tmp_path):
@@ -1446,6 +1460,24 @@ class TestErlangMkOwnCode:
         assert [d.name for d in deps] == ["cowlib"]
         # Only the one that is a workspace app counts as a filtered reference.
         assert filtered == 1
+
+    def test_dep_line_that_names_a_source_outranks_an_app_of_the_tree(self, tmp_path):
+        (tmp_path / "Makefile").write_text(
+            "DEPS = by_name published renamed repository monorepo\n"
+            "dep_published = hex 1.0.0\n"
+            "dep_renamed = hex 1.0.0 published_name\n"
+            "dep_repository = git https://example.org/repository.git v1\n"
+            "dep_monorepo = git_monorepo monorepo main\n"
+            "include erlang.mk\n"
+        )
+        names = frozenset({"by_name", "published", "renamed", "repository", "monorepo"})
+        deps, filtered = discover_erlang_mk_dependencies(tmp_path, workspace_names=names)
+        assert {d.name: (d.version_constraint, d.origin) for d in deps} == {
+            "published": ("==1.0.0", ""),
+            "published_name": ("==1.0.0", ""),
+            "repository": ("", "git+https://example.org/repository.git@v1"),
+        }
+        assert filtered == 2
 
 
 class TestWorkspaceErlangMkProjectNames:

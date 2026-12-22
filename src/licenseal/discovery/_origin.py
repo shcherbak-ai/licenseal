@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+from collections.abc import Collection
 from pathlib import Path
 
 from licenseal.discovery._walk import is_walked_directory
@@ -145,6 +146,22 @@ def is_remote(origin: str) -> bool:
     """Whether an origin names a repository or a URL, as opposed to a path or no place."""
     location = _location(origin)
     return location is not None and location[0] != "path"
+
+
+def is_own_by_name(identity: str, origin: str, own_names: Collection[str]) -> bool:
+    """Whether a dependency is one of the project's own packages, as far as can be known.
+
+    ``own_names`` holds the identity keys of the packages in the scanned
+    tree. A name in it decides only when the origin leaves the source open: a
+    source that is not recorded, or a rooted path, which is never resolved. A
+    package of a registry (no origin) or of Bioconductor, a repository, a URL,
+    and a relative path that the scan does not read are somewhere else,
+    whatever is in the tree.
+    """
+    if origin in ("", BIOCONDUCTOR) or identity not in own_names:
+        return False
+    location = _location(origin)
+    return location is None or (location[0] == "path" and _is_rooted(location[1]))
 
 
 def _is_archive_of(url: str, repository: str) -> bool:

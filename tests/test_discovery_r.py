@@ -149,6 +149,22 @@ class TestDiscoverDescription:
         assert {d.name for d in deps} == {"cli"}
         assert filtered == 1
 
+    def test_remote_outranks_a_package_of_the_tree(self, tmp_path):
+        _write(
+            tmp_path / "DESCRIPTION",
+            "Package: mypkg\nImports: forked, bioc, somewhere, rooted\n"
+            "Remotes: team/forked, bioc::bioc, other::somewhere, local::/home/dev/rooted\n",
+        )
+        deps, filtered = discover_description_dependencies(
+            tmp_path, workspace_names=frozenset({"forked", "bioc", "somewhere", "rooted"})
+        )
+        assert {d.name: d.origin for d in deps} == {
+            "forked": "git+https://github.com/team/forked",
+            "bioc": "Bioconductor",
+        }
+        # What the other remotes say does not tell the package from the tree's.
+        assert filtered == 2
+
     @pytest.mark.parametrize(
         ("remotes", "rows", "gap"),
         [

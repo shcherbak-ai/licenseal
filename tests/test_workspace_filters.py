@@ -231,7 +231,7 @@ _MEMBER_IN_ANOTHER_CASE: dict[str, dict[str, str]] = {
     },
     "hex": {
         "apps/core_lib/mix.exs": _mix("core_lib", ""),
-        "apps/web/mix.exs": _mix("web", '{:Core_Lib, "~> 1.0"}'),
+        "apps/web/mix.exs": _mix("web", "{:Core_Lib, in_umbrella: true}"),
     },
     "r": {
         "corelib/DESCRIPTION": "Package: corelib\nVersion: 0.1\n",
@@ -333,9 +333,9 @@ class TestInitReviewFileSkipsTheMember:
 
 class TestRMemberNamedByTheCranIndex:
     @respx.mock
-    def test_member_that_a_cran_package_depends_on_is_not_a_row(self, tmp_path):
+    def test_cran_package_depends_on_the_package_of_cran(self, tmp_path):
         # The package the project imports depends, by the index, on a name
-        # that is a package of the scanned tree, spelled in another case.
+        # that is also a package of the scanned tree. The index names CRAN's.
         _write(tmp_path / "DESCRIPTION", "Package: app\nLicense: MIT\nImports: published\n")
         _write(tmp_path / "pkgs" / "corelib" / "DESCRIPTION", "Package: corelib\nVersion: 0.1\n")
         respx.get("https://cran.r-project.org/src/contrib/PACKAGES").mock(
@@ -349,8 +349,9 @@ class TestRMemberNamedByTheCranIndex:
             )
         )
         result, data = _check_json(tmp_path, *_FLAGS)
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert sorted((d["name"], d["license"]) for d in data["dependencies"]) == [
+            ("corelib", "GPL-3.0-only"),
             ("leaf", "MIT"),
             ("published", "MIT"),
         ]

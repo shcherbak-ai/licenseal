@@ -43,6 +43,7 @@ from licenseal.discovery._origin import (
     UNRECORDED,
     git_origin,
     hosted_git_origin,
+    is_own_by_name,
     path_origin,
 )
 from licenseal.discovery._read import decode_text, record_unread_declaration
@@ -342,9 +343,10 @@ def discover_gemfile_dependencies(
 
     ``workspace_names`` is the set of gem names (identity keys) declared by
     in-tree gemspecs. A gem declared from a path inside the scanned directory
-    is the project's own code, and the count of those that are in the set is
-    returned as the int in the tuple. A declaration without a source asks for
-    the gem on rubygems.org, whatever gems the tree holds.
+    is the project's own code, and so is one of the set whose source could not
+    be read; the count of those that are in the set is returned as the int in
+    the tuple. A declaration without a source asks for the gem on
+    rubygems.org, whatever gems the tree holds.
     """
     out: list[Dependency] = []
     filtered = 0
@@ -354,8 +356,12 @@ def discover_gemfile_dependencies(
             continue
         source = gemfile.relative_to(project_path).as_posix()
         gems = _parse_gemfile_text(text, source, gemfile.parent, project_path)
-        out.extend(gems.deps)
         filtered += sum(_key(name) in workspace_names for name in gems.own)
+        for dep in gems.deps:
+            if is_own_by_name(dep.identity, dep.origin, workspace_names):
+                filtered += 1
+                continue
+            out.append(dep)
         for what in gems.unread:
             record_unread_declaration(gemfile, what)
     return out, filtered

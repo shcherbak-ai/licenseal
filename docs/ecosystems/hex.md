@@ -34,7 +34,7 @@ These are reported as [off-registry dependencies](../concepts/off-registry.md):
 - a source tuple other than `{pkg, …}` in `rebar.config` and `rebar.lock`;
 - an erlang.mk dependency fetched by a method other than `hex`, or whose name no hex.pm package can have (`ci.erlang.mk`).
 
-Umbrella apps are the project's own code.
+An app declared with `in_umbrella: true`, or with a path that the scan reads, is the project's own code. So is a name in an erlang.mk `DEPS` without a `dep_` line, when it is the name of an app in the project.
 
 ## See also
 

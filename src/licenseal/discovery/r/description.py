@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from licenseal.discovery._origin import is_own_by_name
 from licenseal.discovery._read import decode_text, record_unread_declaration
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.r._dcf import parse_dcf, parse_package_list
@@ -157,7 +158,9 @@ def discover_description_dependencies(
 
     ``workspace_names`` is the lowercased set of in-tree package names; sibling
     references (multi-package R repos) are filtered before any registry lookup.
-    The filter count is returned alongside.
+    A dependency states its name and nothing about where the package is, so
+    one that no remote names is taken for the package of the tree. The filter
+    count is returned alongside.
     """
     out: list[Dependency] = []
     filtered = 0
@@ -172,7 +175,8 @@ def discover_description_dependencies(
         deps, own = _parse_description_deps(records[0], desc, source, project_path)
         filtered += sum(_key(name) in workspace_names for name in own)
         for dep in deps:
-            if dep.identity in workspace_names:
+            is_unsourced = not dep.origin and dep.identity in workspace_names
+            if is_unsourced or is_own_by_name(dep.identity, dep.origin, workspace_names):
                 filtered += 1
                 continue
             out.append(dep)

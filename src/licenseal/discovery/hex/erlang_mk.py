@@ -33,7 +33,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin
+from licenseal.discovery._origin import UNRECORDED, git_origin, is_own_by_name, path_origin
 from licenseal.discovery._read import decode_text, record_unread_declaration
 from licenseal.discovery._tokens import LONGEST_NAMED_VALUE, Code, Kind, Scanner
 from licenseal.discovery._walk import walk_project_files
@@ -233,14 +233,23 @@ def _parse_dep_def(
 class _MakefileReader:
     """The dependencies one erlang.mk project Makefile declares."""
 
-    def __init__(self, text: str, source: str, makefile_dir: Path, scan_root: Path) -> None:
+    def __init__(
+        self,
+        text: str,
+        source: str,
+        makefile_dir: Path,
+        scan_root: Path,
+        workspace_names: frozenset[str],
+    ) -> None:
         self.makefile = _Makefile(text)
+        self.workspace_names = workspace_names
         self.source = source
         self.makefile_dir = makefile_dir
         self.scan_root = scan_root
         self.deps: list[Dependency] = []
-        # The names of the deps copied or linked from a path that the scan
-        # reads, which are the project's own code.
+        # The names of the deps that are the project's own code: copied or
+        # linked from a path that the scan reads, or an app of the tree with
+        # no ``dep_`` line.
         self.own: list[str] = []
         # What could not be read, in the words of a gap.
         self.unread: list[str] = []
@@ -257,10 +266,16 @@ class _MakefileReader:
                 self._dependency(app, group)
 
     def _dependency(self, app: str, group: DependencyGroup) -> None:
-        # Without a ``dep_`` line the name is looked up in erlang.mk's package
-        # index, where every one is an application's name.
-        indexed = "hex" if _APP_NAME_RE.fullmatch(app) else ""
-        for fetch in dict.fromkeys(self.makefile.fetches(app) or [indexed]):
+        fetches = self.makefile.fetches(app)
+        if not fetches:
+            # The name alone does not say where the application is: it is the
+            # one in the tree, or it is looked up in erlang.mk's package
+            # index, where every one is an application's name.
+            if _key(app) in self.workspace_names:
+                self.own.append(app)
+                return
+            fetches = ["hex" if _APP_NAME_RE.fullmatch(app) else ""]
+        for fetch in dict.fromkeys(fetches):
             override, version, origin = _parse_dep_def(fetch, self.makefile_dir, self.scan_root)
             if fetch.startswith("hex") and "$" in fetch:
                 self.unread.append("a dependency whose version or package name is not in the file")
@@ -293,13 +308,13 @@ def discover_erlang_mk_dependencies(
         if text is None:
             continue
         source = makefile.relative_to(project_path).as_posix()
-        reader = _MakefileReader(text, source, makefile.parent, project_path)
+        reader = _MakefileReader(text, source, makefile.parent, project_path, workspace_names)
         reader.read()
         filtered += sum(_key(name) in workspace_names for name in reader.own)
         for what in reader.unread:
             record_unread_declaration(makefile, what)
         for dep in reader.deps:
-            if dep.identity in workspace_names:
+            if is_own_by_name(dep.identity, dep.origin, workspace_names):
                 filtered += 1
                 continue
             out.append(dep)

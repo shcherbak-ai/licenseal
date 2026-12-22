@@ -31,7 +31,7 @@ src/licenseal/
   data/                       Package data: the bundled review skill (`claude_skill.md`) and the vendored SPDX ID list
   discovery/
     __init__.py               `discover_all_dependencies`; `detect_project_license` for the manifests of the scanned directory
-    _origin.py                Origin strings for git, URL, and path dependencies (`git_origin`, `url_origin`, `path_origin`)
+    _origin.py                Origin strings for git, URL, and path dependencies (`git_origin`, `url_origin`, `path_origin`); `is_own_by_name`
     _read.py                  Every manifest and lockfile read and parse; records analysis gaps; `rejected_path_reference`
     _tokens.py                Tokens and paired brackets of the manifests that are program code (`Code`), and what their scanners share (`Scanner`)
     _walk.py                  `walk_project_files`, the shared directory walk and its skip rules; `is_walked_directory`
@@ -187,7 +187,7 @@ A direct dependency must resolve to one version in both modes: the registry walk
 
 - A lockfile is parsed whenever it exists, with the two npm exceptions `find_npm_lockfiles` makes. `resolve_transitive` gates each lockfile branch on the lockfile being found, never on discovery having produced a direct dep for that ecosystem.
 - When none of a lockfile's packages is a discovered direct dep, the parser keeps every package as `prod` with no ancestors instead of dropping the whole file as orphans (a format with its own dev/prod split keeps it).
-- A lockfile's entry for one of the project's own packages is never a row. In the Hex, Ruby, and R branches an entry with a registry source is not one, whatever packages the project holds: never drop it for its name.
+- A lockfile's entry for one of the project's own packages is never a row. In the Hex, Ruby, and R branches, and in their manifest parsers, a dependency that names a registry, a repository, or a URL is not one, whatever packages the project holds: never drop it for its name (`_origin.is_own_by_name`). A name alone decides only where the manifest can state nothing else: in a gemspec, in a `DESCRIPTION` without a remote for the package, and for an erlang.mk dependency without a `dep_` line.
 
 **`init-review-file`.** `cli.init_review_file()` runs the same scan as `check` (both call `cli._scan_licenses`), or reads flagged entries from a `--from-report` JSON file, then scaffolds or merges `licenseal.review.toml` entries for the flagged dependencies. Keep the live scaffold on that shared function, never on a resolution path of its own, so that it holds the rows `check` flags under the keys `check` matches reviews on. With `--merge`, existing entries are preserved verbatim and only missing flagged entries are appended.
 

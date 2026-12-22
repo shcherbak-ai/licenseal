@@ -31,6 +31,7 @@ from licenseal.discovery._origin import (
     UNRECORDED,
     git_origin,
     hosted_git_origin,
+    is_own_by_name,
     path_origin,
 )
 from licenseal.discovery._read import decode_text, record_unread_declaration
@@ -219,9 +220,11 @@ def discover_mix_exs_dependencies(
 ) -> tuple[list[Dependency], int]:
     """Discover direct deps from every ``mix.exs`` in the tree.
 
-    ``workspace_names`` is the lowercased set of in-tree umbrella app names;
-    sibling references are filtered before any registry lookup. The filter
-    count is returned alongside.
+    ``workspace_names`` is the lowercased set of in-tree umbrella app names. A
+    reference to one of them (``in_umbrella: true``, or a ``path:`` to it) is
+    filtered before any registry lookup, and the count of those is returned
+    alongside. A requirement without a source is one on the hex.pm package,
+    whatever apps the tree holds.
     """
     out: list[Dependency] = []
     filtered = 0
@@ -235,7 +238,7 @@ def discover_mix_exs_dependencies(
         for what in mix.unread:
             record_unread_declaration(mix_exs, what)
         for dep in mix.deps:
-            if dep.identity in workspace_names:
+            if is_own_by_name(dep.identity, dep.origin, workspace_names):
                 filtered += 1
                 continue
             out.append(dep)
