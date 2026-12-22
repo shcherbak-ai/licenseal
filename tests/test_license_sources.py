@@ -1735,7 +1735,12 @@ class TestDepsDevNonStandardBesideALicense:
     is no answer: the license it names is only part of what applies."""
 
     @pytest.mark.parametrize(
-        "licenses", [["Apache-2.0", "non-standard"], ["non-standard", "Apache-2.0"]]
+        "licenses",
+        [
+            ["Apache-2.0", "non-standard"],
+            ["non-standard", "Apache-2.0"],
+            ["non-standard OR Apache-2.0"],
+        ],
     )
     @pytest.mark.no_default_deps_dev_mock
     @respx.mock
@@ -1761,7 +1766,13 @@ class TestDepsDevNonStandardBesideALicense:
         assert dep["license"] == "Apache-2.0"
 
     @pytest.mark.parametrize(
-        "licenses", [["Apache-2.0", "non-standard"], ["non-standard", "MIT"], ["non-standard"]]
+        "licenses",
+        [
+            ["Apache-2.0", "non-standard"],
+            ["non-standard", "MIT"],
+            ["non-standard"],
+            ["non-standard OR MIT"],
+        ],
     )
     @pytest.mark.no_default_deps_dev_mock
     @respx.mock

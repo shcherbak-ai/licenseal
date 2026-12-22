@@ -4436,6 +4436,24 @@ class TestDepsDevLicensesToSpdx:
         assert _licenses_to_spdx([entry, "MIT"]) == ""
         assert _licenses_to_spdx([entry]) == ""
 
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "non-standard",
+            "non-standard OR MIT",
+            "MIT AND Non-Standard",
+            "(MIT OR non-standard) AND BSD-3-Clause",
+            "MIT,non-standard",
+            "MIT/non-standard",
+        ],
+    )
+    def test_marker_for_a_license_deps_dev_cannot_classify_is_no_answer(self, entry):
+        assert _licenses_to_spdx([entry]) == ""
+        assert _licenses_to_spdx(["Apache-2.0", entry]) == ""
+
+    def test_marker_within_another_identifier_is_not_the_marker(self):
+        assert _licenses_to_spdx(["LicenseRef-non-standard"]) == "LicenseRef-non-standard"
+
     @respx.mock
     @pytest.mark.parametrize("entry", [123, None, {"id": "GPL-3.0-only"}, ""])
     def test_entry_that_names_no_license_leaves_the_version_unknown(self, entry):

@@ -33,6 +33,7 @@ shape natively, and ships independent rate budgets per endpoint.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
@@ -196,19 +197,23 @@ def _licenses_to_spdx(licenses_field: object, *, system: str = "") -> str:
     return and_join_licenses(collected)
 
 
+_NON_STANDARD_RE = re.compile(r"(?<![\w.+-])non-standard(?![\w.+-])", re.IGNORECASE)
+
+
 def _license_entries(licenses_field: object) -> list[str]:
     """Distinct usable license entries of a ``licenses`` array, in the order given.
 
     An array with an entry that names no license has no usable entries at
     all: deps.dev's ``"non-standard"``, the "I can't classify this" signal
-    (see :func:`_licenses_to_spdx`), a blank string, or a value that is not a
-    string. The entries beside it are not the whole license.
+    (see :func:`_licenses_to_spdx`), by itself or within an expression, a
+    blank string, or a value that is not a string. The entries beside it are
+    not the whole license.
     """
     if not isinstance(licenses_field, list):
         return []
     entries = [entry for entry in licenses_field if isinstance(entry, str)]
     if len(entries) != len(licenses_field) or any(
-        entry.strip().lower() in ("", "non-standard") for entry in entries
+        not entry.strip() or _NON_STANDARD_RE.search(entry) for entry in entries
     ):
         return []
     return list(dict.fromkeys(entries))
