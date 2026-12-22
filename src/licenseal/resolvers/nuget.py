@@ -153,8 +153,9 @@ def _resolve_version(
     ``[1.0,2.0)``) resolves to that bound without a request, in the spelling
     nuget.org serves it under (``1.0.0`` for ``1.0``). Any other range
     is resolved against the package's published versions, one request: the
-    lowest release inside an interval (``(1.0,2.0]``), the highest release a
-    floating version matches (``1.*``).
+    lowest version inside an interval (``(1.0,2.0]``), the highest version a
+    floating one matches (``1.*``). NuGet and Paket take a prerelease that the
+    range admits (``1.*-*``) like any other version.
 
     A string that is not a NuGet version range, and a range no published
     version satisfies, resolve to nothing; never to a bound the range
@@ -168,7 +169,11 @@ def _resolve_version(
         return parsed.minimum
     published = _published_versions(package_id, client, fetcher)
     return select_version(
-        Ecosystem.DOTNET, version_constraint, published, lowest=not parsed.floating
+        Ecosystem.DOTNET,
+        version_constraint,
+        published,
+        lowest=not parsed.floating,
+        release_first=False,
     )
 
 

@@ -712,8 +712,10 @@ class TestNuGet:
         "1.0.0": "Zlib",
         "1.1.0": "MIT",
         "1.5.0": "BSD-3-Clause",
+        "2.0.0-beta.1": "Unlicense",
         "2.0.0": "Apache-2.0",
         "3.0.0": "0BSD",
+        "3.1.0-rc.1": "MIT-0",
     }
 
     @staticmethod
@@ -737,9 +739,8 @@ class TestNuGet:
                 f"<package><metadata><id>Lib</id><version>{version}</version>"
                 f'<license type="expression">{license_id}</license></metadata></package>',
             )
-        # Ascending, as the registry lists them, with a prerelease among them.
-        versions = ["0.9.0", "1.0.0", "1.1.0", "1.5.0", "2.0.0-beta.1", "2.0.0", "3.0.0"]
-        return _text(f"{self._FLAT}/index.json", json.dumps({"versions": versions}))
+        # Ascending, as the registry lists them, with prereleases among them.
+        return _text(f"{self._FLAT}/index.json", json.dumps({"versions": list(self._LICENSES)}))
 
     @pytest.mark.parametrize("mode", _MODES)
     @pytest.mark.parametrize(
@@ -754,6 +755,12 @@ class TestNuGet:
             ("1.*", "1.5.0"),
             ("1.1.*", "1.1.0"),
             ("*", "3.0.0"),
+            # A prerelease that the range admits is a version like any other.
+            ("(2.0.0-alpha,3.0.0]", "2.0.0-beta.1"),
+            ("2.0.0-*", "2.0.0"),
+            ("2.0.0-beta.*", "2.0.0"),
+            ("3.*-*", "3.1.0-rc.1"),
+            ("*-*", "3.1.0-rc.1"),
         ],
     )
     @respx.mock
@@ -774,6 +781,9 @@ class TestNuGet:
             ("~> 1.1.0", "1.1.0", _ESTIMATED),
             (">= 1.0", "3.0.0", _ESTIMATED),
             (">= 1.0 < 2.0", "1.5.0", _ESTIMATED),
+            (">= 1.0 prerelease", "3.1.0-rc.1", _ESTIMATED),
+            (">= 1.0 rc", "3.1.0-rc.1", _ESTIMATED),
+            (">= 1.0 beta", "3.0.0", _ESTIMATED),
             ("= 1.1.0", "1.1.0", []),
         ],
     )

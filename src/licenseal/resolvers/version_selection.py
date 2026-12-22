@@ -1303,7 +1303,12 @@ def is_prerelease(ecosystem: Ecosystem, version: str) -> bool:
 
 
 def select_version(
-    ecosystem: Ecosystem, constraint: str, published: Iterable[str], *, lowest: bool = False
+    ecosystem: Ecosystem,
+    constraint: str,
+    published: Iterable[str],
+    *,
+    lowest: bool = False,
+    release_first: bool = True,
 ) -> str | None:
     """Pick the published version that ``constraint`` resolves to.
 
@@ -1311,6 +1316,8 @@ def select_version(
     lowest with ``lowest=True``, for registries that resolve a range to its
     minimum), a release before any prerelease: a prerelease is picked only
     when no release satisfies the constraint and the constraint admits it.
+    With ``release_first=False``, for a tool that takes a prerelease the
+    constraint admits like any other version, their order alone decides.
     An empty constraint picks the latest release.
 
     Returns None when the constraint is not understood or is too long to be
@@ -1327,7 +1334,8 @@ def select_version(
         parsed = grammar.version(raw)
         if parsed is not None and matcher(parsed):
             candidates.append((not grammar.prerelease(parsed), parsed, raw))
-    candidates = [candidate for candidate in candidates if candidate[0]] or candidates
+    if release_first:
+        candidates = [candidate for candidate in candidates if candidate[0]] or candidates
     if not candidates:
         return None
     pick = min if lowest else max

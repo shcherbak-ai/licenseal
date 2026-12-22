@@ -926,6 +926,22 @@ class TestSelectVersion:
         assert select_version(Ecosystem.DOTNET, "(,2.0.0)", published, lowest=True) == "1.0.0"
         assert select_version(Ecosystem.DOTNET, "(2.0.0,)", published, lowest=True) is None
 
+    @pytest.mark.parametrize(
+        ("constraint", "lowest", "expected"),
+        [
+            ("1.*", False, "1.0.0"),
+            ("1.*-*", False, "1.1.0-rc.1"),
+            ("(1.0.0-alpha,2.0.0]", True, "1.0.0-beta"),
+            ("(,2.0.0]", True, "1.0.0"),
+        ],
+    )
+    def test_order_alone_decides_among_the_versions_admitted(self, constraint, lowest, expected):
+        published = ["1.0.0-beta", "1.0.0", "1.1.0-rc.1"]
+        picked = select_version(
+            Ecosystem.DOTNET, constraint, published, lowest=lowest, release_first=False
+        )
+        assert picked == expected
+
 
 _OVERSIZED_NUMBER = "9" * 5000
 
