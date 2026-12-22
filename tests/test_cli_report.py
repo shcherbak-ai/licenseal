@@ -363,12 +363,13 @@ class TestUntrustedStrings:
             "[package.json](package.json)|[MIT](https://spdx.org/licenses/MIT.html)|permissive|✓|",
             "|[parent (1.0.0)](https://www.npmjs.com/package/parent)|npm|prod|"
             "[package.json](package.json)|[MIT](https://spdx.org/licenses/MIT.html)|permissive|✓|",
-            "|  └─ [a\\](https://evil.example)\\[b (~1.0.0)]"
+            "|  └─ [a\\](https\\://evil.example)\\[b (~1.0.0)]"
             "(https://www.npmjs.com/package/a%5D%28https%3A//evil.example%29%5Bb)|npm|prod||"
             "\\\\x1b\\[2JEvil\\\\x9b31m\\<b\\>\\|\\`x\\`|unknown|?|",
         ]
         assert (
-            "- ? a\\](https://evil.example)\\[b uses \\\\x1b\\[2JEvil\\\\x9b31m\\<b\\>\\|\\`x\\` "
+            "- ? a\\](https\\://evil.example)\\[b uses "
+            "\\\\x1b\\[2JEvil\\\\x9b31m\\<b\\>\\|\\`x\\` "
             "— could not determine compatibility with MIT"
         ) in saved.splitlines()
         assert "\x1b" not in saved

@@ -992,7 +992,9 @@ class TestRubyGitGem:
             out = project / f"report.{fmt}"
             CliRunner().invoke(main, ["check", "--path", str(project), "-f", fmt, "-o", str(out)])
             text = " ".join(out.read_text(encoding="utf-8").split())
-            assert f"edge-fork comes from an off-registry source ({_EDGE_ORIGIN})" in text, fmt
+            # In Markdown the URL of the source is escaped, so that no link is made of it.
+            shown = _EDGE_ORIGIN.replace("://", "\\://") if fmt == "markdown" else _EDGE_ORIGIN
+            assert f"edge-fork comes from an off-registry source ({shown})" in text, fmt
 
     @respx.mock
     def test_review_keyed_on_the_origin_passes_strict(self, tmp_path):
@@ -1017,7 +1019,8 @@ class TestRubyGitGem:
 
         # The Reviewed section keeps the reviewed source in view.
         markdown = CliRunner().invoke(main, ["check", "--path", str(project), "-f", "markdown"])
-        assert f"UNKNOWN (source: {_EDGE_ORIGIN})" in markdown.output
+        source = _EDGE_ORIGIN.replace("://", "\\://")
+        assert f"UNKNOWN (source: {source})" in markdown.output
 
     @respx.mock
     def test_review_keyed_on_the_version_does_not_cover_the_git_gem(self, tmp_path):
