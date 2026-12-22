@@ -107,6 +107,7 @@ def _parse_setup_cfg(
         # rather than in ``read_string``.
         name = config.get("metadata", "name", fallback="")
         install_requires = _option(config, "install_requires")
+        tests_require = _option(config, "tests_require")
         extras_require = (
             config.items("options.extras_require")
             if config.has_section("options.extras_require")
@@ -124,12 +125,13 @@ def _parse_setup_cfg(
         partial(requirement_dependency, source=source, manifest=setup_cfg, scan_root=scan_root)
     )
     main = _option_deps(install_requires, DependencyGroup.PROD, setup_cfg, requirement, files)
+    tests = _option_deps(tests_require, DependencyGroup.DEV, setup_cfg, requirement, files)
     extras: dict[str, list[list[Dependency]]] = {}
     for extra, value in extras_require:
         required = _option_deps(value, group_for(extra), setup_cfg, requirement, files)
         extras.setdefault(Ecosystem.PYTHON.identity(extra), []).extend(required)
     owners = {Ecosystem.PYTHON.identity(name)}
-    return with_own_extras(main, chain(*extras.values()), owners, extras, setup_cfg)
+    return with_own_extras(main, chain(tests, *extras.values()), owners, extras, setup_cfg)
 
 
 def _option_deps(

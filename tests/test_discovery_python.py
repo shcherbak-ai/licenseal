@@ -2406,6 +2406,23 @@ class TestSetupCfgValues:
         assert rows == []
         assert gaps == [_unread("extras outside of [options.extras_require]")]
 
+    @pytest.mark.parametrize("option", ["tests_require", "tests-require"])
+    def test_requirements_of_the_tests_are_dev(self, tmp_path, option):
+        """What the tests need of the project's own extras leaves those as they are."""
+        cfg = f"""\
+            [metadata]
+            name = app
+            [options]
+            install_requires = alpha
+            {option} = file: tests.in
+            [options.extras_require]
+            export = beta
+            """
+        files = {"setup.cfg": cfg, "tests.in": "gamma\nalpha\napp[export]\n"}
+        rows, gaps = _scan(tmp_path, files)
+        assert sorted(rows) == [("alpha", "", "prod"), ("beta", "", "prod"), ("gamma", "", "dev")]
+        assert gaps == []
+
 
 class TestPipfileCategories:
     def test_every_other_table_is_a_category(self, tmp_path):
