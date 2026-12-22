@@ -220,6 +220,20 @@ class TestDiscoverDescription:
         assert ([d.name for d in deps], filtered) == (["cli"], 1)
         assert [d.is_gap for d in diags] == [True]
 
+    def test_field_written_twice(self, tmp_path):
+        _write(
+            tmp_path / "DESCRIPTION",
+            "Package: x\nImports: cli,\n rlang\nSuggests: knitr\nImports: glue (>= 1.0)\n"
+            "Remotes: team/cli\nRemotes: team/glue\nImports:\n",
+        )
+        deps, _ = discover_description_dependencies(tmp_path)
+        assert {d.name: (d.version_constraint, d.origin) for d in deps} == {
+            "cli": ("", "git+https://github.com/team/cli"),
+            "rlang": ("", ""),
+            "glue": ("", "git+https://github.com/team/glue"),
+            "knitr": ("", ""),
+        }
+
     def test_duplicate_in_same_field_deduped(self, tmp_path):
         _write(tmp_path / "DESCRIPTION", "Package: x\nImports: cli, cli\n")
         deps, _ = discover_description_dependencies(tmp_path)

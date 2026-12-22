@@ -8,6 +8,11 @@ structured fields (no R execution), consistent with the manifest-only rule.
 
 from __future__ import annotations
 
+# The fields that hold a list of packages.
+_LIST_FIELDS = frozenset(
+    {"Depends", "Imports", "LinkingTo", "Suggests", "Enhances", "Remotes", "Requires"}
+)
+
 
 def parse_dcf(text: str) -> list[dict[str, str]]:
     """Parse DCF ``text`` into a list of records (field name → joined value).
@@ -16,7 +21,8 @@ def parse_dcf(text: str) -> list[dict[str, str]]:
     value separated by a single space. Blank lines separate records. Field names
     are kept verbatim (case-sensitive, as R writes them). A line that is neither
     a continuation nor a ``Field: value`` pair is skipped, and so is a comment,
-    a line that starts with ``#``.
+    a line that starts with ``#``. Of a field written twice R reads the last
+    value; a list of packages is read from both.
     """
     # The lines of the value of each field. They are joined at the end: a
     # value that grows line by line is copied for each of its lines.
@@ -34,7 +40,10 @@ def parse_dcf(text: str) -> list[dict[str, str]]:
         elif raw_line[0] != "#":
             field, sep, value = raw_line.partition(":")
             if sep:
-                lines = records[-1][field.strip()] = [value.strip()]
+                field = field.strip()
+                before = records[-1].get(field) if field in _LIST_FIELDS else None
+                lines = [*before, ",", value.strip()] if before else [value.strip()]
+                records[-1][field] = lines
     return [
         {field: " ".join(filter(None, value)) for field, value in record.items()}
         for record in records
