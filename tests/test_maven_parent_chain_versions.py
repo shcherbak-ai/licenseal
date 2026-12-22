@@ -724,6 +724,126 @@ class TestManagedEntriesInMavensOrder:
         assert (path, "com.example:missing:1.0.0" in reason) == ("pom.xml", True)
 
 
+def _profile(body: str) -> str:
+    return f"<profiles><profile>{body}</profile></profiles>"
+
+
+class TestScopeThatABomManages:
+    """A dependency that states no scope has the one of the entry that manages it.
+
+    A BOM that need not be the one that applies gives none: the dependency
+    then counts as production.
+    """
+
+    _TESTED = _managed(_dependency("lib", "1.0.0", "test"))
+    _SHIPPED = _managed(_dependency("lib", "1.0.0"))
+
+    def _groups(self, tmp_path: Path, mode: str, body: str, **boms: str) -> tuple[list, dict]:
+        """The rows of a project with ``body``, and the report, with each BOM served."""
+        _write(tmp_path / "pom.xml", _pom(_coordinates("app"), body))
+        for artifact, content in boms.items():
+            _serve_pom("com/example", artifact, "1.0.0", _pom(_coordinates(artifact), content))
+        respx.get(url__regex=r".*/missing-1\.0\.0\.pom").mock(return_value=httpx.Response(404))
+        _serve("lib@1.0.0")
+        report = _scan(tmp_path, mode, "--dev")
+        assert [row[:2] for row in _found(report)] == [("lib", "1.0.0")]
+        return [group for _, _, group, _ in _found(report)], report
+
+    @_MODES
+    @pytest.mark.parametrize("version", ["", "1.0.0"])
+    @respx.mock
+    def test_is_the_scope_of_the_dependency(self, tmp_path: Path, mode: str, version: str):
+        body = _managed(_bom("bom")) + _depends(_dependency("lib", version))
+        assert self._groups(tmp_path, mode, body, bom=self._TESTED)[0] == ["dev"]
+        assert _found(_scan(tmp_path, mode)) == []
+
+    @pytest.mark.parametrize(
+        ("managed", "scope", "group"),
+        [
+            # The dependency's own scope, and an entry of the POM's own, come first.
+            ("", "compile", "prod"),
+            (_dependency("lib", "1.0.0"), "", "prod"),
+            (_dependency("lib", "1.0.0", "provided"), "", "dev"),
+        ],
+    )
+    @respx.mock
+    def test_after_what_the_pom_says(self, tmp_path: Path, managed: str, scope: str, group: str):
+        body = _managed(_bom("bom"), managed) + _depends(_dependency("lib", scope=scope))
+        assert self._groups(tmp_path, "--transitive", body, bom=self._TESTED)[0] == [group]
+
+    @pytest.mark.parametrize(
+        ("boms", "group"),
+        [
+            # The first import with an entry decides, with a scope or without.
+            ({"first": _TESTED, "second": _SHIPPED}, "dev"),
+            ({"first": _SHIPPED, "second": _TESTED}, "prod"),
+            ({"first": "", "second": _TESTED}, "dev"),
+            # A BOM has the entries of its parent, then those it imports.
+            ({"first": _managed(_bom("inner")), "second": _SHIPPED, "inner": _TESTED}, "dev"),
+            (
+                {
+                    "first": _property("phase", "test")
+                    + _managed(_dependency("lib", "1.0.0", "${phase}")),
+                    "second": "",
+                },
+                "dev",
+            ),
+            # One that a profile of the BOM manages applies in some builds only.
+            ({"first": _profile(_TESTED), "second": ""}, "prod"),
+        ],
+    )
+    @respx.mock
+    def test_first_entry_decides(self, tmp_path: Path, boms: dict, group: str):
+        body = _managed(_bom("first"), _bom("second")) + _depends(_dependency("lib"))
+        assert self._groups(tmp_path, "--transitive", body, **boms)[0] == [group]
+
+    @respx.mock
+    def test_of_a_bom_that_a_profile_imports_is_not_applied(self, tmp_path: Path):
+        body = _profile(_managed(_bom("bom"))) + _depends(_dependency("lib"))
+        assert self._groups(tmp_path, "--transitive", body, bom=self._TESTED)[0] == ["prod"]
+
+    @pytest.mark.parametrize(
+        "unread",
+        [
+            _bom("missing"),
+            # What cannot be read is the parent, or an import, of the first BOM.
+            _bom("inherits"),
+            _bom("imports"),
+        ],
+    )
+    @respx.mock
+    def test_after_a_bom_that_is_not_served_is_not_applied(self, tmp_path: Path, unread: str):
+        _serve_pom(
+            "com/example",
+            "inherits",
+            "1.0.0",
+            _pom(_parent_block("missing") + "<artifactId>inherits</artifactId>"),
+        )
+        body = _managed(unread, _bom("bom")) + _depends(_dependency("lib", "1.0.0"))
+        boms = {"bom": self._TESTED, "imports": _managed(_bom("missing"))}
+        groups, report = self._groups(tmp_path, "--transitive", body, **boms)
+        assert groups == ["prod"]
+        # The version is known, and nothing is missing from the report.
+        assert _gap_reasons(report) == []
+
+    @respx.mock
+    def test_of_a_local_jar(self, tmp_path: Path):
+        entry = _dependency("lib", "1.0.0", "system").replace(
+            "</dependency>", "<systemPath>/opt/lib.jar</systemPath></dependency>"
+        )
+        _serve_pom("com/example", "bom", "1.0.0", _pom(_coordinates("bom"), _managed(entry)))
+        _write(
+            tmp_path / "pom.xml",
+            _pom(_coordinates("app"), _managed(_bom("bom")) + _depends(_dependency("lib"))),
+        )
+        (row,) = _scan(tmp_path, "--transitive", "--dev")["dependencies"]
+        assert (row["group"], row["origin"], row["resolved_version"]) == (
+            "dev",
+            "/opt/lib.jar",
+            "",
+        )
+
+
 class TestBesideAGradleLockfile:
     """The lockfile of a Gradle build says nothing of the version that Maven builds."""
 

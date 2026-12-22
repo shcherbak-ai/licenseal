@@ -93,6 +93,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from pathlib import Path
+from typing import NamedTuple
 
 from defusedxml import ElementTree as DefusedET
 
@@ -518,6 +519,14 @@ def _is_test_fixture_pom(pom_path: Path) -> bool:
 _ManagedKey = tuple[str, str, tuple[str, str]]
 
 
+class _Managed(NamedTuple):
+    """What a ``<dependencyManagement>`` entry gives a dependency that leaves it open."""
+
+    version: str
+    scope: str = ""
+    system_path: str = ""
+
+
 @dataclass
 class _PomModel:
     """A POM merged with its parents, as Maven builds the model of a project.
@@ -595,11 +604,28 @@ class _PomModel:
                 versions.setdefault(key, version)
         return versions
 
+    def entry(self, key: _ManagedKey) -> _Managed | None:
+        """What the model's own entries say of an artifact to a POM that imports it as a BOM."""
+        if key not in self.managed_versions:
+            return None
+        version, managed = self.managed_versions[key], self.managed.get(key)
+        if managed is None:
+            return _Managed(version)
+        scope = _expand_properties(managed.scope, self.properties)
+        return _Managed(version, scope, managed.system_path)
+
     @cached_property
-    def imports(self) -> list[tuple[_PomData, tuple[str, str, str]]]:
-        """Each imported BOM in the order Maven takes them, with the level that imports it."""
+    def imports(self) -> list[tuple[_PomData, tuple[str, str, str], bool]]:
+        """Each imported BOM in the order Maven takes them.
+
+        With it the level that imports it, and whether a profile does.
+        """
         return [
-            (level, (key[0], key[1], _expand_properties(managed.version, self.properties)))
+            (
+                level,
+                (key[0], key[1], _expand_properties(managed.version, self.properties)),
+                managed.from_profile,
+            )
             for level, managed, key in self._managing(is_import=True)
         ]
 
@@ -608,14 +634,15 @@ class _PomModel:
         level: _PomData,
         source: str,
         record_unread: Callable[[str], None],
-        imported_version: Callable[[_ManagedKey], str | None] = lambda key: None,
+        imported: Callable[[_ManagedKey, bool], _Managed | None] = lambda key, needs_version: None,
     ) -> Iterator[tuple[_PomDep, Dependency]]:
         """Each dependency that ``level`` declares, as the project at ``source`` has it.
 
         One whose coordinate is not known is passed to ``record_unread``. A
-        version that nothing defines stays as written, and one that only an
-        imported BOM can give is asked of ``imported_version``. A BOM import
-        is no dependency.
+        version that nothing defines stays as written. What neither the
+        declaration nor an entry of the model gives is asked of ``imported``,
+        the BOMs, with whether that is the version. A BOM import is no
+        dependency.
         """
         profile_properties = self._properties(level)
         for declared in level.dependencies:
@@ -634,19 +661,23 @@ class _PomModel:
                 scope, system_path = scope or managed.scope, system_path or managed.system_path
             scope = _expand_properties(scope, props)
             origin = version = ""
+            if key in self.managed_versions:
+                version = self.managed_versions[key]
+            else:
+                needs_version = not declared.version and scope != "system"
+                entry = imported(key, needs_version) if needs_version or not scope else None
+                if entry:
+                    version, scope = entry.version, scope or entry.scope
+                    system_path = system_path or entry.system_path
             if scope == "system":
                 # A JAR on the local filesystem, never a repository artifact,
                 # and not something the scan reads wherever it lies.
-                origin = strip_url_credentials(system_path) or UNRECORDED
+                origin, version = strip_url_credentials(system_path) or UNRECORDED, ""
             elif declared.version:
                 expanded = _expand(declared.version, props)
                 if expanded is None:
                     record_unread(_UNREAD)
                 version = expanded or declared.version
-            elif key in self.managed_versions:
-                version = self.managed_versions[key]
-            else:
-                version = imported_version(key) or ""
             yield (
                 declared,
                 Dependency(

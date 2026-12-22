@@ -23,7 +23,7 @@ What licenseal reads in a Maven or Gradle build. The rules that hold for every e
 
 ## Dev dependencies
 
-Maven scopes `test`, `provided`, and `system` are dev; `compile` and `runtime` are production. The scope can come from a property or from a `<dependencyManagement>` entry of the POM or of a parent; one that a BOM or a profile manages is not read, and the dependency counts as production.
+Maven scopes `test`, `provided`, and `system` are dev; `compile` and `runtime` are production. The scope can come from a property or from the `<dependencyManagement>` entry of the POM, a parent, or an imported BOM; one that a profile manages or imports is not read, and the dependency counts as production.
 
 Gradle goes by configuration name, and a declaration under a name in neither list is skipped:
 

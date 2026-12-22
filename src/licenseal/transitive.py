@@ -87,6 +87,7 @@ from licenseal.discovery.java.gradle_lockfile import (
 from licenseal.discovery.java.pom_xml import (
     _expand_properties,  # noqa: PLC2701
     _leave_unrecorded,  # noqa: PLC2701
+    _Managed,  # noqa: PLC2701
     _ManagedKey,  # noqa: PLC2701
     _PomData,  # noqa: PLC2701
     _PomModel,  # noqa: PLC2701
@@ -1576,37 +1577,57 @@ class _PomReader:
             model = _PomModel([*model.levels, parent])
         return model
 
-    def imported_version(
+    def imported(
         self,
         model: _PomModel,
         manifest: Path,
         key: _ManagedKey,
-        depth: int = _MAX_BOM_DEPTH,
-        searched: dict[int, int] | None = None,
-    ) -> str | None:
-        """The version that the BOMs of ``model`` manage for an artifact, None when none does.
+        needs_version: bool,
+    ) -> _Managed | None:
+        """What the BOMs of ``model`` manage for an artifact, None when none does.
 
         The first BOM with an entry for it decides. A BOM is a model of its
         own: it has parents and imports, and takes no property from the POM
         that imports it. An empty version is an entry whose version is not
         known.
 
+        A BOM that cannot be read may manage the artifact. With
+        ``needs_version`` it is a gap on the POM of the tree that imports it,
+        or else on ``manifest``.
+        """
+        return self._search(model, manifest, key, needs_version, _MAX_BOM_DEPTH, {})[0]
+
+    def _search(
+        self,
+        model: _PomModel,
+        manifest: Path,
+        key: _ManagedKey,
+        needs_version: bool,
+        depth: int,
+        searched: dict[int, int],
+    ) -> tuple[_Managed | None, bool]:
+        """The entry of :meth:`imported`, and whether all that comes before it was read.
+
+        An entry gives no scope when it need not be the one that applies,
+        because something before it was not read or a profile imports its BOM:
+        a scope can take a dependency out of production.
+
         ``searched`` holds the BOMs that this lookup has been through without
         a result, each with the depth that was left below it. One is searched
         again only when more is left this time: BOMs that import one another
         several times would otherwise be read once per path between them.
-
-        A BOM that cannot be read may manage the artifact, so it is a gap on
-        the POM of the tree that imports it, or else on ``manifest``.
         """
-        if searched is None:
-            searched = {}
-        for level, coordinate in model.imports if depth else ():
+        if not depth:
+            return None, not model.imports
+        all_read = True
+        for level, coordinate, from_profile in model.imports:
             pom = self._read(*coordinate)
             if pom is None:
-                record_unread_declaration(
-                    level.path or manifest, f"an import of the BOM {':'.join(coordinate)}"
-                )
+                all_read = False
+                if needs_version:
+                    record_unread_declaration(
+                        level.path or manifest, f"an import of the BOM {':'.join(coordinate)}"
+                    )
                 continue
             if searched.get(id(pom), 0) >= depth:
                 continue
@@ -1614,12 +1635,14 @@ class _PomReader:
             if id(pom) not in self._boms:
                 self._boms[id(pom)] = self.model(pom)
             bom = self._boms[id(pom)]
-            version = bom.managed_versions.get(key)
-            if version is None:
-                version = self.imported_version(bom, manifest, key, depth - 1, searched)
-            if version is not None:
-                return version
-        return None
+            entry = bom.entry(key)
+            if entry is None:
+                entry, read = self._search(bom, manifest, key, needs_version, depth - 1, searched)
+                # What a BOM inherits comes before what it imports.
+                all_read = all_read and read and not bom.unread_parent
+            if entry is not None:
+                return entry if all_read and not from_profile else _Managed(entry.version), all_read
+        return None, all_read
 
 
 def _pom_dependencies(
@@ -1661,7 +1684,7 @@ def _pom_dependencies(
                 level,
                 source,
                 _leave_unrecorded if through_tree and level is not pom else record_unread,
-                partial(reader.imported_version, model, path),
+                partial(reader.imported, model, path),
             ):
                 if (dep.name, declared.file) in nearer:
                     continue
