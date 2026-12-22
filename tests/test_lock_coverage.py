@@ -573,6 +573,16 @@ _LOCKED_AT_1_0_0: dict[str, tuple] = {
         "paket.dependencies",
         ("1.0.0", "2.0.0"),
     ),
+    "dotnet-paket-range": (
+        lambda c: {
+            "paket.dependencies": f"source https://api.nuget.org/v3/index.json\nnuget shared {c}\n",
+            "paket.lock": (
+                "NUGET\n  remote: https://api.nuget.org/v3/index.json\n    shared (1.0.0)\n"
+            ),
+        },
+        "paket.dependencies",
+        ("~> 1.0", ">= 1.1 < 2"),
+    ),
     "java-gradle": (
         lambda c: {
             "build.gradle": f"dependencies {{\n    implementation 'org.example:shared:{c}'\n}}\n",
@@ -587,7 +597,7 @@ _NAME = {"php": "acme/shared", "java-gradle": "org.example:shared"}
 
 # Lockfiles that list packages with no direct / transitive distinction: a
 # row whose declaration it does not satisfy stays as the lockfile lists it.
-_FLAT = {"dotnet-paket": "paket.lock", "java-gradle": ""}
+_FLAT = {"dotnet-paket": "paket.lock", "dotnet-paket-range": "paket.lock", "java-gradle": ""}
 
 
 def _write_files(root: Path, files: dict[str, str]) -> None:

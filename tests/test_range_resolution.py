@@ -754,6 +754,29 @@ class TestNuGet:
 
     @pytest.mark.parametrize("mode", _MODES)
     @pytest.mark.parametrize(
+        ("requirement", "version", "estimated"),
+        [
+            # Paket takes the highest version inside a range.
+            ("~> 1.0", "1.5.0", _ESTIMATED),
+            ("~> 1.1.0", "1.1.0", _ESTIMATED),
+            (">= 1.0", "3.0.0", _ESTIMATED),
+            (">= 1.0 < 2.0", "1.5.0", _ESTIMATED),
+            ("= 1.1.0", "1.1.0", []),
+        ],
+    )
+    @respx.mock
+    def test_paket_requirement(
+        self, tmp_path: Path, mode: str, requirement: str, version: str, estimated: list[str]
+    ):
+        (tmp_path / "paket.dependencies").write_text(
+            f"source https://api.nuget.org/v3/index.json\nnuget Lib {requirement}\n",
+            encoding="utf-8",
+        )
+        self._registry()
+        assert _row(tmp_path, mode, "Lib") == (version, self._LICENSES[version], estimated)
+
+    @pytest.mark.parametrize("mode", _MODES)
+    @pytest.mark.parametrize(
         ("declared", "version", "estimated"),
         [
             ("1.5.0", "1.5.0", []),

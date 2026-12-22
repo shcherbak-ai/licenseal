@@ -515,8 +515,64 @@ _DOTNET = [
     ("1.0.0", "[1.0,x)", None),
     ("1.0.0", "[x,2.0)", None),
     ("1.0.0", "[x]", None),
-    ("1.0.0", "1.0.0-*", None),
+    # A floating label takes the prereleases it prefixes, and the release.
+    ("1.0.0-beta.2", "1.0.0-beta.*", True),
+    ("1.0.0-BETA.2", "1.0.0-Beta.*", True),
+    ("1.0.0-rc.1", "1.0.0-beta.*", False),
+    ("1.0.0", "1.0.0-beta.*", True),
+    ("1.0.1-beta.2", "1.0.0-beta.*", False),
+    ("1.0.0-rc.1", "1.0.0-*", True),
+    ("1.0-rc.1", "1.0-*", True),
+    ("1.0.1", "1.0.0-*", False),
+    ("1.5.0-rc.2", "1.*-rc.*", True),
+    ("1.5.0-beta.2", "1.*-rc.*", False),
+    ("1.5.0", "1.*-rc.*", True),
     ("one", "1.0.0", None),
+    # Paket: ``~>`` lets the last stated segment grow.
+    ("1.9.0", "~> 1.2", True),
+    ("1.1.0", "~> 1.2", False),
+    ("2.0.0", "~> 1.2", False),
+    ("1.2.9", "~> 1.2.3", True),
+    ("1.3.0", "~> 1.2.3", False),
+    ("1.9.0", "~> 1", True),
+    ("2.0.0", "~> 1", False),
+    ("1.2.3.9", "~> 1.2.3.4", True),
+    ("1.2.4", "~> 1.2.3.4", False),
+    ("1.9.0", "~>1.2", True),
+    # Comparisons, each of which has to hold.
+    ("1.0.0", ">= 1.0", True),
+    ("0.9.0", ">= 1.0", False),
+    ("1.0.0", "> 1.0", False),
+    ("1.0.0", "<= 1.0", True),
+    ("1.0.0", "< 1.0", False),
+    ("1.5.0", ">= 1.2 < 2", True),
+    ("2.0.0", ">= 1.2 < 2", False),
+    ("1.2.1", "~> 1.2 >= 1.2.3", False),
+    ("1.9.0", "~> 1.2 >= 1.2.3", True),
+    ("1.0.0", "= 1.0", True),
+    ("1.0.1", "= 1.0", False),
+    # How the package's own dependencies resolve does not change the range.
+    ("1.9.0", "!~> 1.2", True),
+    ("2.0.0", "@~> 1.2", False),
+    ("1.9.0", "@ >= 1.2", True),
+    # The prereleases it takes: the ones a bound names, or a word after it.
+    ("1.5.0-beta", ">= 1.0", False),
+    ("1.5.0-beta", ">= 1.0 prerelease", True),
+    ("1.5.0-beta.2", ">= 1.0 beta rc", True),
+    ("1.5.0-RC2", ">= 1.0 beta rc", True),
+    ("1.5.0-alpha", ">= 1.0 beta rc", False),
+    ("1.5.0-0.1", ">= 1.0 beta rc", False),
+    ("1.5.0", ">= 1.0 beta rc", True),
+    ("1.2.3-beta2", "~> 1.2.3-beta1", True),
+    ("1.3.0-beta2", "~> 1.2.3-beta1", False),
+    ("2.0.0-alpha", "~> 1.2 prerelease", False),
+    ("1.0.0", "!= 1.0", None),
+    ("1.0.0", "~> x", None),
+    ("1.0.0", "~>", None),
+    ("1.0.0", ">= 1.0 1.2", None),
+    ("1.0.0", "prerelease", None),
+    ("1.0.0", "latest", None),
+    ("1.0.0", "= 1.0 beta", None),
 ]
 
 _JAVA = [
@@ -837,6 +893,8 @@ class TestSelectVersion:
             (Ecosystem.JAVA, "", ["2.1-9", "2.1.3"], "2.1.3"),
             (Ecosystem.JAVA, "", ["2.0.0-beta1", "2.0-rc1"], "2.0-rc1"),
             (Ecosystem.DOTNET, "*", ["13.0.1", "14.0.1-beta2", "9.0.1"], "13.0.1"),
+            (Ecosystem.DOTNET, "1.0.0-*", ["1.0.0-a", "1.0.0-b", "1.0.1"], "1.0.0-b"),
+            (Ecosystem.DOTNET, "~> 1.2", ["1.2.0", "1.10.0", "2.0.0"], "1.10.0"),
             # The same rule in the ecosystems that also have a selector of their own.
             (Ecosystem.PYTHON, ">=1.0", ["2.0rc1", "1.5", "1.2"], "1.5"),
             (Ecosystem.PYTHON, "^1.2", ["2.0", "1.5", "1.6rc1", "1.2"], "1.5"),
@@ -1030,6 +1088,11 @@ class TestNugetRange:
             ("1.*", "", False, True),
             ("*", "", False, True),
             ("*-*", "", False, True),
+            ("1.0.0-beta.*", "", False, True),
+            # Paket's exact version, and its ranges, which take the highest match.
+            ("= 1.2", "1.2.0", True, False),
+            ("~> 1.2", "", False, True),
+            (">= 1.2 < 2", "", False, True),
         ],
     )
     def test_what_the_range_names(self, constraint, minimum, exact, floating):
@@ -1038,7 +1101,7 @@ class TestNugetRange:
         assert (parsed.minimum, parsed.exact, parsed.floating) == (minimum, exact, floating)
 
     @pytest.mark.parametrize(
-        "constraint", ["", "(1.0)", "(,)", "[x]", "[1.0,x]", "$(Version)", "1.0.0-*", "^1.0"]
+        "constraint", ["", "(1.0)", "(,)", "[x]", "[1.0,x]", "$(Version)", "1.0.0*", "^1.0"]
     )
     def test_not_a_range(self, constraint):
         assert parse_nuget_range(constraint) is None

@@ -740,7 +740,12 @@ def _composer_matcher(constraint: str) -> _Matcher | None:
 _NUGET_VERSION_RE = re.compile(
     r"(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?"
 )
-_NUGET_FLOATING_RE = re.compile(r"((?:\d+\.){0,3})\*(-\*)?")
+# Floats its last number, its prerelease label, or both.
+_NUGET_FLOATING_RE = re.compile(r"((?:\d+\.){0,3})(\*|\d+)(?:-([0-9A-Za-z.-]*)\*)?")
+
+# Paket's comparisons; ``=`` is read before them, as one version.
+_PAKET_OPERATOR_SPACE_RE = re.compile(r"(~>|<=|>=|<|>)\s+")
+_PAKET_COMPARISON_RE = re.compile(r"(~>|<=|>=|<|>)(.+)")
 
 # Four numeric segments, then ``(1,)`` for a release or ``(0, identifiers)``
 # for a prerelease, so that a release sorts above its own prereleases.
@@ -779,6 +784,13 @@ def _nuget_is_prerelease(version: _NugetVersion) -> bool:
     return version[4][0] == 0
 
 
+def _nuget_label(version: _NugetVersion) -> str:
+    """The prerelease label of a parsed version in lowercase; empty for a release."""
+    if not _nuget_is_prerelease(version):
+        return ""
+    return ".".join(text or str(number) for _, number, text in version[4][1])
+
+
 @dataclass(frozen=True)
 class NugetRange:
     """A parsed NuGet version range.
@@ -789,8 +801,8 @@ class NugetRange:
     normalized spelling nuget.org serves it under (``1.0.0`` for ``1.0``),
     and is empty when the range has no such bound (``(1.0,)``, ``(,2.0]``) or
     floats (``1.*``). ``exact`` tells a range that names one version from one
-    that bounds several. A ``floating`` range resolves to its highest match;
-    any other one to its lowest.
+    that bounds several. A ``floating`` range, and one Paket writes
+    (``~> 1.2``), resolves to its highest match; any other one to its lowest.
     """
 
     matches: _Matcher
@@ -808,21 +820,77 @@ def _nuget_bounded(bounds: list[tuple[str, _NugetVersion]]) -> _Matcher:
     )
 
 
+def _paket_range(spec: str) -> NugetRange | None:
+    """Parse a Paket requirement: comparisons that all hold, then the prereleases it takes.
+
+    ``~> 1.2``, ``>= 1.2 < 2``, ``>= 3 beta rc``, ``>= 3 prerelease``. A ``!``
+    or ``@`` before it chooses how the package's own dependencies resolve.
+    """
+    bounds: list[tuple[str, _NugetVersion]] = []
+    ceilings: list[tuple[int, ...]] = []
+    labels: set[str] = set()
+    for word in _PAKET_OPERATOR_SPACE_RE.sub(r"\1", spec.lstrip("!@")).split():
+        comparison = _PAKET_COMPARISON_RE.fullmatch(word)
+        if comparison is None:
+            if not bounds or not word.isalpha():
+                return None
+            labels.add(word.lower())
+            continue
+        op, text = comparison.groups()
+        parsed = _nuget_parse(text)
+        if parsed is None:
+            return None
+        bound = parsed[0]
+        if op == "~>":
+            # The last stated segment may grow, and no prerelease of the
+            # version that ends the range is inside it.
+            stated = len(re.split(r"[-+]", text, maxsplit=1)[0].split("."))
+            fixed = max(stated - 2, 0)
+            ceilings.append((*bound[:fixed], bound[fixed] + 1))
+            op = ">="
+        bounds.append((op, bound))
+    if not bounds:
+        return None
+    every = "prerelease" in labels or any(_nuget_is_prerelease(bound) for _, bound in bounds)
+
+    def matches(version: _NugetVersion) -> bool:
+        # ``beta`` takes ``beta``, ``beta2`` and ``beta.2``.
+        word = re.split(r"[^a-z]", _nuget_label(version), maxsplit=1)[0]
+        if _nuget_is_prerelease(version) and not every and word not in labels:
+            return False
+        return all(_COMPARISONS[op](version, bound) for op, bound in bounds) and all(
+            version[:4] < ceiling for ceiling in ceilings
+        )
+
+    return NugetRange(matches=matches, floating=True)
+
+
 def parse_nuget_range(constraint: str) -> NugetRange | None:
-    """Parse a NuGet range: a bare minimum, interval notation, or a floating version."""
+    """Parse a NuGet range, or a Paket requirement.
+
+    A NuGet range is a bare minimum, interval notation, or a floating
+    version; :func:`_paket_range` reads what Paket writes with an operator.
+    """
     spec = constraint.strip()
-    if spec.startswith("=="):
-        # How a lockfile entry is written here: the one-version range.
-        spec = f"[{spec[2:].strip()}]"
+    if spec.startswith("="):
+        # Paket's exact version, and how a lockfile entry is written here:
+        # the one-version range.
+        spec = f"[{spec.lstrip('=').strip()}]"
     if _has_oversized_number(spec):
         return None
     floating = _NUGET_FLOATING_RE.fullmatch(spec)
-    if floating is not None:
-        prefix = tuple(int(part) for part in floating.group(1).split(".") if part)
-        prereleases = floating.group(2) is not None
+    if floating is not None and spec.endswith("*"):
+        leading, last, label = floating.groups()
+        prefix = tuple(int(part) for part in leading.split(".") if part)
+        if last != "*":
+            prefix = (*prefix, int(last), 0, 0, 0)[:4]
         return NugetRange(
             matches=lambda v: (
-                v[: len(prefix)] == prefix and (prereleases or not _nuget_is_prerelease(v))
+                v[: len(prefix)] == prefix
+                and (
+                    not _nuget_is_prerelease(v)
+                    or (label is not None and _nuget_label(v).startswith(label.lower()))
+                )
             ),
             floating=True,
         )
@@ -830,7 +898,7 @@ def parse_nuget_range(constraint: str) -> NugetRange | None:
         # A bare version is an inclusive minimum, and the version restored.
         bare = _nuget_parse(spec)
         if bare is None:
-            return None
+            return _paket_range(spec)
         minimum, spelling = bare
         return NugetRange(matches=_nuget_bounded([(">=", minimum)]), minimum=spelling, exact=True)
     opening, closing = spec[0], spec[-1]
