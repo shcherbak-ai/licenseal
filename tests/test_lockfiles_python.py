@@ -975,6 +975,49 @@ class TestOwnPackageRequirements:
             "reloader": ("dev", 1, ("server",)),
         }
 
+    _MEMBERS = """\
+        version = 1
+        [[package]]
+        name = "app"
+        source = { editable = "app" }
+        dependencies = [{ name = "shared-lib", extra = ["all"] }]
+        [package.optional-dependencies]
+        docs = [{ name = "shared-lib", extra = ["lint"] }]
+        [[package]]
+        name = "Shared_Lib"
+        source = { editable = "lib" }
+        [package.optional-dependencies]
+        all = [{ name = "shared-lib", extra = ["test", "all"] }, { name = "runner", extra = ["x"] }]
+        test = [{ name = "pytest" }]
+        lint = [{ name = "linter" }]
+        [[package]]
+        name = "runner"
+        version = "1.0"
+        [package.optional-dependencies]
+        x = [{ name = "leaf" }]
+        [[package]]
+        name = "pytest"
+        version = "1.0"
+        dependencies = [{ name = "leaf" }]
+        [[package]]
+        name = "linter"
+        version = "1.0"
+        [[package]]
+        name = "leaf"
+        version = "1.0"
+        """
+
+    def test_uv_extra_that_another_own_package_requires(self, tmp_path):
+        """It is production when that package's own dependencies name it, whatever it is called."""
+        for name in ("app", "lib"):
+            (tmp_path / name).mkdir()
+        assert self._rows(tmp_path, self._MEMBERS, dev=["pytest"]) == {
+            "runner": ("prod", 0, ()),
+            "pytest": ("prod", 0, ()),
+            "leaf": ("prod", 1, ("pytest", "runner")),
+            "linter": ("dev", 0, ()),
+        }
+
     def test_poetry_path_package_in_the_project(self, tmp_path):
         (tmp_path / "libs" / "own").mkdir(parents=True)
         rows = self._rows(

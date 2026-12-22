@@ -328,6 +328,27 @@ def _own_roots(
     return prod, in_dev - prod
 
 
+def _behind_extras(required: list[_Entry], extras: dict[tuple[str, str], list[_Entry]]) -> set[str]:
+    """The names behind the extras that ``required`` asks for, and those that these ask for.
+
+    ``required`` is what the project's own packages require in production,
+    and ``extras`` what each of their extras does, by the package and its own
+    name. An extra that one package requires of another (``app[test]``) is
+    production, whatever it is called.
+    """
+    names: set[str] = set()
+    seen: set[tuple[str, str]] = set()
+    pending = [*required]
+    while pending:
+        package, asked = pending.pop()
+        for key in {(package, extra) for extra in asked} - seen:
+            seen.add(key)
+            entries = extras.get(key, [])
+            names.update(name for name, _ in entries)
+            pending += entries
+    return names
+
+
 def _first_hash(path: Path, pkg: dict[str, Any]) -> str:
     """The hash uv.lock records for a package's one artifact, ``""`` when it records none."""
     sdist = typed_field(path, pkg, "sdist", dict, _PACKAGE_ENTRY) or {}
@@ -418,6 +439,8 @@ def parse_uv_lock(
     manifest_groups = _entries_by_key(path, manifest, "dependency-groups")
     own_lists = cache(partial(_own_lists, path, scan_root))
     own_roots = [_own_roots([], {}, manifest_groups, own_lists(".") if manifest_groups else {})]
+    own_required: list[_Entry] = []
+    behind_own: dict[tuple[str, str], list[_Entry]] = {}  # (package, extra) → entries
     requested += [
         (child, extra)
         for entries in manifest_groups.values()
@@ -445,6 +468,10 @@ def parse_uv_lock(
             place = next((source[key] for key in _OWN_PLACES if key in source), None)
             declared = own_lists(place) if isinstance(place, str) else {}
             own_roots.append(_own_roots(entries, own_extras, own_groups, declared))
+            own_required += entries
+            own_name = _canon_name(typed_field(path, pkg, "name", str, _PACKAGE_ENTRY) or "")
+            for extra, extra_entries in own_extras.items():
+                behind_own.setdefault((own_name, extra), []).extend(extra_entries)
             for group_entries in (*own_extras.values(), *own_groups.values()):
                 entries += group_entries
             requested += [(child, extra) for child, extras in entries for extra in extras]
@@ -486,6 +513,7 @@ def parse_uv_lock(
     for own_prod, own_dev in own_roots:
         prod_root_names |= own_prod
         dev_root_names |= own_dev
+    prod_root_names |= _behind_extras(own_required, behind_own)
     group_by_name, ancestors_by_name = _attribute(edges, name_case, prod_root_names, dev_root_names)
 
     out: list[Dependency] = []

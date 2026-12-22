@@ -2088,6 +2088,158 @@ class TestOwnExtras:
         assert gaps == []
 
 
+class TestExtrasOfAnotherProject:
+    """What a project of the tree requires of an extra of another one is production."""
+
+    _LIB = """\
+        [project]
+        name = "Shared_Lib"
+        [project.optional-dependencies]
+        test = ["pytest"]
+        docs = ["sitegen"]
+        """
+
+    def _scan_with(self, tmp_path, app, **others):
+        return _scan(
+            tmp_path,
+            {
+                "lib/pyproject.toml": self._LIB,
+                "app/pyproject.toml": f'[project]\nname = "app"\n{app}\n',
+                **{f"{name}/pyproject.toml": content for name, content in others.items()},
+            },
+        )
+
+    @pytest.mark.parametrize(
+        "app",
+        [
+            'dependencies = ["shared-lib[test]"]',
+            "dependencies = [\"shared-lib[TEST]>=1; python_version > '3'\"]",
+            'dependencies = ["shared-lib[test]"]\n[tool.uv.sources]\n'
+            "shared-lib = { workspace = true }",
+            'dependencies = ["shared-lib[test]"]\n[tool.uv.sources]\n'
+            'shared-lib = { path = "../lib", editable = true }',
+            'dependencies = ["app[all]"]\n[project.optional-dependencies]\n'
+            'all = ["shared-lib[test]"]',
+            '[tool.poetry.dependencies]\nshared-lib = { path = "../lib", extras = ["test"] }',
+            '[tool.poetry.dependencies]\nshared-lib = { version = "^1", extras = ["test"] }',
+            "[tool.poetry.dependencies]\nshared-lib = [\n"
+            '    { path = "../lib", extras = ["test"], markers = "os_name == \'nt\'" },\n'
+            '    { path = "../lib", markers = "os_name != \'nt\'" },\n]',
+        ],
+    )
+    def test_required_in_production(self, tmp_path, app):
+        rows, gaps = self._scan_with(tmp_path, app)
+        assert rows == [("pytest", "", "prod"), ("sitegen", "", "dev")]
+        assert gaps == []
+
+    @pytest.mark.parametrize(
+        "app",
+        [
+            'dependencies = ["shared-lib"]',
+            '[project.optional-dependencies]\nall = ["shared-lib[test]"]',
+            '[dependency-groups]\ndev = ["shared-lib[test]"]\nbench = ["shared-lib[test]"]',
+            "[tool.poetry.group.dev.dependencies]\n"
+            'shared-lib = { path = "../lib", extras = ["test"] }',
+        ],
+    )
+    def test_not_required_in_production(self, tmp_path, app):
+        rows, gaps = self._scan_with(tmp_path, app)
+        assert rows == [("pytest", "", "dev"), ("sitegen", "", "dev")]
+        assert gaps == []
+
+    @pytest.mark.parametrize(
+        ("app", "origin"),
+        [
+            (
+                'dependencies = ["shared-lib[test] @ git+https://example.org/lib"]',
+                "example.org/lib",
+            ),
+            (
+                'dependencies = ["shared-lib[test]"]\n[tool.uv.sources]\n'
+                'shared-lib = { git = "https://example.org/lib" }',
+                "example.org/lib",
+            ),
+            (
+                'dependencies = ["shared-lib[test]"]\n[tool.uv.sources]\n'
+                'shared-lib = { index = "mirror" }',
+                "",
+            ),
+        ],
+    )
+    def test_package_from_elsewhere_is_not_the_one_in_the_tree(self, tmp_path, app, origin):
+        rows, gaps = self._scan_with(tmp_path, app)
+        assert rows == [
+            ("pytest", "", "dev"),
+            ("shared-lib", origin and f"git+https://{origin}", "prod"),
+            ("sitegen", "", "dev"),
+        ]
+        assert gaps == []
+
+    def test_extra_that_requires_one_of_a_third_project(self, tmp_path):
+        rows, gaps = self._scan_with(
+            tmp_path,
+            'dependencies = ["middle[full]"]',
+            middle="""\
+                [project]
+                name = "middle"
+                [project.optional-dependencies]
+                full = ["middle[dev]", "alpha"]
+                dev = ["shared-lib[test]", "beta"]
+                """,
+            # Another project of the name, which has no such extra.
+            other='[project]\nname = "shared-lib"\n',
+        )
+        assert rows == [
+            ("alpha", "", "prod"),
+            ("beta", "", "prod"),
+            ("pytest", "", "prod"),
+            ("sitegen", "", "dev"),
+        ]
+        assert gaps == []
+
+    @pytest.mark.parametrize(
+        ("extra", "gaps"),
+        [
+            ("dev", [_unread("a development extra of another project")]),
+            # What it holds is production, wherever it is declared.
+            ("fast", []),
+        ],
+    )
+    def test_extra_that_no_pyproject_declares(self, tmp_path, extra, gaps):
+        _write_tree(
+            tmp_path,
+            {
+                "lib/setup.py": "from setuptools import setup\n"
+                "setup(extras_require={'dev': ['alpha'], 'fast': ['beta']})\n"
+            },
+        )
+        rows, found = self._scan_with(tmp_path, f'dependencies = ["shared-lib[{extra}]"]')
+        assert rows == [
+            ("alpha", "", "dev"),
+            ("beta", "", "prod"),
+            ("pytest", "", "dev"),
+            ("sitegen", "", "dev"),
+        ]
+        assert found == gaps
+
+    def test_extra_of_a_poetry_project(self, tmp_path):
+        """Its requirements are in the table of the dependencies, which is production."""
+        rows, gaps = self._scan_with(
+            tmp_path,
+            'dependencies = ["tool[test]"]',
+            tool="""\
+                [tool.poetry]
+                name = "tool"
+                [tool.poetry.dependencies]
+                alpha = { version = "^1", optional = true }
+                [tool.poetry.extras]
+                test = ["alpha"]
+                """,
+        )
+        assert rows == [("alpha", "^1", "prod"), ("pytest", "", "dev"), ("sitegen", "", "dev")]
+        assert gaps == []
+
+
 class TestPoetryEntryForADeclaredDependency:
     """Poetry 2 reads its own tables as more about what the standard ones declare."""
 
@@ -2490,6 +2642,18 @@ class TestListReferredToManyTimes:
                     + "".join(f'{e} = ["app[big]", "app[e1]"]\n' for e in _REFERENCES)
                 },
                 id="own extra",
+            ),
+            pytest.param(
+                {
+                    "pyproject.toml": '[project]\nname = "app"\ndependencies = [\n'
+                    + "".join(f'"lib[{e}]",\n' for e in _REFERENCES)
+                    + "]\n",
+                    "lib/pyproject.toml": '[project]\nname = "lib"\n'
+                    "[tool.setuptools.dynamic.optional-dependencies]\n"
+                    + "".join(f'{e} = {{ file = "big.in" }}\n' for e in _REFERENCES),
+                    "lib/big.in": _MANY_LINES,
+                },
+                id="extras of another project",
             ),
             pytest.param(
                 {

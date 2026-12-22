@@ -6651,6 +6651,47 @@ class TestTransitiveFlag:
         assert colorama_dep["direct_ancestors"] == ["click"]
 
     @respx.mock
+    @pytest.mark.parametrize("dev", ["--dev", "--no-dev"])
+    @pytest.mark.parametrize("locked", [True, False])
+    def test_extra_that_another_workspace_member_requires(self, tmp_path, locked, dev):
+        # ``app`` ships what the ``test`` extra of ``lib`` requires.
+        tree = {
+            "pyproject.toml": '[tool.uv.workspace]\nmembers = ["lib", "app"]\n',
+            "lib/pyproject.toml": '[project]\nname = "lib"\n'
+            '[project.optional-dependencies]\ntest = ["gpl-lib==1.0.0"]\n',
+            "app/pyproject.toml": '[project]\nname = "app"\ndependencies = ["lib[test]"]\n'
+            "[tool.uv.sources]\nlib = { workspace = true }\n",
+        }
+        if locked:
+            tree["uv.lock"] = """\
+version = 1
+[[package]]
+name = "app"
+source = { editable = "app" }
+dependencies = [{ name = "lib", extra = ["test"] }]
+[[package]]
+name = "lib"
+source = { editable = "lib" }
+[package.optional-dependencies]
+test = [{ name = "gpl-lib" }]
+[[package]]
+name = "gpl-lib"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+"""
+        for name, content in tree.items():
+            (tmp_path / name).parent.mkdir(exist_ok=True)
+            (tmp_path / name).write_text(content, encoding="utf-8")
+        _mock_pypi("gpl-lib", "GPL-3.0-only")
+        options = [dev, "--no-require-lockfile", "-f", "json"]
+        result = CliRunner().invoke(main, ["check", "--path", str(tmp_path), *options])
+        assert result.exit_code == 1
+        rows = json.loads(result.output[result.output.index("{") :])["dependencies"]
+        assert [(row["name"], row["group"], row["verdict"]) for row in rows] == [
+            ("gpl-lib", "prod", "incompatible")
+        ]
+
+    @respx.mock
     def test_yarn_classic_optional_only_package_is_scanned(self, tmp_path):
         # A copyleft package reachable only through an `optionalDependencies:`
         # block in a Yarn Classic lockfile is part of the scan: in an MIT
