@@ -55,6 +55,12 @@ _EXTERNAL_LICENSE_REF_RE = re.compile(
     r"DocumentRef-[A-Za-z0-9.-]+:LicenseRef-[A-Za-z0-9.-]+", re.IGNORECASE
 )
 
+# What the IDs that licenseal recognises by their prefix begin with. One alone,
+# a value left half written, names no license.
+_ID_PREFIXES = frozenset(
+    prefix.lower() for prefix in (*_SOURCE_AVAILABLE_PROJECT_PREFIXES, "LicenseRef-")
+)
+
 
 @dataclass
 class FlaggedEntry:
@@ -229,7 +235,10 @@ def _normalize_reviewed_license(raw_license: str, label: str) -> str:
             f"Invalid reviewed license {strip_url_credentials(raw_license)!r}. "
             "Use a valid SPDX ID or SPDX expression."
         )
-    operand = _operand_that_is_no_license(normalized)
+    # Looked for in the value as written: a normalized ``LicenseRef-`` is ``Proprietary``.
+    words = raw_license.replace("(", " ").replace(")", " ").split()
+    prefix_alone = next((w for w in words if w.rstrip("+").lower() in _ID_PREFIXES), "")
+    operand = prefix_alone or _operand_that_is_no_license(normalized)
     if operand:
         raise click.ClickException(
             f"Invalid {REVIEW_FILE_NAME}: the license of the review entry for "

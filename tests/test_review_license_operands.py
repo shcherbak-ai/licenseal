@@ -83,6 +83,12 @@ class TestOperandThatIsNotALicense:
             # A license family, without the version the reviewer has to confirm.
             ("GPL", "GPL"),
             ("GNU Lesser General Public License", "LGPL"),
+            # The prefix of an ID, without the rest.
+            *((prefix, prefix) for prefix in _SOURCE_AVAILABLE_PROJECT_PREFIXES),
+            ("BUSL-+", "BUSL-+"),
+            ("MIT OR (Apache-2.0 AND PolyForm-)", "PolyForm-"),
+            ("LicenseRef-", "LicenseRef-"),
+            ("MIT OR LICENSEREF-", "LICENSEREF-"),
             # A ``DocumentRef-`` qualifies a ``LicenseRef-``, and nothing else.
             ("DocumentRef-vendor-sbom:MTI", "DocumentRef-vendor-sbom:MTI"),
             ("DocumentRef-vendor-sbom:MIT", "DocumentRef-vendor-sbom:MIT"),
