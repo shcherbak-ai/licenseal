@@ -32,6 +32,7 @@ src/licenseal/
   discovery/
     __init__.py               `discover_all_dependencies`; `detect_project_license` for the manifests of the scanned directory
     _origin.py                Origin strings for git, URL, and path dependencies (`git_origin`, `url_origin`, `path_origin`); `is_own_by_name`
+    _paths.py                 `static_path`: a path that a Gemfile or a mix.exs computes from the place of its own file
     _read.py                  Every manifest and lockfile read and parse; records analysis gaps; `rejected_path_reference`
     _tokens.py                Tokens and paired brackets of the manifests that are program code (`Code`), and what their scanners share (`Scanner`)
     _walk.py                  `walk_project_files`, the shared directory walk and its skip rules; `is_walked_directory`

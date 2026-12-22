@@ -128,7 +128,7 @@ class TestDiscoverGemfileDependencies:
             'gem "by-name"\n'
             'gem "by-path", path: "components/by-path"\n'
             'gem "forked", git: "https://git.example.org/team/forked.git"\n'
-            'gem "somewhere", path: File.join(__dir__, "components", "somewhere")\n'
+            'gem "somewhere", path: File.join(ROOT, "components", "somewhere")\n'
             'gem "elsewhere", path: File.join(ROOT, "elsewhere")\n'
         )
         deps, filtered = discover_gemfile_dependencies(
@@ -730,7 +730,16 @@ class TestGemspecSpellings:
         assert _gemspec(tmp_path, f"s.{call}") == ({"gem-a": (expected, "prod")}, set())
 
     @pytest.mark.parametrize(
-        "requirement", ["Acme::RACK", '"~> #{Acme::RACK}"', '["~> 1.0", LIMIT].compact', '"a" "b"']
+        "requirement",
+        [
+            "Acme::RACK",
+            '"~> #{Acme::RACK}"',
+            '["~> 1.0", LIMIT].compact',
+            '"a" "b"',
+            'File.read("RACK_VERSION").strip',
+            'File.read(File.expand_path("../VERSION", __FILE__))',
+            'ENV["RACK"] || "~> 1.0"',
+        ],
     )
     def test_requirement_that_is_not_a_literal(self, tmp_path, requirement):
         rows, gaps = _gemspec(tmp_path, f's.add_dependency "gem-a", {requirement}, "< 9"')
@@ -891,6 +900,7 @@ class TestGemfileSpellings:
             ('gem("gem-a", "~> 1.0")', ("~> 1.0", "prod", "")),
             ('gem("gem-a")', ("", "prod", "")),
             ('gem ("gem-a"), "~> 1.0"', ("~> 1.0", "prod", "")),
+            ('gem ("gem-a") if RUBY_VERSION > "3"', ("", "prod", "")),
             ('gem(\n  "gem-a",\n  "~> 1.0",\n)', ("~> 1.0", "prod", "")),
             ('gem "gem-a", ["~> 1.0", ">= 1.2"]', ("~> 1.0, >= 1.2", "prod", "")),
             ('gem %q<gem-a>.freeze, "~> 1.0"', ("~> 1.0", "prod", "")),
@@ -904,6 +914,16 @@ class TestGemfileSpellings:
             ('gem "gem-a", "path": "../x"', ("", "prod", "../x")),
             ('gem "gem-a", gitlab: "team/x"', ("", "prod", "git+https://gitlab.com/team/x.git")),
             ('gem "gem-a", source: "https://gems.example.org"', ("", "prod", "")),
+            ('source "https://gems.example.org" do\n  gem "gem-a"\nend', ("", "prod", "")),
+            ('gem "gem-a", platforms: %i[mri windows], require: ["a", "b"]', ("", "prod", "")),
+            ('platforms :mri do\n  gem "gem-a"\nend', ("", "prod", "")),
+            ('gem "gem-a", install_if: -> { RUBY_PLATFORM =~ /x/ }', ("", "prod", "")),
+            ('install_if -> { RUBY_PLATFORM =~ /x/ } do\n  gem "gem-a"\nend', ("", "prod", "")),
+            # The commit is not known, and the repository is.
+            (
+                'gem "gem-a", github: "team/x", branch: ENV["BRANCH"]',
+                ("", "prod", "git+https://github.com/team/x.git"),
+            ),
         ],
     )
     def test_gem_call(self, tmp_path, line, expected):
@@ -917,6 +937,9 @@ class TestGemfileSpellings:
             ('ENV["RAILS"]', ("", "prod", "")),
             ('ENV.fetch("RAILS", "~> 7.0")', ("", "prod", "")),
             ('ENV["RAILS"] || "~> 7.0", "< 9"', ("< 9", "prod", "")),
+            ('File.read("RAILS_VERSION").strip', ("", "prod", "")),
+            ('File.read(File.expand_path("../V", __FILE__)).chomp', ("", "prod", "")),
+            ('RUBY_VERSION > "3" ? "7.0" : ENV["RAILS"]', ("", "prod", UNRECORDED)),
             # These can hold a source.
             ("version", ("", "prod", UNRECORDED)),
             ("**options", ("", "prod", UNRECORDED)),
@@ -945,6 +968,10 @@ class TestGemfileSpellings:
                 '%w[a-gem b-gem].each do |name|\n  gem name, "~> 1.0"\nend',
                 "a `gem` call whose name is not a string literal",
             ),
+            (
+                "%w[a-gem b-gem].each { |name| gem name }",
+                "a `gem` call whose name is not a string literal",
+            ),
             ('eval_gemfile "shared.gemfile"', "a call of `eval_gemfile`"),
             ('eval_gemfile("shared.gemfile") if ENV["X"]', "a call of `eval_gemfile`"),
             ('instance_eval File.read("Gemfile.local")', "a call of `instance_eval`"),
@@ -952,6 +979,10 @@ class TestGemfileSpellings:
             ('path "engines"', "a `path` source without a block"),
             ('gemspec path: "../other"', "a `gemspec` call for a directory that is not scanned"),
             ("gemspec path: DIR", "a `gemspec` call for a directory that is not scanned"),
+            (
+                'gemspec path: File.expand_path("../other", __dir__)',
+                "a `gemspec` call for a directory that is not scanned",
+            ),
         ],
     )
     def test_construct_that_is_not_read(self, tmp_path, text, what):
@@ -966,6 +997,10 @@ class TestGemfileSpellings:
             """\
             gemspec
             gemspec path: "engines", name: "engine"
+            gemspec path: File.expand_path("engines", __dir__)
+            ruby file: ".ruby-version"
+            ruby File.read(".ruby-version").strip, engine: "jruby"
+            source ENV["GEM_SERVER"] || "https://gems.example.org"
             path = File.expand_path("..", __dir__)
             group = :test
             Bundler.gem "no"
@@ -986,6 +1021,177 @@ class TestGemfileSpellings:
         rows, gaps = _gemfile(tmp_path, text)
         assert rows == {}
         assert gaps <= {_gap(UNPAIRED), _gap("a `gem` call whose name is not a string literal")}
+
+
+class TestGemfileComputedPath:
+    """A path that depends on nothing but where the Gemfile is."""
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            '"../%s"',
+            'File.expand_path("../%s", __dir__)',
+            "File.expand_path('../../%s', __FILE__)",
+            'File.expand_path("%s", File.expand_path("..", __dir__))',
+            'File.expand_path(File.join(__dir__, "..", "%s"))',
+            'File.expand_path("../%s", File.dirname(__FILE__))',
+            'File.expand_path(__FILE__ + "/../../%s")',
+            'File.join(__dir__, "../", "/%s")',
+            'File.join([__dir__, "..", "%s"])',
+            'File.join(File.dirname(__FILE__), "..", "%s")',
+            'File.join(File.dirname(__dir__), "%s")',
+            'File.join(File.dirname(File.dirname(__FILE__)), "%s")',
+            'File.join("..", "%s")',
+            '"#{__dir__}/../%s"',
+            '"#{File.dirname(__FILE__)}/../%s"',
+            """"#{File.expand_path('..', __dir__)}/%s\"""",
+            '__dir__ + "/../%s"',
+            '(__dir__ + "/..") + "/%s"',
+            'Pathname.new(__dir__).join("..", "%s")',
+            'Pathname(__dir__) + ".." + "%s"',
+            'Pathname(__dir__).parent / "%s"',
+            'Pathname.new(__FILE__).dirname.join("../%s").to_s.freeze',
+            'Pathname.new("../%s").expand_path(__dir__).to_s',
+            '"#{Pathname.new(__dir__)}/../%s"',
+        ],
+    )
+    def test_path_from_the_place_of_the_file(self, tmp_path, path):
+        web = tmp_path / "web"
+        (tmp_path / "libs" / "own").mkdir(parents=True)
+        text = f'gem "own", path: {path % "libs/own"}\ngem "other", path: {path % "gone"}\n'
+        _write(web / "Gemfile", f"{text}path {path % 'libs/own'} do\n  gem 'too'\nend\n")
+        with collect_read_diagnostics() as diagnostics:
+            deps, _ = discover_gemfile_dependencies(tmp_path)
+        assert [(d.name, d.origin) for d in deps] == [("other", "../gone")]
+        assert diagnostics == []
+
+    @pytest.mark.parametrize(
+        ("path", "origin"),
+        [
+            ("__dir__", None),
+            ("File.dirname(__dir__)", ".."),
+            ("File.dirname(File.dirname(File.dirname(__FILE__)))", "../.."),
+            ("__FILE__", "Gemfile"),
+            # From no directory, so it is reported as it is written.
+            ('File.expand_path("/opt/x", __dir__)', "/opt/x"),
+            ('File.expand_path("~/x", __dir__)', "~/x"),
+            ('File.expand_path("x", "/opt")', "/opt/x"),
+            ("File.expand_path('C:\\x', __dir__)", "C:\\x"),
+        ],
+    )
+    def test_other_places(self, tmp_path, path, origin):
+        rows, gaps = _gemfile(tmp_path, f'gem "gem-a", path: {path}\n')
+        assert rows == ({"gem-a": ("", "prod", origin)} if origin else {})
+        assert gaps == set()
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            'ENV["X"]',
+            'File.join(ENV["HOME"], "x")',
+            'File.join(__dir__, ENV.fetch("X", "x"))',
+            '"#{ENV["HOME"]}/x"',
+            '"#{__dir__}/#{name}"',
+            '"#{__dir__}x"',
+            '"#{__dir__}/x\\n"',
+            "path",
+            "Acme::ROOT",
+            'File.join(ROOT, "x")',
+            'File.expand_path("x", ROOT)',
+            'ROOT + "/x"',
+            '__dir__ + "/x" + name',
+            'Pathname(ROOT).join("x")',
+            'Acme.root.join("x")',
+            # The working directory is not the place of the file.
+            'File.expand_path("x")',
+            'File.expand_path("x", "libs")',
+            "Dir.pwd",
+            'Pathname.pwd.join("x")',
+            # These name another directory than the text shows.
+            '__dir__ + "x"',
+            'Pathname(__dir__) + "/x"',
+            'Pathname(__dir__).join("x", "/y")',
+            'Pathname("x") + __dir__',
+            'File.dirname(__dir__ + "/x/..")',
+            'File.dirname("x/y")',
+            'File.join("x", __dir__)',
+            '"x" + __dir__',
+            # Functions that are not known, and calls that are not whole.
+            'File.realpath("x", __dir__)',
+            "__dir__.sub(/x/, '')",
+            "File",
+            "File.join",
+            "File.join()",
+            'File::join(__dir__, "x")',
+            "(__dir__ -)",
+            '__dir__ - "x"',
+            "x ? __dir__ : y",
+            # Longer than any path is.
+            f'"{"x" * 2_000}"',
+            "__dir__ " + "+ '/x' " * 200,
+            "(" * 5_000 + "__dir__" + ")" * 5_000,
+        ],
+    )
+    def test_path_that_is_not_read(self, tmp_path, path):
+        rows, gaps = _gemfile(tmp_path, f'gem "gem-a", path: {path}\n')
+        assert rows == {"gem-a": ("", "prod", UNRECORDED)}
+        assert gaps == {_gap("a `path` source that is not a literal")}
+
+    @pytest.mark.parametrize("kind", ["git", "github", "path"])
+    def test_source_block_that_is_not_read(self, tmp_path, kind):
+        rows, gaps = _gemfile(tmp_path, f'{kind} ENV["X"] do\n  gem "gem-a"\nend\n')
+        assert rows == {"gem-a": ("", "prod", UNRECORDED)}
+        assert gaps == {_gap(f"a `{kind}` source that is not a literal")}
+
+
+class TestVersionByCondition:
+    """Which arm of ``condition ? one : other`` applies is known only when the code runs."""
+
+    @pytest.mark.parametrize(
+        "requirement",
+        [
+            'RUBY_VERSION >= "3.0" ? "~> 2.0" : "~> 1.0"',
+            '(RUBY_VERSION >= "3.0" ? "~> 2.0" : "~> 1.0")',
+            'ENV["X"] ? ["~> 2.0"] : ["~> 1.0"]',
+        ],
+    )
+    def test_both_versions_are_rows(self, tmp_path, requirement):
+        _write(tmp_path / "Gemfile", f'gem "gem-a", ">= 1", {requirement}, "< 9", group: :test\n')
+        _write(tmp_path / "x.gemspec", f's.add_dependency "gem-b", {requirement}\n')
+        with collect_read_diagnostics() as diagnostics:
+            gems, _ = discover_gemfile_dependencies(tmp_path)
+            required, _ = discover_gemspec_dependencies(tmp_path)
+        assert [(d.name, d.version_constraint, d.group.value) for d in gems] == [
+            ("gem-a", ">= 1, ~> 2.0, < 9", "dev"),
+            ("gem-a", ">= 1, ~> 1.0, < 9", "dev"),
+        ]
+        assert [d.version_constraint for d in required] == ["~> 2.0", "~> 1.0"]
+        assert diagnostics == []
+
+    @pytest.mark.parametrize(
+        ("requirement", "read"),
+        [
+            ('x ? "1" : nil', [""]),
+            ('x ? "1" : y ? "2" : "3"', [""]),
+            ('x ? "1" : "2", y ? "3" : "4"', ["1", "2"]),
+            ('x ? "1"', [""]),
+        ],
+    )
+    def test_requirement_that_is_not_read(self, tmp_path, requirement, read):
+        _write(tmp_path / "x.gemspec", f's.add_dependency "gem-a", {requirement}\n')
+        with collect_read_diagnostics() as diagnostics:
+            deps, _ = discover_gemspec_dependencies(tmp_path)
+        assert [d.version_constraint for d in deps] == read
+        assert [d.reason for d in diagnostics] == [
+            _gap("a version requirement that is not a string literal")
+        ]
+
+    def test_own_gem_is_counted_once(self, tmp_path):
+        _write(tmp_path / "x.gemspec", 's.add_dependency "gem-a", x ? "1" : "2"\n')
+        assert discover_gemspec_dependencies(tmp_path, workspace_names=frozenset({"gem-a"})) == (
+            [],
+            1,
+        )
 
 
 class TestGemfileGitSource:

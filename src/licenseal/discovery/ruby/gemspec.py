@@ -25,11 +25,12 @@ from __future__ import annotations
 from pathlib import Path
 
 from licenseal.discovery._read import decode_text, record_unread_declaration
-from licenseal.discovery._tokens import UNENDED, Code
+from licenseal.discovery._tokens import UNENDED, Code, Range
 from licenseal.discovery._walk import walk_project_files_matching
 from licenseal.discovery.ruby._code import (
     assigned_value,
     read_call,
+    read_requirements,
     read_ruby,
     read_string,
     read_strings,
@@ -70,28 +71,27 @@ def _extract_name_from_text(text: str) -> str:
 
 
 def _read_dependency(
-    code: Code, method: str, arguments: list[tuple[int, int]], source: str
-) -> tuple[Dependency | None, str]:
-    """The dependency one call adds, and what of it could not be read."""
+    code: Code, method: str, arguments: list[Range], source: str
+) -> tuple[list[Dependency], str]:
+    """The dependency one call adds, and what of it could not be read.
+
+    It is there twice when its version is one of two, by a condition.
+    """
     name = read_string(code, *arguments[0]) if arguments else ""
     if not name:
-        return None, "a dependency whose name is not a string literal"
-    constraints: list[str] = []
-    unread = ""
-    for argument in arguments[1:]:
-        strings = read_strings(code, *argument)
-        if strings is None:
-            unread = "a version requirement that is not a string literal"
-        else:
-            constraints.extend(strings)
-    dependency = Dependency(
-        name=name,
-        version_constraint=", ".join(constraints),
-        ecosystem=Ecosystem.RUBY,
-        group=_DEPENDENCY_CALLS[method],
-        source=source,
-    )
-    return dependency, unread
+        return [], "a dependency whose name is not a string literal"
+    requirements, unread = read_requirements(code, arguments[1:])
+    dependencies = [
+        Dependency(
+            name=name,
+            version_constraint=", ".join(constraints),
+            ecosystem=Ecosystem.RUBY,
+            group=_DEPENDENCY_CALLS[method],
+            source=source,
+        )
+        for constraints in requirements
+    ]
+    return dependencies, "a version requirement that is not a string literal" if unread else ""
 
 
 def _parse_gemspec_text(
@@ -115,11 +115,11 @@ def _parse_gemspec_text(
             at += 1
             continue
         call = read_call(code, at)
-        dependency, missing = _read_dependency(code, method, call.positional, source)
-        if dependency is not None and dependency.identity in workspace_names:
+        dependencies, missing = _read_dependency(code, method, call.positional, source)
+        if dependencies and dependencies[0].identity in workspace_names:
             filtered += 1
         else:
-            out.extend([dependency] if dependency else [])
+            out.extend(dependencies)
             unread.extend([missing] if missing else [])
         at = call.end
     return out, filtered, unread

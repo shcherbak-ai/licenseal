@@ -11,7 +11,8 @@ A gem declared from a git repository or a path is emitted with an ``origin``
 rather than skipped: an inline ``git:`` / ``github:`` / ``path:`` option, in
 the keyword (``git: "…"``) or the hash-rocket (``:git => "…"``) spelling, an
 option that a ``git_source`` of the Gemfile defines, or an enclosing
-``git "…" do`` / ``github "…" do`` / ``path "…" do`` block. Such
+``git "…" do`` / ``github "…" do`` / ``path "…" do`` block. A path
+can be computed from the place of the Gemfile (``_paths.py``). Such
 a gem is not a rubygems.org gem and is never looked up there, but emitting it
 keeps its group and direct-ness — so a git-sourced dev tool is still
 attributed DEV and dropped under ``--no-dev`` instead of leaking in as a PROD
@@ -46,10 +47,18 @@ from licenseal.discovery._origin import (
     is_own_by_name,
     path_origin,
 )
+from licenseal.discovery._paths import static_path
 from licenseal.discovery._read import decode_text, record_unread_declaration
 from licenseal.discovery._tokens import LONGEST_NAMED_VALUE, UNENDED, UNPAIRED, Kind, Range
 from licenseal.discovery._walk import walk_project_files
-from licenseal.discovery.ruby._code import Call, read_call, read_ruby, read_string, read_strings
+from licenseal.discovery.ruby._code import (
+    Call,
+    read_call,
+    read_requirements,
+    read_ruby,
+    read_string,
+    read_strings,
+)
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Key of a gem name in the name sets and graphs below. Gem names are compared
@@ -85,6 +94,15 @@ _OTHER_OPTIONS = frozenset(
         "install_if",
         "force_ruby_platform",
         "type",
+    }
+)
+
+# The names in an argument that takes a version from the environment or a file:
+# ``ENV["RAILS"] || "~> 7.0"``, ``File.read("VERSION").strip``.
+_VERSION_NAMES = frozenset(
+    {
+        *("ENV", "fetch", "File", "read", "strip", "chomp", "to_s"),
+        *("expand_path", "join", "dirname", "__dir__", "__FILE__"),
     }
 )
 
@@ -188,12 +206,15 @@ class _GemfileReader:
         return (
             code.kind(at) is Kind.NAME
             and code.text(at) in _CALLS
-            and code.text(at - 1) not in (".", "&.", "def", "|")
+            and code.text(at - 1) not in (".", "&.", "def")
             and (code.kind(at + 1) is not Kind.OPERATOR or code.text(at + 1) in ("*", "**"))
         )
 
     def _string(self, value: Range | None) -> str:
         return read_string(self.code, *value) if value else ""
+
+    def _path(self, value: Range | None) -> str:
+        return static_path(self.code, *value, read_ruby) if value else ""
 
     def _groups(self, values: list[Range]) -> list[str]:
         """The group names in ``values``, with an empty one for a name that can't be read."""
@@ -207,18 +228,13 @@ class _GemfileReader:
         if not name:
             self.unread.append("a `gem` call whose name is not a string literal")
             return
-        constraints: list[str] = []
-        # Whether the call has an argument that can hold a source option.
-        may_hold_source = call.unread_options
-        for argument in call.positional[1:]:
-            strings = read_strings(self.code, *argument)
-            if strings is None:
-                self.unread.append("a `gem` call with an argument that is not a literal")
-                may_hold_source = may_hold_source or not self._is_version(argument)
-            else:
-                constraints.extend(strings)
-        if call.unread_options:
+        requirements, unread = read_requirements(self.code, call.positional[1:])
+        if unread or call.unread_options:
             self.unread.append("a `gem` call with an argument that is not a literal")
+        # Whether the call has an argument that can hold a source option.
+        may_hold_source = call.unread_options or not all(
+            self.code.is_text(*argument, _VERSION_NAMES) for argument in unread
+        )
 
         # Bundler adds the gem to every enclosing ``group`` block plus its
         # own per-line groups, so the whole list decides. Where a block ends
@@ -241,7 +257,7 @@ class _GemfileReader:
         if origin is None:
             self.own.append(name)
             return
-        self.deps.append(
+        self.deps += [
             Dependency(
                 name=name,
                 version_constraint=", ".join(constraints),
@@ -250,21 +266,8 @@ class _GemfileReader:
                 source=self.source,
                 origin=origin,
             )
-        )
-
-    def _is_version(self, argument: Range) -> bool:
-        """Whether an argument can only be a version, and not a hash of options.
-
-        True for a string with code in it and for one that comes from the
-        environment (``ENV["RAILS"] || "~> 7.0"``).
-        """
-        tokens = self.code.tokens[slice(*argument)]
-        return all(
-            token.text in ("ENV", "fetch")
-            if token.kind is Kind.NAME
-            else token.kind is not Kind.LABEL and token.text not in ("=>", "{")
-            for token in tokens
-        )
+            for constraints in requirements
+        ]
 
     def _origin(self, kind: str, value: Range | None, call: Call) -> str | None:
         """Origin of one declared source.
@@ -275,8 +278,10 @@ class _GemfileReader:
         value cannot be read still takes the gem off the registry; its
         origin then says only that the source is not recorded.
         """
-        written = self._string(value)
+        written = self._path(value) if kind == "path" else self._string(value)
         if not written:
+            if kind in _SOURCE_KINDS:
+                self.unread.append(f"a `{kind}` source that is not a literal")
             return UNRECORDED
         if kind == "path":
             return path_origin(written, self.gemfile_dir, self.scan_root)
@@ -314,7 +319,7 @@ class _GemfileReader:
     def _gemspec(self, call: Call) -> None:
         """``gemspec path: "…"``: the gemspecs of the tree are read, and no others."""
         if "path" in call.options:
-            directory = self._string(call.options["path"])
+            directory = self._path(call.options["path"])
             if not directory or path_origin(directory, self.gemfile_dir, self.scan_root):
                 self.unread.append("a `gemspec` call for a directory that is not scanned")
 

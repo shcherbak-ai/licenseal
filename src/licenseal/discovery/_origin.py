@@ -101,7 +101,7 @@ def hosted_git_origin(host: str, repository: str, revision: str = "") -> str:
     return git_origin(f"https://{host}/{repository.strip().strip('/')}", revision)
 
 
-def _is_rooted(path: str) -> bool:
+def is_rooted(path: str) -> bool:
     """Whether a path, written with forward slashes, is taken from no directory."""
     return path.startswith(("/", "~")) or bool(_DRIVE_RE.match(path))
 
@@ -161,7 +161,7 @@ def is_own_by_name(identity: str, origin: str, own_names: Collection[str]) -> bo
     if origin in ("", BIOCONDUCTOR) or identity not in own_names:
         return False
     location = _location(origin)
-    return location is None or (location[0] == "path" and _is_rooted(location[1]))
+    return location is None or (location[0] == "path" and is_rooted(location[1]))
 
 
 def _is_archive_of(url: str, repository: str) -> bool:
@@ -187,7 +187,7 @@ def _same_path(locked: str, declared: str, declared_dir: str, locked_dir: str | 
     drive-qualified, or home-relative path is taken from no directory: it is
     one place only with itself.
     """
-    if _is_rooted(locked) or _is_rooted(declared):
+    if is_rooted(locked) or is_rooted(declared):
         return posixpath.normpath(locked) == posixpath.normpath(declared)
     target = posixpath.normpath(posixpath.join(declared_dir, declared))
     if locked_dir is not None:
@@ -252,7 +252,7 @@ def path_origin(path: str, base_dir: Path, scan_root: Path) -> str | None:
             written = "/" + written[2:].partition("/")[2]
     written = written or "."
     normalized = written.replace("\\", "/")
-    if _is_rooted(normalized):
+    if is_rooted(normalized):
         return written
     try:
         resolved = (base_dir / normalized).resolve()

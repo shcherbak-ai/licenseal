@@ -16,11 +16,13 @@ pieces:
 * each project's ``app: :name`` atom (for the umbrella workspace-internal filter).
 
 The list is followed through what a ``mix.exs`` builds it from: functions of
-the module (every clause of one), module attributes, ``++``, and both branches
-of an ``if``. Every dependency found that way is reported, since which clause
-or branch is the one that runs is not known. Anything else that takes part in
-the list (``Enum.filter``, a function of another module, a name or options that
-are not literals) is recorded as an analysis gap.
+the module (every clause of one), module attributes, ``++``, and every branch
+of an ``if``, a ``case``, or a ``cond``. Every dependency found that way is
+reported, since which clause or branch is the one that runs is not known.
+Anything else that takes part in the list (``Enum.filter``, a function of
+another module, a name or options that are not literals) is recorded as an
+analysis gap. A ``path:`` can be computed from the place of the file
+(``_paths.py``).
 """
 
 from __future__ import annotations
@@ -43,6 +45,12 @@ from licenseal.models import Dependency, DependencyGroup, Ecosystem
 # Key of a package name in the name sets and graphs below (see
 # ``Ecosystem.identity``).
 _key = Ecosystem.HEX.identity
+
+# The names in a requirement that comes from the environment or a file:
+# ``System.get_env("VERSION") || "~> 1.0"``.
+_VERSION_NAMES = frozenset(
+    {"System", "get_env", "fetch_env!", "File", "read!", "String", "trim", "__DIR__"}
+)
 
 
 class _Declaration:
@@ -80,8 +88,8 @@ class _Declaration:
                 self.requirement = self.requirement or written
             else:
                 self.computed = True
-                is_string = end - start == 1 and code.kind(start) in (Kind.STRING, Kind.OTHER)
-                self.may_hold_source = self.may_hold_source or not is_string
+                is_version = code.is_text(start, end, _VERSION_NAMES)
+                self.may_hold_source = self.may_hold_source or not is_version
 
     def option(self, key: str) -> str:
         """The value of an option when it is a string or an atom, else an empty string."""
@@ -103,8 +111,8 @@ class _Declaration:
 
         Empty for a hex.pm package; ``None`` for one of the project's own apps
         (``in_umbrella: true``, or a ``path:`` that the scan reads). A source
-        option whose value is not a string literal still takes the dep off
-        the registry; its origin then says only that the source is not
+        option whose value cannot be read still takes the dep off the
+        registry; its origin then says only that the source is not
         recorded.
         """
         if "in_umbrella" in self.options:
@@ -121,7 +129,7 @@ class _Declaration:
                 return UNRECORDED
             return hosted_git_origin("github.com", f"{repository}.git", revision)
         if "path" in self.options:
-            path = self.option("path")
+            path = self.module.path(*self.options["path"])
             return path_origin(path, mix_dir, scan_root) if path else UNRECORDED
         return UNRECORDED if self.may_hold_source else ""
 
@@ -176,10 +184,9 @@ class _MixExsReader:
         # targets the hex name via registry_name. Empty when absent or
         # off-registry.
         registry_name = declaration.option("hex")
-        unnamed = origin == "" and "hex" in declaration.options and not registry_name
-        if unnamed:
+        if origin == "" and "hex" in declaration.options and not registry_name:
             origin = UNRECORDED
-        if unnamed or (declaration.computed and origin in ("", UNRECORDED)):
+        if origin == UNRECORDED or (declaration.computed and origin == ""):
             self.unread.append("a dependency with an argument that is not a literal")
         if origin is None:
             self.own.append(name)

@@ -394,6 +394,31 @@ class TestMixDependencyList:
                 id="if",
             ),
             pytest.param(
+                "deps()",
+                """
+                defp deps do
+                  case Mix.env() do
+                    :test ->
+                      base = [{:a, "~> 1.0"}]
+                      base
+                    env when env in [:dev, :prod] -> [{:b, "~> 2.0"}]; _ -> []
+                  end
+                end
+                """,
+                id="case",
+            ),
+            pytest.param(
+                """
+                [{:a, "~> 1.0"}] ++
+                  cond do
+                    Mix.env() == :dev -> [{:b, "~> 2.0"}]
+                    true -> []
+                  end
+                """,
+                "",
+                id="cond",
+            ),
+            pytest.param(
                 """if(ci?(), do: [{:a, "~> 1.0"}], else: []) ++
                    unless(ci?(), do: ([{:b, "~> 2.0"}]))""",
                 "",
@@ -434,6 +459,7 @@ class TestMixDependencyList:
             pytest.param("Enum.concat([base()])", 'def base, do: [{:a, "1"}]', id="call"),
             pytest.param('case ci?() do\n  true -> [{:a, "1"} | more()]\nend', "", id="case"),
             pytest.param('if ci?() do\n  [{:a, "1"}]\nend || []', "", id="more-than-an-if"),
+            pytest.param('[{:a, "1"}] ++ case ci?() do\nend', "", id="case-without-a-clause"),
             pytest.param('[{:a, "1"}, if(ci?(), then: 1)]', "", id="if-without-a-branch"),
             pytest.param('[{:a, "1"}] ++ external', "", id="unknown-name"),
             pytest.param(
@@ -466,6 +492,19 @@ class TestMixDependencyList:
         text = _mix("[]").replace("deps: [], package: package()]", '] ++ [deps: [{:a, "1"}]]')
         rows, gaps = _read_mix(tmp_path, text)
         assert (_names(rows), gaps) == (["a"], set())
+
+    def test_entry_by_condition(self, tmp_path):
+        (tmp_path / "libs").mkdir()
+        entry = 'if(Mix.env() == :dev, do: {:b, path: "libs"}, else: {:b, "~> 2.0"})'
+        rows, gaps = _read_mix(tmp_path, _mix(f'[{{:a, "~> 1.0"}}, {entry}]'))
+        assert rows == [("a", "~> 1.0", "prod", ""), ("b", "~> 2.0", "prod", "")]
+        assert gaps == set()
+
+    def test_name_in_a_pattern_is_not_a_variable_of_another_function(self, tmp_path):
+        deps = "case fetch() do\n  {:ok, version} -> [{:a, version}]\n  _ -> []\nend"
+        other = 'def other do\n  version = "1.0"\n  version\nend'
+        rows, gaps = _read_mix(tmp_path, _mix(deps, other))
+        assert (rows, gaps) == ([("a", "", "prod", UNRECORDED)], {_gap(_NOT_AN_ARGUMENT)})
 
     def test_other_lists_with_that_key_are_not_dependencies(self, tmp_path):
         docs = 'docs: [deps: [a_lib: "https://example.org/docs"]]'
@@ -527,6 +566,9 @@ class TestMixDependencyArguments:
         [
             ('{:a, "~> #{@version}"}', ""),
             ("{:a, ~r/^1/}", ""),
+            ('{:a, System.get_env("A_VERSION") || "~> 1.0"}', ""),
+            ('{:a, System.get_env("A_VERSION", "~> 1.0"), only: Mix.env()}', ""),
+            ('{:a, "A_VERSION" |> File.read!() |> String.trim()}', ""),
             # A name with two values.
             ("{:a, @twice}", UNRECORDED),
             # Options, or a function that returns them.
@@ -540,6 +582,54 @@ class TestMixDependencyArguments:
         functions = '@twice "1.0"\n@twice "2.0"\n@version "1.0"'
         rows, gaps = _read_mix(tmp_path, _mix(f"[{entry}]", functions))
         assert (rows, gaps) == ([("a", "", "prod", origin)], {_gap(_NOT_AN_ARGUMENT)})
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            '"../%s"',
+            'Path.expand("../%s", __DIR__)',
+            'Path.expand("%s", Path.dirname(__DIR__))',
+            'Path.join(__DIR__, "../%s")',
+            'Path.join([__DIR__, "..", "%s"])',
+            'Path.expand(Path.join(__DIR__, "../%s"))',
+            '"#{__DIR__}/../%s"',
+            '__DIR__ <> "/../%s"',
+            '"../%s" |> Path.expand(__DIR__)',
+            '__DIR__ |> Path.dirname() |> Path.join("%s")',
+            "@%s",
+        ],
+    )
+    def test_path_from_the_place_of_the_file(self, tmp_path, path):
+        (tmp_path / "libs").mkdir()
+        (tmp_path / "web").mkdir()
+        deps = f"[{{:own, path: {path % 'libs'}}}, {{:other, path: {path % 'gone'}}}]"
+        attributes = "".join(
+            f'@{name} Path.expand("../{name}", __DIR__)\n' for name in ("libs", "gone")
+        )
+        (tmp_path / "web" / "mix.exs").write_text(_mix(deps, attributes))
+        with collect_read_diagnostics() as diagnostics:
+            read, _ = discover_mix_exs_dependencies(tmp_path)
+        assert [(d.name, d.origin) for d in read] == [("other", "../gone")]
+        assert diagnostics == []
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            'path: System.get_env("X")',
+            'path: Path.join(System.get_env("HOME"), "x")',
+            'path: Path.join(@root, "x")',
+            'path: Path.join(File.cwd!(), "x")',
+            'path: Path.expand("x")',
+            'path: "#{root()}/x"',
+            'path: __DIR__ <> "x"',
+            'git: System.get_env("X")',
+            'github: "team/#{name}"',
+        ],
+    )
+    def test_source_that_is_not_read(self, tmp_path, source):
+        functions = '@root Path.expand("..", __DIR__)'
+        rows, gaps = _read_mix(tmp_path, _mix(f"[{{:a, {source}}}]", functions))
+        assert (rows, gaps) == ([("a", "", "prod", UNRECORDED)], {_gap(_NOT_AN_ARGUMENT)})
 
     def test_long_value_is_not_repeated_for_every_entry_that_names_it(self, tmp_path):
         url = f"https://example.org/{'a' * 2_000}.git"
@@ -560,7 +650,7 @@ class TestMixDependencyArguments:
         deps = "[{:a, git: }, {:b, [{:path}]}, {:c, in_umbrella: umbrella?()}]"
         rows, gaps = _read_mix(tmp_path, _mix(deps))
         assert rows == [(name, "", "prod", UNRECORDED) for name in "abc"]
-        assert gaps == set()
+        assert gaps == {_gap(_NOT_AN_ARGUMENT)}
 
     def test_hex_name_as_a_string(self, tmp_path):
         (tmp_path / "mix.exs").write_text(_mix('[{:lib, "~> 1.0", hex: "lib_fork"}]'))
@@ -644,6 +734,16 @@ class TestMixInputThatTookForever:
             "def deps, do: " + "f([" * _MANY + "])" * _MANY,
             "def a, do: []\ndef deps, do: " + "a([" * _MANY + "])" * _MANY,
             "app: licenses: " * _MANY,
+            "def deps, do: " + "case x do y -> " * _MANY + "end " * _MANY,
+            "def deps do case x do " + "y -> " * _LONG + "end end",
+            "def deps, do: " + "a = b -> " * _MANY,
+            "def deps, do: " * _MANY,
+            "def deps do\n" * _MANY,
+            "def deps do\n" + "deps = case x do\n y -> " * _MANY + "end\n" * _MANY,
+            f'@p Path.join(__DIR__, "{"x" * _LONG}")\ndef deps, do: ['
+            + "{:a, path: @p}, " * _MANY
+            + "]",
+            "def deps, do: [{:a, path: " + "Path.join(" * _MANY,
         ],
         ids=lambda text: text[:24].replace(" ", "_"),
     )

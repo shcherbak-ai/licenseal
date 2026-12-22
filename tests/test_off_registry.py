@@ -1131,7 +1131,9 @@ class TestRubyGemSources:
             gem "bucket", bitbucket: "team/bucket", branch: "next"
             gem "outside", path: "../outside"
             gem "inside", path: "engines/inside"
-            gem "computed-path", path: File.expand_path("x", __dir__)
+            gem "computed-path", path: File.expand_path("x", ROOT)
+            gem "outside-by-dir", path: File.expand_path("../outside", __dir__)
+            gem "inside-by-dir", path: File.expand_path("engines/inside", __dir__)
             group :development do
               gem "dev-fork", git: "https://git.example.org/dev-fork.git"
             end
@@ -1152,6 +1154,7 @@ class TestRubyGemSources:
             "bucket": "git+https://bitbucket.org/team/bucket.git@next",
             "outside": "../outside",
             "computed-path": "unrecorded source",
+            "outside-by-dir": "../outside",
             "dev-fork": "git+https://git.example.org/dev-fork.git",
         }
         rows = _rows(data)
@@ -1239,6 +1242,45 @@ class TestRubyGemSources:
             _requests_mentioning("pinned", "gitless", "outside", "inside", "pathless", "plugged")
             == []
         )
+
+    @respx.mock
+    def test_path_from_the_place_of_the_gemfile_is_the_path_of_the_lockfile(self, tmp_path):
+        # The walk does not enter ``fixtures``, so the gem in it is a row, as
+        # one with a literal path is.
+        _dirs(tmp_path, "test/fixtures/theme", "engines/inside")
+        _write(
+            tmp_path / "Gemfile",
+            """\
+            source "https://rubygems.org"
+            gem "theme", :path => File.expand_path("test/fixtures/theme", __dir__)
+            gem "inside", path: File.join(__dir__, "engines", "inside")
+            """,
+        )
+        _write(
+            tmp_path / "Gemfile.lock",
+            """\
+            PATH
+              remote: engines/inside
+              specs:
+                inside (0.1.0)
+
+            PATH
+              remote: test/fixtures/theme
+              specs:
+                theme (0.2.0)
+
+            DEPENDENCIES
+              inside!
+              theme!
+            """,
+        )
+        _refuse_everything_else()
+        _, data = _check_json(tmp_path)
+        assert [(r["name"], r["resolved_version"], r["origin"]) for r in data["dependencies"]] == [
+            ("theme", "0.2.0", "test/fixtures/theme")
+        ]
+        assert data["diagnostics"] == []
+        assert respx.calls.call_count == 0
 
     @respx.mock
     def test_path_gem_that_is_a_workspace_gem_still_counts_as_filtered(self, tmp_path):

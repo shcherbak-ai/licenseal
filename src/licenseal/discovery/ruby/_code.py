@@ -253,8 +253,9 @@ def _argument_ranges(code: Code, name: int) -> tuple[list[Range], int]:
     start = name + 1
     if code.text(start) == "(":
         close = code.closes[start]
-        # In ``gem ("a"), "1.0"`` the parentheses belong to the first argument.
-        if not (code.tokens[start].spaced and code.text(close + 1) == ","):
+        # In ``gem ("a"), "1.0"`` and ``path (a) + b`` the parentheses belong
+        # to the first argument.
+        if not (code.tokens[start].spaced and code.kind(close + 1) is Kind.OPERATOR):
             return code.split(start + 1, close), close + 1
     at = start
     while at < len(code.tokens) and code.tokens[at].kind not in (Kind.BREAK, Kind.CLOSE):
@@ -325,6 +326,35 @@ def read_strings(code: Code, start: int, end: int) -> list[str] | None:
     parts = code.split(start + 1, end - 1) if is_array else [(start, end)]
     literals = [_literal(code, *part, Kind.STRING, Kind.SYMBOL) for part in parts]
     return None if None in literals else [literal.text.strip() for literal in literals if literal]
+
+
+def _arms(code: Code, start: int, end: int) -> list[Range]:
+    """An argument, or both arms of one that is ``condition ? one : other``."""
+    parts = code.split(start, end, "?")
+    arms = code.split(*parts[1], ":") if len(parts) == 2 else []
+    return arms if len(arms) == 2 else [(start, end)]
+
+
+def read_requirements(code: Code, arguments: list[Range]) -> tuple[list[list[str]], list[Range]]:
+    """The version requirements of a gem, and the arguments that are not made of literals.
+
+    Which arm of ``condition ? "~> 2.0" : "~> 1.0"`` applies is known only
+    when the code runs, so such an argument gives two lists of requirements,
+    as two calls in the branches of an ``if`` do. A second one is not read.
+    """
+    lists: list[list[str]] = [[]]
+    unread: list[Range] = []
+    for argument in arguments:
+        arms = [read_strings(code, *arm) for arm in _arms(code, *argument)]
+        read = [arm for arm in arms if arm is not None]
+        if len(read) < len(arms) or len(read) * len(lists) > 2:
+            unread.append(argument)
+        elif len(read) == 2:
+            lists = [lists[0] + arm for arm in read]
+        else:
+            for requirements in lists:
+                requirements += read[0]
+    return lists, unread
 
 
 def assigned_value(code: Code, attributes: tuple[str, ...]) -> Range | None:

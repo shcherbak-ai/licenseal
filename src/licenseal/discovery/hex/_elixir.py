@@ -13,6 +13,7 @@ import re
 from collections import defaultdict
 from collections.abc import Iterator
 
+from licenseal.discovery._paths import static_path
 from licenseal.discovery._tokens import LONGEST_NAMED_VALUE, Code, Kind, Range, Scanner, Token
 
 # White space, comments, and a line break that a backslash takes away.
@@ -161,8 +162,9 @@ class Module:
 
     ``definitions`` holds, for each function, module attribute (with its
     ``@``), and variable, every expression it is given: the last statement of
-    each clause of a function, and each value that is assigned. A parameter
-    has an empty one, for a value that is not in the file. Which of several
+    each clause of a function, and each value that is assigned. A parameter,
+    and a name in the pattern of a ``case`` clause, has an empty one, for a
+    value that is not in the file. Which of several
     applies is known only when the code runs, so a list is read from all of
     them, and a single value only from a name that has one.
     """
@@ -174,43 +176,56 @@ class Module:
         # The names already followed for the entries of a list, and whether a
         # list or a single entry was expected of each.
         self._followed: set[tuple[str, bool]] = set()
+        # The code already searched for entries: for a position, the end of the
+        # expression that it was reached in. What a name stands for can lie
+        # inside what another one does, and is searched once.
+        self._searched: dict[int, int] = {}
+        # The paths already read, by the place of their expression, which any
+        # number of dependencies can name.
+        self._paths: dict[Range, str] = {}
 
     def _read_definitions(self) -> None:
         code = self.code
-        at = 0
+        at = statement = 0
         while at < len(code.tokens):
             name = code.text(at)
             if name in ("def", "defp") and code.kind(at + 1) is Kind.NAME:
                 at = self._function(code.text(at + 1), at + 2)
             elif code.kind(at) is Kind.NAME and self._is_assigned(at):
-                value = at + 1 if name.startswith("@") else at + 2
-                at = self._statement_end(value)
-                self.definitions[name].append((value, at))
+                at += 1 if name.startswith("@") else 2
+                self.definitions[name].append((at, self._statement_end(at)))
             else:
+                if name == "->":
+                    self._parameters(statement, at)
                 at += 1
+                if name in ("->", "do", "fn") or code.kind(at - 1) is Kind.BREAK:
+                    statement = at
+
+    def _parameters(self, start: int, end: int) -> None:
+        """Give each name in ``tokens[start:end]`` a value that is not in the file."""
+        for at in range(start, end):
+            if self.code.kind(at) is Kind.NAME:
+                self.definitions[self.code.text(at)].append((end, end))
 
     def _function(self, name: str, at: int) -> int:
         """Read one clause of a function from its parameters on; where to go on."""
         code = self.code
         if code.text(at) == "(":
-            for parameter in range(at, code.closes[at]):
-                if code.kind(parameter) is Kind.NAME:
-                    self.definitions[code.text(parameter)].append((at, at))
+            self._parameters(at, code.closes[at])
         while code.kind(at) not in (None, Kind.BREAK, Kind.CLOSE):
             if code.text(at) == "do":
                 self.definitions[name].append(self.last_statement(at + 1, code.closes[at]))
                 return at + 1
             if code.tokens[at].text == "do" and code.kind(at) is Kind.LABEL:
-                end = self._statement_end(at + 1)
-                self.definitions[name].append((at + 1, end))
-                return end
+                self.definitions[name].append((at + 1, self._statement_end(at + 1)))
+                return at + 1
             at = code.closes[at] + 1
         return at
 
     def _is_assigned(self, at: int) -> bool:
         """Whether the name at ``at`` is given a value there: ``@name value``, ``name = value``."""
         code = self.code
-        if code.kind(at - 1) not in (None, Kind.BREAK, Kind.OPEN):
+        if code.kind(at - 1) not in (None, Kind.BREAK, Kind.OPEN) and code.text(at - 1) != "->":
             return False
         if not code.text(at).startswith("@"):
             return code.text(at + 1) == "="
@@ -218,8 +233,16 @@ class Module:
         return code.kind(at + 1) not in ends and code.tokens[at + 1].spaced
 
     def _statement_end(self, at: int) -> int:
-        while self.code.kind(at) not in (None, Kind.BREAK, Kind.CLOSE):
-            at = self.code.closes[at] + 1
+        """The end of the statement that goes on at ``at``.
+
+        It ends at the arrow of a clause and at another function as well, so
+        that no part of a line is gone over for each of several on it.
+        """
+        code = self.code
+        while code.kind(at) not in (None, Kind.BREAK, Kind.CLOSE):
+            if code.text(at) in ("->", "def", "defp"):
+                break
+            at = code.closes[at] + 1
         return at
 
     def last_statement(self, start: int, end: int) -> Range:
@@ -257,6 +280,13 @@ class Module:
         too_long = first != start and len(token.text) > LONGEST_NAMED_VALUE
         return token.text.strip() if token.readable and not too_long else ""
 
+    def path(self, start: int, end: int) -> str:
+        """The path an expression is, relative to the file's directory, or an empty string."""
+        place = self.value(start, end)
+        if place not in self._paths:
+            self._paths[place] = static_path(self.code, *place, read_elixir)
+        return self._paths[place]
+
     def literals(self, start: int, end: int) -> list[str]:
         """The strings or atoms of a list, with an empty one for any other element.
 
@@ -281,16 +311,23 @@ class Module:
                 yield at, end if ends else at
 
     def _branches(self, start: int, end: int) -> list[Range]:
-        """The branches of ``if … do … else … end`` or ``if …, do: …, else: …``."""
+        """The branches of an ``if``, a ``case``, or a ``cond``.
+
+        An ``if`` is ``if … do … else … end`` or ``if …, do: …, else: …``.
+        """
         code = self.code
-        if code.text(start) not in ("if", "unless"):
+        keyword = code.text(start)
+        if keyword not in ("if", "unless", "case", "cond"):
             return []
         opener = start
         while opener < end and code.text(opener) != "do":
             opener = code.closes[opener] + 1
         if opener < end:
-            whole = code.closes[opener] == end - 1
-            return code.split(opener + 1, end - 1, "else") if whole else []
+            if code.closes[opener] != end - 1:
+                return []
+            if keyword in ("case", "cond"):
+                return self._clauses(opener + 1, end - 1)
+            return code.split(opener + 1, end - 1, "else")
         in_parentheses = code.enclosed(start + 1, end, "(")
         parts = code.split(start + 2, end - 1) if in_parentheses else code.split(start + 1, end)
         return [
@@ -298,6 +335,21 @@ class Module:
             for first, last in parts
             if code.kind(first) is Kind.LABEL and code.tokens[first].text in ("do", "else")
         ]
+
+    def _clauses(self, start: int, end: int) -> list[Range]:
+        """The bodies of the clauses ``pattern -> body`` in ``tokens[start:end]``."""
+        code = self.code
+        bodies: list[Range] = []
+        at = body = statement = start
+        while at < end:
+            if code.kind(at) is Kind.BREAK:
+                statement = at
+            elif code.text(at) == "->":
+                bodies.append((body, statement))
+                body = at + 1
+            at = code.closes[at] + 1
+        # What comes before the first arrow is a pattern.
+        return [*bodies[1:], (body, end)] if bodies else []
 
     def follow(self, name: str, *, is_entry: bool = False) -> list[Range]:
         """The expressions a name stands for, the first time that they are asked for."""
@@ -310,9 +362,9 @@ class Module:
         """The entries of the lists that some expressions give, and whether these are all.
 
         An entry is a tuple or a ``key: value`` pair. The lists are followed
-        through names, ``++``, ``[entry | list]``, and both branches of an
-        ``if``. Any other expression is not read, but the entries written out
-        in it are among those returned.
+        through names, ``++``, ``[entry | list]``, and every branch of an
+        ``if``, a ``case``, or a ``cond``. Any other expression is not read,
+        but the entries written out in it are among those returned.
         """
         code = self.code
         found: list[Range] = []
@@ -355,6 +407,10 @@ class Module:
         while pending:
             at, end = pending.pop()
             while at < end:
+                if at in self._searched:
+                    at = self._searched[at]
+                    continue
+                self._searched[at] = end
                 name = code.text(at)
                 if name == "[":
                     entries = [

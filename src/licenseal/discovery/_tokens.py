@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Collection
 from enum import Enum
 from typing import NamedTuple
 
@@ -162,6 +163,19 @@ class Code:
     def enclosed(self, start: int, end: int, opener: str) -> bool:
         """Whether ``tokens[start:end]`` is one ``opener`` … bracket and what it holds."""
         return end - start > 1 and self.text(start) == opener and self.closes[start] == end - 1
+
+    def is_text(self, start: int, end: int, names: Collection[str]) -> bool:
+        """Whether an expression can only give a string, and not options for a dependency.
+
+        True when it has no names but ``names``, those of what reads the
+        environment or a file, and nothing that writes options out.
+        """
+        return all(
+            token.text in names
+            if token.kind is Kind.NAME
+            else token.kind is not Kind.LABEL and token.text not in ("=>", "{")
+            for token in self.tokens[start:end]
+        )
 
 
 # The body of a literal without code in it (Ruby and Elixir write ``#{…}``,
