@@ -1540,7 +1540,8 @@ class _PomReader:
     """Reads the parents and the BOMs of the scanned POMs, each once.
 
     Either is a POM of the scanned tree when one has its coordinate, the
-    version included, and is otherwise fetched from Maven Central or one of the fallback registries.
+    version included, and is otherwise fetched from Maven Central or one of
+    the fallback registries.
     A repository that a POM names is never asked.
     """
 
