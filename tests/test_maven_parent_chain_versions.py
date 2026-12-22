@@ -44,10 +44,12 @@ def _pom(coordinates: str, body: str = "") -> str:
     return f'<project xmlns="http://maven.apache.org/POM/4.0.0">{coordinates}{body}</project>\n'
 
 
-def _parent_block(artifact: str = "parent", group: str = "com.example") -> str:
+def _parent_block(
+    artifact: str = "parent", group: str = "com.example", version: str = "1.0.0"
+) -> str:
     return (
         f"<parent><groupId>{group}</groupId><artifactId>{artifact}</artifactId>"
-        "<version>1.0.0</version></parent>"
+        f"<version>{version}</version></parent>"
     )
 
 
@@ -56,8 +58,10 @@ def _managed(*entries: str) -> str:
     return f"<dependencyManagement><dependencies>{listed}</dependencies></dependencyManagement>"
 
 
-def _coordinates(artifact: str, group: str = "com.example") -> str:
-    return f"<groupId>{group}</groupId><artifactId>{artifact}</artifactId><version>1.0.0</version>"
+def _coordinates(artifact: str, group: str = "com.example", version: str = "1.0.0") -> str:
+    return (
+        f"<groupId>{group}</groupId><artifactId>{artifact}</artifactId><version>{version}</version>"
+    )
 
 
 def _reactor(tmp_path: Path, *, root_body: str, module_dependencies: str) -> None:
@@ -799,6 +803,230 @@ class TestBesideAGradleLockfile:
         }
 
 
+class TestVersionOfAPomInTheTree:
+    """A POM of the tree is the parent, the BOM, or the module of its own version only.
+
+    A reference to another version is to the published artifact, as in Maven.
+    """
+
+    def _platform(self, tmp_path: Path, version: str, properties: str = "") -> None:
+        """A POM of the tree that manages version 1.0.0 of the library, where Central's has 2.0.0"""
+        _write(
+            tmp_path / "platform" / "pom.xml",
+            _pom(
+                _coordinates("platform", version=version),
+                properties + _managed(_dependency("lib", "1.0.0")),
+            ),
+        )
+        _serve_pom(
+            "com/example",
+            "platform",
+            "9.0.0",
+            _pom(_coordinates("platform", version="9.0.0"), _managed(_dependency("lib", "2.0.0"))),
+        )
+        _serve("lib@1.0.0", "lib@2.0.0")
+
+    _REFERENCES = pytest.mark.parametrize(
+        ("own", "reference", "version"),
+        [
+            ("1.0.0", "1.0.0", "1.0.0"),
+            ("1.0.0", "9.0.0", "2.0.0"),
+            # Either side can name the version by a property.
+            ("${revision}", "1.5.0", "1.0.0"),
+            ("1.5.0", "${revision}", "1.0.0"),
+            ("${revision}", "9.0.0", "2.0.0"),
+            ("1.5.0", "[1.0.0,2.0.0)", "1.0.0"),
+        ],
+    )
+    _REVISION = _property("revision", "1.5.0")
+
+    @_MODES
+    @_REFERENCES
+    @respx.mock
+    def test_parent(self, tmp_path: Path, mode: str, own: str, reference: str, version: str):
+        self._platform(tmp_path, own, self._REVISION)
+        _write(
+            tmp_path / "app" / "pom.xml",
+            _pom(
+                _parent_block("platform", version=reference) + "<artifactId>app</artifactId>",
+                self._REVISION + _depends(_dependency("lib")),
+            ),
+        )
+        report = _scan(tmp_path, mode)
+        assert _found(report) == [("lib", version, "prod", "app/pom.xml")]
+        assert _gap_reasons(report) == []
+
+    @_MODES
+    @_REFERENCES
+    @respx.mock
+    def test_bom(self, tmp_path: Path, mode: str, own: str, reference: str, version: str):
+        self._platform(tmp_path, own, self._REVISION)
+        _write(
+            tmp_path / "app" / "pom.xml",
+            _pom(
+                _coordinates("app"),
+                self._REVISION
+                + _managed(_bom("platform", version=reference))
+                + _depends(_dependency("lib")),
+            ),
+        )
+        assert _found(_scan(tmp_path, mode)) == [("lib", version, "prod", "app/pom.xml")]
+
+    @_MODES
+    @respx.mock
+    def test_parent_named_by_a_property_it_defines(self, tmp_path: Path, mode: str):
+        # The module does not know the property before its parent is found.
+        self._platform(tmp_path, "${revision}", self._REVISION)
+        _write(
+            tmp_path / "app" / "pom.xml",
+            _pom(
+                _parent_block("platform", version="${revision}") + "<artifactId>app</artifactId>",
+                _depends(_dependency("lib"), _dependency("web", "${project.version}")),
+            ),
+        )
+        _write(tmp_path / "web" / "pom.xml", _pom(_coordinates("web", version="1.5.0")))
+        # A POM in the directory above that has the name and another version.
+        _write(tmp_path / "pom.xml", _pom(_coordinates("platform", version="3.0.0")))
+        assert _found(_scan(tmp_path, mode)) == [("lib", "1.0.0", "prod", "app/pom.xml")]
+
+    @_MODES
+    @respx.mock
+    def test_parent_that_is_not_served_is_a_gap(self, tmp_path: Path, mode: str):
+        self._platform(tmp_path, "1.0.0")
+        respx.get(url__regex=r".*/platform-8\.0\.0\.pom").mock(return_value=httpx.Response(404))
+        _write(
+            tmp_path / "app" / "pom.xml",
+            _pom(
+                _parent_block("platform", version="8.0.0") + "<artifactId>app</artifactId>",
+                _depends(_dependency("lib", "1.0.0")),
+            ),
+        )
+        assert _gap_reasons(_scan(tmp_path, mode)) == [
+            (
+                "app/pom.xml",
+                "holds a reference to the parent POM com.example:platform:8.0.0, which is not "
+                "read; dependencies may be missing or incomplete",
+            )
+        ]
+
+    @_MODES
+    @respx.mock
+    def test_dependency(self, tmp_path: Path, mode: str):
+        _write(tmp_path / "core" / "pom.xml", _pom(_coordinates("core", version="2.0.0")))
+        for module, version in (("app", "2.0.0"), ("tool", "1.0.0")):
+            _write(
+                tmp_path / module / "pom.xml",
+                _pom(_coordinates(module), _depends(_dependency("core", version))),
+            )
+        _serve("core@1.0.0")
+        assert _found(_scan(tmp_path, mode)) == [("core", "1.0.0", "prod", "tool/pom.xml")]
+
+    @_MODES
+    @respx.mock
+    def test_dependency_at_the_version_that_a_bom_manages(self, tmp_path: Path, mode: str):
+        _write(tmp_path / "core" / "pom.xml", _pom(_coordinates("core", version="2.0.0")))
+        _write(
+            tmp_path / "app" / "pom.xml",
+            _pom(_coordinates("app"), _managed(_bom("bom")) + _depends(_dependency("core"))),
+        )
+        _serve_pom(
+            "com/example",
+            "bom",
+            "1.0.0",
+            _pom(_coordinates("bom"), _managed(_dependency("core", "1.0.0"))),
+        )
+        _serve("core@1.0.0")
+        assert _found(_scan(tmp_path, mode)) == [("core", "1.0.0", "prod", "app/pom.xml")]
+
+    @_MODES
+    @respx.mock
+    def test_module_at_the_version_that_a_published_parent_defines(self, tmp_path: Path, mode: str):
+        _serve_pom(
+            "com/example", "org", "1.0.0", _pom(_coordinates("org"), _property("line", "4.0.0"))
+        )
+        named = _parent_block("org") + "<version>${line}</version>"
+        _write(tmp_path / "core" / "pom.xml", _pom(f"{named}<artifactId>core</artifactId>"))
+        _write(
+            tmp_path / "app" / "pom.xml",
+            _pom(
+                f"{named}<artifactId>app</artifactId>",
+                _depends(_dependency("core", "${project.version}")),
+            ),
+        )
+        assert _found(_scan(tmp_path, mode)) == []
+
+    @_MODES
+    @respx.mock
+    def test_module_that_leaves_its_version_to_its_parent(self, tmp_path: Path, mode: str):
+        # The model of Maven 4 infers what a POM does not repeat of its parent.
+        parent = "<parent><groupId>com.example</groupId><artifactId>parent</artifactId></parent>"
+        _write(tmp_path / "pom.xml", _pom(_coordinates("parent", version="3.0.0")))
+        _write(tmp_path / "core" / "pom.xml", _pom(f"{parent}<artifactId>core</artifactId>"))
+        _write(
+            tmp_path / "app" / "pom.xml",
+            _pom(
+                f"{parent}<artifactId>app</artifactId>",
+                _depends(_dependency("core", "${project.version}"), _dependency("core", "3.0.0")),
+            ),
+        )
+        assert _found(_scan(tmp_path, mode)) == []
+
+    @respx.mock
+    def test_what_a_dependency_requires(self, tmp_path: Path):
+        _write(tmp_path / "core" / "pom.xml", _pom(_coordinates("core", version="2.0.0")))
+        _write(tmp_path / "web" / "pom.xml", _pom(_coordinates("web", version="2.0.0")))
+        _write(
+            tmp_path / "app" / "pom.xml",
+            _pom(_coordinates("app"), _depends(_dependency("lib", "1.0.0"))),
+        )
+        _serve("lib@1.0.0", "core@1.0.0")
+        _serve_graph("lib", "1.0.0", ("core", "1.0.0"), ("web", "2.0.0"))
+        report = _scan(tmp_path, "--transitive")
+        assert _found(report) == [
+            ("core", "1.0.0", "prod", ""),
+            ("lib", "1.0.0", "prod", "app/pom.xml"),
+        ]
+
+    @respx.mock
+    def test_module_that_a_pom_declares_comes_before_what_a_dependency_requires(
+        self, tmp_path: Path
+    ):
+        _write(tmp_path / "core" / "pom.xml", _pom(_coordinates("core", version="2.0.0")))
+        _write(
+            tmp_path / "app" / "pom.xml",
+            _pom(
+                _coordinates("app"),
+                _depends(_dependency("lib", "1.0.0"), _dependency("core", "2.0.0")),
+            ),
+        )
+        _serve("lib@1.0.0")
+        _serve_graph("lib", "1.0.0", ("core", "1.0.0"))
+        report = _scan(tmp_path, "--transitive")
+        assert _found(report) == [("lib", "1.0.0", "prod", "app/pom.xml")]
+
+    @respx.mock
+    def test_parent_of_a_test_fixture_named_by_the_version_it_expands_to(self, tmp_path: Path):
+        # Neither POM is a module: the parent is the one in the directory above.
+        fixture = tmp_path / "src" / "it" / "sample"
+        _write(
+            fixture / "pom.xml",
+            _pom(
+                _coordinates("platform", version="${revision}"),
+                self._REVISION + _managed(_dependency("lib", "1.0.0")),
+            ),
+        )
+        _write(
+            fixture / "app" / "pom.xml",
+            _pom(
+                _parent_block("platform", version="1.5.0") + "<artifactId>app</artifactId>",
+                _depends(_dependency("lib")),
+            ),
+        )
+        _serve("lib@1.0.0")
+        report = _scan(tmp_path, "--transitive")
+        assert _found(report) == [("lib", "1.0.0", "prod", "src/it/sample/app/pom.xml")]
+
+
 class TestInheritedDependencies:
     """What a parent declares in ``<dependencies>`` is a dependency of the project."""
 
@@ -866,7 +1094,8 @@ class TestInheritedDependencies:
     @_MODES
     @respx.mock
     def test_on_a_module_of_the_project_are_no_rows(self, tmp_path: Path, mode: str):
-        # No BOM is read for its version.
+        # The BOM could manage another version of the module, and does not.
+        bom = _serve_pom("com/example", "bom", "1.0.0", _pom(_coordinates("bom")))
         _reactor(
             tmp_path,
             root_body=_managed(_bom("bom")) + _depends(_dependency("core")),
@@ -874,7 +1103,7 @@ class TestInheritedDependencies:
         )
         _write(tmp_path / "core" / "pom.xml", _pom(_coordinates("core")))
         assert _found(_scan(tmp_path, mode)) == []
-        assert _requested() == []
+        assert _requested() == [str(call.request.url) for call in bom.calls]
 
     @respx.mock
     def test_that_cannot_be_named_are_a_gap(self, tmp_path: Path):

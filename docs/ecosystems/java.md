@@ -19,7 +19,7 @@ What licenseal reads in a Maven or Gradle build. The rules that hold for every e
 - A declaration that only the running build can resolve (a version catalog accessor, a variable set elsewhere) is an [analysis gap](../concepts/check-failures.md#analysis-gaps), unless the project's `gradle.lockfile` lists what it resolved to.
 - A Gradle coordinate declared without a version (a BOM or a plugin supplies it) is reported at the artifact's latest release, as an [estimate](../concepts/version-resolution.md#estimates), when no `gradle.lockfile` [covers](../concepts/dependency-resolution.md) it.
 - The version a `pom.xml` declares, or inherits, takes precedence over the versions its other dependencies require, in that module only: a version another module gets is a row of its own, and so is one that a `gradle.lockfile` holds.
-- An artifact that another module of the scanned build defines is not reported, unless a `gradle.lockfile` lists it.
+- An artifact that another module of the scanned build defines is not reported, unless a `gradle.lockfile` lists it. A dependency, a parent, or a BOM at another version than the one in the tree is the published one.
 
 ## Dev dependencies
 

@@ -81,14 +81,16 @@ plus each module's own ``<artifactId>`` + ``<groupId>`` (with the Maven
 spec's fallback to the parent's ``<groupId>`` when the child omits it).
 Workspace-local module coordinates are filtered before emission so a
 sibling reference like ``com.example:core`` in another module's pom.xml
-doesn't try to register-resolve.
+doesn't try to register-resolve. As in Maven, a reference is to the module,
+the parent, or the BOM of the tree only at the version that one has; at any
+other it is to the published artifact.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from pathlib import Path
 
@@ -104,6 +106,7 @@ from licenseal.discovery._read import (
 from licenseal.discovery._tokens import LONGEST_NAMED_VALUE
 from licenseal.discovery._walk import walk_project_files
 from licenseal.models import Dependency, DependencyGroup, Ecosystem, strip_url_credentials
+from licenseal.resolvers.version_selection import concrete_maven_version, satisfies
 
 # Maven POM XML lives in this namespace (stable since Maven 2).
 _POM_NS = "http://maven.apache.org/POM/4.0.0"
@@ -541,12 +544,19 @@ class _PomModel:
             inherited = {**level.properties, **inherited}
             if level is profiles_of:
                 inherited = {**level.profile_properties, **inherited}
-        return _project_properties(self.levels[0], inherited)
+        # Maven 4 lets a POM leave its version to its parent.
+        version = next((level.version for level in self.levels if level.version), "")
+        return _project_properties(replace(self.levels[0], version=version), inherited)
 
     @cached_property
     def properties(self) -> dict[str, str]:
         """The value of each property; a profile's own is not among them."""
         return self._properties()
+
+    @property
+    def version(self) -> str:
+        """The version of the project."""
+        return self.properties.get("project.version", "")
 
     def _managing(self, *, is_import: bool) -> Iterator[tuple[_PomData, _PomDep, _ManagedKey]]:
         for level in self.levels:
@@ -650,34 +660,82 @@ class _PomModel:
             )
 
 
+def _at_version(found: dict[str, Path], version: str) -> Path | None:
+    """The POM among ``found``, which is by version, that a reference to ``version`` is for.
+
+    As in Maven that is the one at the version, or one whose version is in the
+    range. A reference that names no version is for whichever there is.
+    """
+    exact = concrete_maven_version(version)
+    if exact is not None or version in found:
+        return found.get(exact or version)
+    in_range = (own for own in reversed(found) if satisfies(Ecosystem.JAVA, own, version))
+    return next((found[own] for own in in_range), None)
+
+
 @dataclass
 class _Reactor:
-    """The POMs of the scanned tree, by path, and the path of each artifact they define."""
+    """The POMs of the scanned tree, and the artifacts they define.
 
-    poms: dict[Path, _PomData]
-    paths: dict[str, Path] = field(default_factory=dict)
+    ``paths`` holds the POM of each artifact at each of its versions, the
+    expanded ones and those as written: a parent is named by the property that
+    it defines itself. ``versions`` is the version of each POM, also of one
+    that is a test fixture and defines no artifact.
+    """
 
-    def parent(self, pom: _PomData) -> _PomData | None:
-        """The parent of ``pom`` in the scanned tree.
+    poms: dict[Path, _PomData] = field(default_factory=dict)
+    fixtures: set[Path] = field(default_factory=set)
+    paths: dict[str, dict[str, Path]] = field(default_factory=dict)
+    versions: dict[Path, str] = field(default_factory=dict)
+
+    def find(self, name: str, version: str) -> _PomData | None:
+        """The POM in the tree of an artifact at a version, None for one that is published."""
+        path = _at_version(self.paths.get(name, {}), version)
+        return None if path is None else self.poms[path]
+
+    def parent(self, model: _PomModel) -> _PomData | None:
+        """The parent in the scanned tree of the last level of ``model``.
 
         The POM one directory up comes first, as in Maven: a copy of a
         project has the same coordinates, and a test fixture is not in
         ``paths``.
         """
-        named = (pom.parent_group_id, pom.parent_artifact_id)
-        if pom.path is not None and all(named):
-            above = self.poms.get(pom.path.parent.parent / "pom.xml")
-            if above is not None and (above.group_id, above.artifact_id) == named:
-                return above
-        path = self.paths.get(":".join(named))
-        return None if path is None else self.poms[path]
+        child = model.levels[-1]
+        if not (child.parent_group_id and child.parent_artifact_id):
+            return None
+        name = f"{child.parent_group_id}:{child.parent_artifact_id}"
+        named = (child.parent_version, _expand_properties(child.parent_version, model.properties))
+        if child.path is not None:
+            path = child.path.parent.parent / "pom.xml"
+            above = self.poms.get(path)
+            if above is not None and f"{above.group_id}:{above.artifact_id}" == name:
+                at = {above.version: path, self.versions.get(path, ""): path}
+                if any(_at_version(at, version) for version in named):
+                    return above
+        return self.find(name, named[0]) or self.find(name, named[1])
 
     def model(self, pom: _PomData) -> _PomModel:
         """``pom`` merged with its parents in the scanned tree."""
-        levels = [pom]
-        while len(levels) <= _MAX_PARENT_DEPTH and (parent := self.parent(levels[-1])):
-            levels.append(parent)
-        return _PomModel(levels)
+        model = _PomModel([pom])
+        while len(model.levels) <= _MAX_PARENT_DEPTH and (parent := self.parent(model)):
+            model = _PomModel([*model.levels, parent])
+        return model
+
+    def index(self, model_of: Callable[[_PomData], _PomModel]) -> bool:
+        """Name each POM as its model does, and tell whether that changes a name."""
+        paths: dict[str, dict[str, Path]] = {}
+        versions: dict[Path, str] = {}
+        for path, pom in self.poms.items():
+            model = model_of(pom)
+            group_id = _expand_properties(pom.group_id, model.properties)
+            artifact_id = _expand_properties(pom.artifact_id, model.properties)
+            versions[path] = model.version
+            if path not in self.fixtures and _is_expanded(group_id, artifact_id):
+                found = paths.setdefault(f"{group_id}:{artifact_id}", {})
+                found[pom.version] = found[model.version] = path
+        changed = (paths, versions) != (self.paths, self.versions)
+        self.paths, self.versions = paths, versions
+        return changed
 
 
 def _read_reactor(project_path: Path, exclude_paths: frozenset[Path]) -> _Reactor:
@@ -688,8 +746,7 @@ def _read_reactor(project_path: Path, exclude_paths: frozenset[Path]) -> _Reacto
     coordinates are read with the POM's own properties first, and again with
     those of the parents found so, until that finds no more.
     """
-    reactor = _Reactor({})
-    fixtures: set[Path] = set()
+    reactor = _Reactor()
     for pom_path in walk_project_files(project_path, "pom.xml", exclude_paths=exclude_paths):
         data = read_xml_bytes(pom_path)
         if data is None:
@@ -701,18 +758,10 @@ def _read_reactor(project_path: Path, exclude_paths: frozenset[Path]) -> _Reacto
         pom.path = pom_path
         reactor.poms[pom_path] = pom
         if _is_test_fixture_pom(pom_path.relative_to(project_path)):
-            fixtures.add(pom_path)
+            reactor.fixtures.add(pom_path)
     for _ in range(_MAX_PARENT_DEPTH):
-        paths: dict[str, Path] = {}
-        for pom_path, pom in reactor.poms.items():
-            props = reactor.model(pom).properties
-            group_id = _expand_properties(pom.group_id, props)
-            artifact_id = _expand_properties(pom.artifact_id, props)
-            if pom_path not in fixtures and _is_expanded(group_id, artifact_id):
-                paths[f"{group_id}:{artifact_id}"] = pom_path
-        if paths == reactor.paths:
+        if not reactor.index(reactor.model):
             break
-        reactor.paths = paths
     return reactor
 
 
@@ -746,7 +795,7 @@ def discover_pom_xml_dependencies(
     * ``system`` scope: the ``<systemPath>``, as written, as its origin and no
       version
 
-    A sibling module's coordinate is dropped and counted in
+    A sibling module's coordinate, at its version, is dropped and counted in
     ``filtered_count``. What a parent declares is reported under the parent.
 
     Coordinate format on ``Dependency.name`` is ``"groupId:artifactId"``
@@ -766,7 +815,7 @@ def discover_pom_xml_dependencies(
         if model.unread_parent:
             record_unread = _leave_unrecorded
         for _, dep in model.dependencies(pom, source, record_unread):
-            if dep.name in reactor.paths and not dep.origin:
+            if not dep.origin and reactor.find(dep.name, dep.version_constraint):
                 filtered += 1
             else:
                 out.append(dep)

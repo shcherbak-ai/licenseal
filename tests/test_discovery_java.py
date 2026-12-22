@@ -31,6 +31,7 @@ from licenseal.discovery.java.pom_xml import (
     discover_pom_xml_dependencies,
 )
 from licenseal.models import DependencyGroup, Ecosystem
+from tests._helpers import _write
 
 # ============================================================================
 # pom.xml — internal helpers
@@ -1389,6 +1390,61 @@ class TestDiscoverWorkspaceLocalArtifacts:
         assert local == set()
 
 
+class TestVersionOfAReferenceToAModule:
+    """A reference to an artifact of the tree is to its module at the module's version only."""
+
+    @pytest.mark.parametrize(
+        ("version", "module"),
+        [
+            ("1.2.0", "old"),
+            ("[1.2.0]", "old"),
+            ("2.0.0-SNAPSHOT", "new"),
+            ("[1.5,3.0)", "new"),
+            ("${revision}", "new"),
+            ("1.2", None),
+            ("1.1.0", None),
+            ("[1.3,2.0-alpha)", None),
+            ("${unknown}", None),
+            # No version: whichever there is.
+            ("", "old"),
+        ],
+    )
+    def test_reference(self, tmp_path, version, module):
+        _write(
+            tmp_path / "new" / "pom.xml",
+            "<project><groupId>g</groupId><artifactId>core</artifactId>"
+            "<version>${revision}</version>"
+            "<properties><revision>2.0.0-SNAPSHOT</revision></properties></project>",
+        )
+        _write(
+            tmp_path / "old" / "pom.xml",
+            "<project><groupId>g</groupId><artifactId>core</artifactId>"
+            "<version>1.2.0</version></project>",
+        )
+        found = _read_reactor(tmp_path, frozenset()).find("g:core", version)
+        assert (found and found.path) == (module and tmp_path / module / "pom.xml")
+
+    def test_dependency(self, tmp_path):
+        _write(
+            tmp_path / "core" / "pom.xml",
+            "<project><groupId>g</groupId><artifactId>core</artifactId>"
+            "<version>2.0</version></project>",
+        )
+        _write(
+            tmp_path / "app" / "pom.xml",
+            "<project><groupId>g</groupId><artifactId>app</artifactId><version>2.0</version>"
+            "<dependencies>"
+            "<dependency><groupId>g</groupId><artifactId>core</artifactId>"
+            "<version>${project.version}</version></dependency>"
+            "<dependency><groupId>g</groupId><artifactId>core</artifactId>"
+            "<version>1.0</version><scope>test</scope></dependency>"
+            "</dependencies></project>",
+        )
+        deps, filtered = discover_pom_xml_dependencies(tmp_path)
+        assert [(d.name, d.version_constraint) for d in deps] == [("g:core", "1.0")]
+        assert filtered == 1
+
+
 class TestDiscoverWorkspaceLocalPomPathsTestFixtureFilter:
     """Test-fixture POMs (under ``src/test/`` or ``src/it/``) must NOT
     be indexed as workspace-local reactor siblings — they frequently
@@ -1414,8 +1470,7 @@ class TestDiscoverWorkspaceLocalPomPathsTestFixtureFilter:
             "<version>1</version></project>",
         )
         result = _read_reactor(tmp_path, frozenset()).paths
-        assert "g:real" in result
-        assert "src" not in result["g:real"].parts  # the real one, not the fixture
+        assert result == {"g:real": {"1": tmp_path / "pom.xml"}}  # not the fixture
 
     def test_place_of_the_scanned_directory_is_no_fixture(self, tmp_path):
         # The scan of a directory under src/test reads its POMs as any other.
@@ -1423,9 +1478,10 @@ class TestDiscoverWorkspaceLocalPomPathsTestFixtureFilter:
         root.mkdir(parents=True)
         _write_pom(
             root / "pom.xml",
-            "<project><groupId>g</groupId><artifactId>real</artifactId></project>",
+            "<project><groupId>g</groupId><artifactId>real</artifactId>"
+            "<version>1</version></project>",
         )
-        assert _read_reactor(root, frozenset()).paths == {"g:real": root / "pom.xml"}
+        assert _read_reactor(root, frozenset()).paths == {"g:real": {"1": root / "pom.xml"}}
 
     def test_src_it_fixture_excluded(self, tmp_path):
         # Maven Invoker plugin convention: ``src/it/<test-name>/pom.xml``.

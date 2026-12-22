@@ -1543,8 +1543,8 @@ _MAX_BOM_DEPTH = 5
 class _PomReader:
     """Reads the parents and the BOMs of the scanned POMs, each once.
 
-    Either is a POM of the scanned tree when one has its coordinate, and is
-    otherwise fetched from Maven Central or one of the fallback registries.
+    Either is a POM of the scanned tree when one has its coordinate, the
+    version included, and is otherwise fetched from Maven Central or one of the fallback registries.
     A repository that a POM names is never asked.
     """
 
@@ -1556,9 +1556,9 @@ class _PomReader:
         self._boms: dict[int, _PomModel] = {}
 
     def _read(self, group_id: str, artifact_id: str, version: str) -> _PomData | None:
-        path = self._reactor.paths.get(f"{group_id}:{artifact_id}")
-        if path is not None:
-            return self._reactor.poms[path]
+        pom = self._reactor.find(f"{group_id}:{artifact_id}", version)
+        if pom is not None:
+            return pom
         coordinate = (group_id, artifact_id, version)
         if not all(coordinate) or "${" in "".join(coordinate):
             return None
@@ -1571,7 +1571,7 @@ class _PomReader:
         model = _PomModel([pom])
         while model.unread_parent and len(model.levels) <= _MAX_PARENT_DEPTH:
             child = model.levels[-1]
-            parent = self._reactor.parent(child)
+            parent = self._reactor.parent(model)
             if parent is None:
                 named = (child.parent_group_id, child.parent_artifact_id, child.parent_version)
                 parent = self._read(*(_expand_properties(part, model.properties) for part in named))
@@ -1603,8 +1603,6 @@ class _PomReader:
         A BOM that cannot be read may manage the artifact, so it is a gap on
         the POM of the tree that imports it, or else on ``manifest``.
         """
-        if f"{key[0]}:{key[1]}" in self._reactor.paths:
-            return None  # A module of the project is no row.
         if searched is None:
             searched = {}
         for level, coordinate in model.imports if depth else ():
@@ -1644,8 +1642,13 @@ def _pom_dependencies(
     What a parent that cannot be read declares is not known. That is a gap on
     the POM that names it, or on the one that inherits from it through a
     published POM.
+
+    A dependency on a module of the tree is in the list. It is no row, but
+    takes precedence over what other dependencies require, as any other does.
     """
     reader = _PomReader(reactor, client, fetcher)
+    # The coordinate of a module can hold a property of a published parent.
+    reactor.index(reader.model)
     out: list[Dependency] = []
     for path, pom in reactor.poms.items():
         model = reader.model(pom)
@@ -1668,8 +1671,7 @@ def _pom_dependencies(
                     continue
                 if not declared.from_profile:
                     stated.add((dep.name, declared.file))
-                if dep.name not in reactor.paths or dep.origin:
-                    out.append(dep)
+                out.append(dep)
             nearer |= stated
     return out
 
@@ -1707,7 +1709,12 @@ def resolve_declared_versions(
     in_poms = _one_of_each(_pom_dependencies(project_path, reactor, client, pom_fetcher))
     return [
         *(d for d in direct_deps if project_path / d.source not in reactor.poms),
-        *(d for d in in_poms if include_dev or d.group != DependencyGroup.DEV),
+        *(
+            d
+            for d in in_poms
+            if (include_dev or d.group != DependencyGroup.DEV)
+            and (d.origin or not reactor.find(d.name, d.version_constraint))
+        ),
     ]
 
 
@@ -1750,10 +1757,10 @@ def _resolve_java_transitive(
 
     Workspace-local filter: multi-module Maven projects link parent →
     submodule via ``<modules>``; sibling artifact coordinates aren't
-    published on Maven Central, so any in-tree ``groupId:artifactId``
-    is filtered from the directs and the deps.dev walk's nodes. It is not
-    from the lockfile, which lists published modules only: Gradle locks no
-    project dependency.
+    published on Maven Central, so an in-tree ``groupId:artifactId`` at the
+    version of its module is filtered from the directs and the deps.dev
+    walk's nodes. It is not from the lockfile, which lists published modules
+    only: Gradle locks no project dependency.
 
     Direct deps whose ``version_constraint`` doesn't parse to a concrete
     Maven pin (range syntax, unresolved ``${…}``, …) are emitted as-is
@@ -1779,7 +1786,6 @@ def _resolve_java_transitive(
     going through respx.
     """
     reactor = _read_reactor(project_path, exclude_paths)
-    workspace_local = reactor.paths
 
     # ---- Declared versions ----
     # ``declared_by`` keeps, for each package and version, the declarations
@@ -1809,7 +1815,7 @@ def _resolve_java_transitive(
         d
         for d in _uncovered_by(out, directs)
         if (include_dev or d.group != DependencyGroup.DEV)
-        and (d.origin or d.name not in workspace_local)
+        and (d.origin or not reactor.find(d.name, d.version_constraint))
     ]
     # A dependency with an origin is a local file: it is a row as it stands,
     # with no subgraph to walk.
@@ -1884,7 +1890,7 @@ def _resolve_java_transitive(
         _record_unread_dependencies(project_path, direct.source, unread)
         declaring = declared_by.get((direct.identity, direct.version_constraint), [direct])
         for node_name, node_version in nodes:
-            if node_name in workspace_local:
+            if reactor.find(node_name, node_version):
                 continue
             identity = Ecosystem.JAVA.identity(node_name)
             key = (identity, node_version)
