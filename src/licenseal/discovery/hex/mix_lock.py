@@ -257,7 +257,7 @@ def parse_mix_lock(
                 ecosystem=Ecosystem.HEX,
                 group=group,
                 depth=0 if is_direct else 1,
-                direct_ancestors=() if is_direct else ancestors.get(normalized, ()),
+                direct_ancestors=ancestors.get(normalized, ()),
                 origin=origin,
                 registry_name=reg_name,
             )

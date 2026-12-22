@@ -630,8 +630,8 @@ class TestNugetLockfileAttribution:
         )
         assert {name: (d.group, d.depth, d.direct_ancestors) for name, d in deps.items()} == {
             "ProdLib": (DependencyGroup.PROD, 0, ()),
-            # Still a direct dependency: depth 0, no ancestors.
-            "DevTool": (DependencyGroup.PROD, 0, ()),
+            # Still a root, which names the other one that reaches it.
+            "DevTool": (DependencyGroup.PROD, 0, ("ProdLib",)),
             "DevChild": (DependencyGroup.PROD, 1, ("DevTool", "ProdLib")),
             "Shared": (DependencyGroup.PROD, 1, ("DevTool", "ProdLib")),
             # No root reaches these any more: kept as PROD, no ancestors.

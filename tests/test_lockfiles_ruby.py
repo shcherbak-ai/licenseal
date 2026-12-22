@@ -299,11 +299,12 @@ class TestOwnGemOfTheLockfile:
             "test-tool": ("dev", 0, ()),
             "test-child": ("dev", 1, ("test-tool",)),
         }
+        # The test tool is named where it has a row.
+        tool = ("test-tool",) if include_dev else ()
         assert rows == {
-            "runtime-gem": ("prod", 0, ()),
-            "core-gem": ("prod", 0, ()),
-            # The test tool is named where it has a row.
-            "child-gem": ("prod", 1, ("runtime-gem", "test-tool")[: 1 + include_dev]),
+            "runtime-gem": ("prod", 0, tool),
+            "core-gem": ("prod", 0, ("acme-core", *tool)),
+            "child-gem": ("prod", 1, ("runtime-gem", *tool)),
             **(dev_rows if include_dev else {}),
         }
 

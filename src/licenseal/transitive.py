@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import contextvars
 import posixpath
-from collections.abc import Callable, Collection, Container, Iterable, Mapping
+from collections.abc import Callable, Collection, Container, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
@@ -490,9 +490,9 @@ def _with_declared_source(row: Dependency, declarations: _Declarations) -> Depen
     declaration (:func:`_covers`) is that direct dep, and it takes the
     declaring manifest as its source. Any other version of a declared
     package, and a row from a source no manifest declares it from, is a
-    transitive: depth 1, with no source and no ancestors of its own, like a
-    ``go.sum`` row for another version of a required module. The declaration
-    it does not satisfy is not covered by it (:func:`_uncovered_by`).
+    transitive: depth 1, with no source, like a ``go.sum`` row for another
+    version of a required module. The declaration it does not satisfy is not
+    covered by it (:func:`_uncovered_by`).
 
     A transitive row, and a row whose package no manifest declares, is
     returned as it is.
@@ -501,8 +501,38 @@ def _with_declared_source(row: Dependency, declarations: _Declarations) -> Depen
         return row
     declared = _declaration_for(row, declarations)
     if declared is None and (row.ecosystem, row.registry_identity) in declarations:
-        return replace(row, depth=1, direct_ancestors=())
+        return replace(row, depth=1)
     return _stamped(row, declared)
+
+
+def _with_direct_ancestors(rows: list[Dependency], declarations: _Declarations) -> list[Dependency]:
+    """Leave the direct deps of the report as the only ancestors of one lockfile's rows.
+
+    A lockfile parser goes by the names that the manifests declare: it lists
+    each package of such a name as an ancestor of what it reaches, at whatever
+    version and from whatever source the lockfile holds it, and gives it the
+    ancestors of its own. ``rows`` are settled already
+    (:func:`_with_declared_source`), which tells the direct deps among them.
+    Those have no ancestors. The others keep the names of direct deps only:
+    whatever requires a package that is none reaches all that it reaches.
+
+    A lockfile entry without a row is a direct dep as well when a manifest
+    declares it with an origin, as it does a project reference that a NuGet
+    lockfile lists.
+    """
+    locked = {(row.ecosystem, row.identity) for row in rows}
+    direct = {(row.ecosystem, row.identity) for row in rows if row.depth == 0}
+    located = {
+        (d.ecosystem, d.identity) for group in declarations.values() for d in group if d.origin
+    }
+    roots = direct | (located - locked)
+
+    def _ancestors(row: Dependency) -> Iterator[str]:
+        for name in row.direct_ancestors if row.depth else ():
+            if (row.ecosystem, row.ecosystem.identity(name)) in roots:
+                yield name
+
+    return [replace(row, direct_ancestors=tuple(_ancestors(row))) for row in rows]
 
 
 def _uncovered_by(
@@ -620,9 +650,10 @@ def resolve_transitive(
     # manifest that asks for the version the row holds.
     declarations = _declarations(direct_deps)
 
-    def _settle(rows: list[Dependency]) -> list[Dependency]:
-        """Settle the rows of an ecosystem's lockfiles against the declarations."""
-        return [_with_declared_source(d, declarations) for d in rows]
+    def _settle(rows: Iterable[Dependency]) -> list[Dependency]:
+        """Settle the rows of one lockfile against the declarations."""
+        settled = [_with_declared_source(d, declarations) for d in rows]
+        return _with_direct_ancestors(settled, declarations)
 
     def _scopes(
         ecosystem: Ecosystem, seeds: list[Dependency]
@@ -708,16 +739,14 @@ def resolve_transitive(
     if py_locks:
         locked: list[Dependency] = []
         for py_lock in py_locks:
-            locked.extend(
-                parse_python_lockfile(
-                    py_lock,
-                    prod_root_names=names_by_group(Ecosystem.PYTHON, DependencyGroup.PROD),
-                    dev_root_names=names_by_group(Ecosystem.PYTHON, DependencyGroup.DEV),
-                    include_dev=include_dev,
-                    scan_root=project_path,
-                )
+            lock_deps = parse_python_lockfile(
+                py_lock,
+                prod_root_names=names_by_group(Ecosystem.PYTHON, DependencyGroup.PROD),
+                dev_root_names=names_by_group(Ecosystem.PYTHON, DependencyGroup.DEV),
+                include_dev=include_dev,
+                scan_root=project_path,
             )
-        locked = _settle(locked)
+            locked.extend(_settle(lock_deps))
         out.extend(locked)
         out.extend(_walk_uncovered(Ecosystem.PYTHON, locked, set()))
         handled.add(Ecosystem.PYTHON)
@@ -726,16 +755,14 @@ def resolve_transitive(
     if npm_locks:
         locked = []
         for npm_lock in npm_locks:
-            locked.extend(
-                parse_npm_lockfile(
-                    npm_lock,
-                    prod_root_names=names_by_group(Ecosystem.NPM, DependencyGroup.PROD),
-                    dev_root_names=names_by_group(Ecosystem.NPM, DependencyGroup.DEV),
-                    include_dev=include_dev,
-                    scan_root=project_path,
-                )
+            lock_deps = parse_npm_lockfile(
+                npm_lock,
+                prod_root_names=names_by_group(Ecosystem.NPM, DependencyGroup.PROD),
+                dev_root_names=names_by_group(Ecosystem.NPM, DependencyGroup.DEV),
+                include_dev=include_dev,
+                scan_root=project_path,
             )
-        locked = _settle(locked)
+            locked.extend(_settle(lock_deps))
         out.extend(locked)
         out.extend(_walk_uncovered(Ecosystem.NPM, locked, set()))
         handled.add(Ecosystem.NPM)
@@ -765,7 +792,7 @@ def resolve_transitive(
                 origins=cargo.sourceless(root, rust_direct),
                 scanned=cargo.crates,
             )
-            locked.extend(lock_deps)
+            locked.extend(_settle(lock_deps))
             # A crate of the scan is in the lockfile of its workspace whether
             # or not something requires it. It stands for a declaration of
             # that workspace only: another one that asks for the name by
@@ -777,7 +804,6 @@ def resolve_transitive(
                 if row.identity not in cargo.crates
                 or any(d.identity == row.identity and _meets(row, d) is not False for d in asked)
             )
-        locked = _settle(locked)
         out.extend(locked)
         # A crate built from an unrecorded path is covered by name: crates.io
         # is not asked about it, whatever version its declaration asks for.
@@ -840,6 +866,14 @@ def resolve_transitive(
     # resolved dep.
     composer_locks = find_composer_lockfiles(project_path, exclude_paths=exclude_paths)
     if composer_locks:
+
+        def _with_requiring_source(row: Dependency, required_in: Mapping[str, str]) -> Dependency:
+            if row.depth or (Ecosystem.PHP, row.registry_identity) in declarations:
+                return row
+            if row.identity in required_in:
+                return replace(row, source=required_in[row.identity])
+            return replace(row, depth=1)
+
         locked: list[Dependency] = []
         stand_ins: list[Dependency] = []
         for composer_lock in composer_locks:
@@ -850,26 +884,16 @@ def resolve_transitive(
                 include_dev=include_dev,
                 scan_root=project_path,
             )
-            locked.extend(lock_deps)
-            stand_ins.extend(lock_stand_ins)
-        locked = _settle(locked)
-        stand_ins = _settle(stand_ins)
-        # The manifest whose requirement a locked package meets in the place
-        # of the package it names.
-        required_in: dict[str, str] = {}
-        for stand_in in stand_ins:
-            if stand_in.source:
-                for provider in stand_in.direct_ancestors:
-                    required_in.setdefault(Ecosystem.PHP.identity(provider), stand_in.source)
-
-        def _with_requiring_source(row: Dependency) -> Dependency:
-            if row.depth or (Ecosystem.PHP, row.registry_identity) in declarations:
-                return row
-            if row.identity in required_in:
-                return replace(row, source=required_in[row.identity])
-            return replace(row, depth=1)
-
-        locked = [_with_requiring_source(d) for d in locked]
+            # The manifest whose requirement a locked package meets in the
+            # place of the package it names.
+            required_in: dict[str, str] = {}
+            for stand_in in lock_stand_ins:
+                stand_in = _with_declared_source(stand_in, declarations)
+                stand_ins.append(stand_in)
+                if stand_in.source:
+                    for provider in stand_in.direct_ancestors:
+                        required_in.setdefault(Ecosystem.PHP.identity(provider), stand_in.source)
+            locked.extend(_settle(_with_requiring_source(d, required_in) for d in lock_deps))
         out.extend(locked)
         out.extend(_walk_uncovered(Ecosystem.PHP, [*locked, *stand_ins], set()))
         handled.add(Ecosystem.PHP)
@@ -900,9 +924,10 @@ def resolve_transitive(
             # (one in-tree gem referencing another). An entry from the
             # registry is the published gem, whatever is in the tree.
             locked.extend(
-                d for d in lock_deps if not is_own_by_name(d.identity, d.origin, ruby_workspace)
+                _settle(
+                    d for d in lock_deps if not is_own_by_name(d.identity, d.origin, ruby_workspace)
+                )
             )
-        locked = _settle(locked)
         out.extend(locked)
         out.extend(_walk_uncovered(Ecosystem.RUBY, locked, set()))
         if include_dev:
@@ -937,7 +962,7 @@ def resolve_transitive(
         on_a_path = any(d.origin != UNRECORDED for d in production_paths)
         unlocated = {d.identity for d in production_paths if d.origin == UNRECORDED}
 
-        locked = []
+        hex_rows: list[list[Dependency]] = []
         partly_read = partly_read_files("mix.exs")
         for mix_lock in mix_locks:
             # A mix.lock does not say which of its packages the project itself
@@ -947,7 +972,7 @@ def resolve_transitive(
             hides_a_root = on_a_path or any(
                 mix_lock.parent in mix_exs.parents for mix_exs in partly_read
             )
-            locked.extend(
+            hex_rows.append(
                 parse_mix_lock(
                     mix_lock,
                     direct_names=direct_hex_names,
@@ -958,12 +983,16 @@ def resolve_transitive(
                 )
             )
         for rebar_lock in rebar_locks:
-            locked.extend(parse_rebar_lock(rebar_lock, scan_root=project_path))
+            hex_rows.append(parse_rebar_lock(rebar_lock, scan_root=project_path))
         # Drop workspace-internal entries (umbrella siblings). An entry from
         # hex.pm is the published package, whatever is in the tree.
-        locked = _settle(
-            [d for d in locked if not is_own_by_name(d.identity, d.origin, hex_workspace)]
-        )
+        locked = [
+            row
+            for rows in hex_rows
+            for row in _settle(
+                d for d in rows if not is_own_by_name(d.identity, d.origin, hex_workspace)
+            )
+        ]
         out.extend(locked)
 
         def _is_locked_path_dep(dep: Dependency) -> bool:
@@ -990,25 +1019,23 @@ def resolve_transitive(
             (parse_packrat_lock, packrat_locks),
         ):
             for r_lock in r_locks:
+                lock_deps = parse_r_lock(
+                    r_lock,
+                    direct_names=direct_r_names,
+                    dev_direct_names=dev_direct_r_names,
+                    include_dev=include_dev,
+                    scan_root=project_path,
+                )
+                # Drop workspace-internal entries (siblings of a multi-package
+                # repository). An entry from CRAN is the published package,
+                # whatever is in the tree.
                 locked.extend(
-                    parse_r_lock(
-                        r_lock,
-                        direct_names=direct_r_names,
-                        dev_direct_names=dev_direct_r_names,
-                        include_dev=include_dev,
-                        scan_root=project_path,
+                    _settle(
+                        d
+                        for d in lock_deps
+                        if not is_own_by_name(d.identity, d.origin, r_workspace, labels=True)
                     )
                 )
-        # Drop workspace-internal entries (siblings of a multi-package
-        # repository). An entry from CRAN is the published package, whatever
-        # is in the tree.
-        locked = _settle(
-            [
-                d
-                for d in locked
-                if not is_own_by_name(d.identity, d.origin, r_workspace, labels=True)
-            ]
-        )
         out.extend(locked)
         out.extend(_walk_uncovered(Ecosystem.R, locked, set()))
         handled.add(Ecosystem.R)
@@ -1204,15 +1231,15 @@ def _resolve_go_transitive(
         node = _go_key(module_path)
         if not _reported(node):
             continue
-        is_root = node in prod_roots or node in dev_roots
+        is_direct = (module_path, version) in direct_sources
         out.append(
             Dependency(
                 name=module_path,
                 version_constraint=version,
                 ecosystem=Ecosystem.GO,
                 group=_group(node),
-                depth=0 if (module_path, version) in direct_sources else 1,
-                direct_ancestors=() if is_root else ancestors.get(node, ()),
+                depth=0 if is_direct else 1,
+                direct_ancestors=() if is_direct else ancestors.get(node, ()),
                 source=direct_sources.get((module_path, version), ""),
             )
         )
@@ -1380,8 +1407,9 @@ def _resolve_dotnet_transitive(
     # case. An ancestor has the name of the row it stands for.
     project_names = {d.identity: d.name for d in direct_dotnet_deps if d.origin}
     nuget_locks = find_nuget_lockfiles(project_path, exclude_paths=exclude_paths)
-    listed: list[Dependency] = []
+    out: list[Dependency] = []
     for nuget_lock in nuget_locks:
+        listed: list[Dependency] = []
         for dep in parse_nuget_lockfile(
             nuget_lock,
             prod_root_names=direct_prod_names,
@@ -1390,8 +1418,8 @@ def _resolve_dotnet_transitive(
         ):
             ancestors = (project_names.get(_dotnet_key(a), a) for a in dep.direct_ancestors)
             dep = replace(dep, direct_ancestors=tuple(sorted(ancestors)))
-            listed.append(_as_locked(dep))
-    out = [_with_declared_source(row, declarations) for row in listed]
+            listed.append(_with_declared_source(_as_locked(dep), declarations))
+        out.extend(_with_direct_ancestors(listed, declarations))
 
     # ---- Paket lockfile path ----
     # Every entry is a row, at its pinned version and in its own group. The

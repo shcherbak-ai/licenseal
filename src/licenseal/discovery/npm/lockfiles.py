@@ -259,7 +259,7 @@ class _LockGraph:
                     dep,
                     group=group,
                     depth=0 if is_root else dep.depth,
-                    direct_ancestors=() if is_root else ancestors_by_name.get(key, ()),
+                    direct_ancestors=ancestors_by_name.get(key, ()),
                 )
             )
         return out

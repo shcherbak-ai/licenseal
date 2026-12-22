@@ -563,7 +563,7 @@ def parse_uv_lock(
                 ecosystem=Ecosystem.PYTHON,
                 group=group,
                 depth=0 if is_root else 1,
-                direct_ancestors=() if is_root else ancestors_by_name.get(normalized, ()),
+                direct_ancestors=ancestors_by_name.get(normalized, ()),
                 origin=origin,
             )
         )
@@ -687,7 +687,7 @@ def parse_poetry_lock(
                 ecosystem=Ecosystem.PYTHON,
                 group=group,
                 depth=0 if is_root else 1,
-                direct_ancestors=() if is_root else ancestors_by_name.get(normalized, ()),
+                direct_ancestors=ancestors_by_name.get(normalized, ()),
                 origin=origin,
             )
         )

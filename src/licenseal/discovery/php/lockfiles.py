@@ -334,7 +334,7 @@ def parse_composer_lockfile(
                 _php_dependency(entry.name, entry.version),
                 group=DependencyGroup.PROD if is_prod else DependencyGroup.DEV,
                 depth=0 if is_direct else 1,
-                direct_ancestors=() if is_direct else ancestors.get(entry.key, ()),
+                direct_ancestors=ancestors.get(entry.key, ()),
                 origin=entry.origin,
             )
         )

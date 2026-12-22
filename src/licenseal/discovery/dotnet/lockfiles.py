@@ -331,9 +331,9 @@ def parse_nuget_lockfile(
     * reachable from no root → PROD with no ancestors, the conservative
       default, and so is what it requires.
 
-    A root is depth 0 with no ancestors. Any other package is depth 1 and
-    lists every root in the report that reaches it. Edges are keyed by name,
-    so they are unioned across the versions of a package the lockfile holds.
+    A root is depth 0 and any other package depth 1. Each lists every other
+    root in the report that reaches it. Edges are keyed by name, so they are
+    unioned across the versions of a package the lockfile holds.
 
     An unreadable file yields nothing; an unparseable one is also recorded
     as an analysis gap.
@@ -389,7 +389,7 @@ def parse_nuget_lockfile(
                 ecosystem=Ecosystem.DOTNET,
                 group=group,
                 depth=0 if is_root else 1,
-                direct_ancestors=() if is_root else ancestors.get(lower, ()),
+                direct_ancestors=ancestors.get(lower, ()),
             )
         )
     return out

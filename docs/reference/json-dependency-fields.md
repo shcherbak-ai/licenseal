@@ -18,7 +18,7 @@ String fields are reported verbatim: the table and Markdown formats escape contr
 | `ecosystem` | `"python"` \| `"npm"` \| `"rust"` \| `"go"` \| `"java"` \| `"dotnet"` \| `"php"` \| `"ruby"` \| `"hex"` \| `"r"` | Ecosystem of the package. |
 | `group` | `"prod"` \| `"dev"` | Production or development. A transitive is `prod` when a production dependency pulls it in. |
 | `depth` | int | `0` for a direct dependency, `1` for a transitive. A binary direct/transitive signal, not a tree level. Every entry from a `gradle.lockfile` or a `paket.lock` is `0`: those files do not tell direct from transitive. |
-| `direct_ancestors` | array of string | Depth-0 dependencies that pull this entry in (sorted). Empty for a direct dependency, and for a transitive whose ancestors the lockfile does not tell. |
+| `direct_ancestors` | array of string | Depth-0 dependencies that pull this entry in (sorted). Empty for a direct dependency, and for a transitive that no direct dependency is known to pull in. |
 | `is_transitive` | bool | Equivalent to `depth > 0`. |
 | `source` | string | Path, relative to the scanned directory, of the manifest that declares the direct dependency (e.g. `pyproject.toml`, `requirements-dev.txt`, `packages/foo/Cargo.toml`). Uses forward slashes on all platforms. Empty for a transitive, and for a lockfile package that no scanned manifest declares at its version (such a package of a `paket.lock` carries the path of the `paket.lock`). |
 | `source_url` | string | Identical to `source`, for use as a relative link; it is not percent-encoded. |

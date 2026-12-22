@@ -4798,11 +4798,11 @@ class TestCargoLockSources:
         rows = _rows(data)
         assert all(rows[name]["license"] == "UNKNOWN" for name in self._OFF_REGISTRY)
         assert all(rows[name]["license"] == "MIT" for name in self._REGISTRY)
-        # What a git or path crate pulls in from the registry names it, and
-        # so does what the project's own path crate pulls in.
+        # What a git or path crate pulls in from the registry names it. The
+        # project's own path crate has no row to name.
         assert rows["via-git"]["direct_ancestors"] == ["git-fork"]
         assert rows["via-path"]["direct_ancestors"] == ["dir-outside"]
-        assert rows["via-own"]["direct_ancestors"] == ["dir-inside"]
+        assert rows["via-own"]["direct_ancestors"] == []
         assert rows["deep-patch"]["direct_ancestors"] == ["regular"]
         assert rows["git-fork"]["source"] == "Cargo.toml"
         assert _requests_mentioning(*self._OFF_REGISTRY, "dir-inside") == []
@@ -6343,11 +6343,11 @@ class TestExcludedDirectoryInTheLockfilePass:
         _mock_crate("forked", "0.3.0", "GPL-3.0-only")
         _refuse_everything_else()
 
-        # Walked: the project's own crate. No row, and it is still named by
-        # the registry crate it pulls in.
+        # Walked: the project's own crate. No row, so the registry crate it
+        # pulls in is there and names none.
         _, data = _check_json(project, "--no-strict")
         assert "forked" not in _rows(data)
-        assert _rows(data)["via-fork"]["direct_ancestors"] == ["forked"]
+        assert _rows(data)["via-fork"]["direct_ancestors"] == []
 
         # Excluded: nothing scans it, so it is a row, at the version the
         # lockfile records for it.

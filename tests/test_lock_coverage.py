@@ -213,9 +213,10 @@ class TestStaleLockfile:
             # What the manifest asks for, picked from the registry.
             ("shared", "==2.1.0"): (0, "pyproject.toml", True, ()),
             ("new-child", "==1.0.0"): (1, "", True, ("shared",)),
-            # What the lockfile still holds: not the declared dependency.
+            # What the lockfile still holds: not the declared dependency, which
+            # does not pull it in.
             ("shared", "==1.0.0"): (1, "", False, ()),
-            ("old-child", "==1.0.0"): (1, "", False, ("shared",)),
+            ("old-child", "==1.0.0"): (1, "", False, ()),
         }
         assert missing == ["pyproject.toml"]
 
@@ -277,7 +278,7 @@ class TestStaleLockfile:
         assert _shape(rows) == {
             ("shared", ""): (0, "pyproject.toml", False, ()),
             ("shared", "==1.0.0"): (1, "", False, ()),
-            ("old-child", "==1.0.0"): (1, "", False, ("shared",)),
+            ("old-child", "==1.0.0"): (1, "", False, ()),
         }
         assert missing == ["pyproject.toml"]
         assert respx.calls.call_count == 0
@@ -392,7 +393,7 @@ class TestDisjointConstraints:
         shape = _shape(rows)
         assert shape["host", "==1.0.0"] == (0, "pyproject.toml", False, ())
         # The lockfile's 1.0.0 is not what the service declares.
-        assert shape["shared", "==1.0.0"] == (1, "", False, ())
+        assert shape["shared", "==1.0.0"] == (1, "", False, ("host",))
         # The pin is exact, so the version is not an estimate; its graph is.
         assert shape["shared", "==2.0.0"] == (0, "service/pyproject.toml", False, ())
         assert shape["extra-child", "==1.0.0"] == (1, "", True, ("shared",))
@@ -422,7 +423,7 @@ class TestDisjointConstraints:
             ("shared", "==2.1.0"): (0, "package.json", False, ()),
             ("host", "==1.0.0"): (0, "package.json", False, ()),
             # The copy nested under ``host`` is not the declared dependency.
-            ("shared", "==1.4.0"): (1, "", False, ()),
+            ("shared", "==1.4.0"): (1, "", False, ("host",)),
         }
         assert missing == []
         assert respx.calls.call_count == 0
@@ -1144,7 +1145,7 @@ class TestCoverageRule:
         row = self._locked("==2.5", direct_ancestors=("x",), group=DependencyGroup.PROD)
 
         demoted = _with_declared_source(row, _declarations([unmet]))
-        assert (demoted.depth, demoted.source, demoted.direct_ancestors) == (1, "", ())
+        assert (demoted.depth, demoted.source, demoted.direct_ancestors) == (1, "", ("x",))
 
         # Nobody declares it: the row is the lockfile parser's own call.
         assert _with_declared_source(row, {}) is row
