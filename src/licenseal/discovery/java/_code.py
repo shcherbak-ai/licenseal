@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Iterator
 
 from licenseal.discovery._tokens import LONGEST_NAMED_VALUE, Code, Kind, Scanner, Token
 
@@ -41,6 +42,17 @@ _LEADING_OPERATORS = frozenset({".", "?.", "?:", "&&", "||"})
 _NAMING_BLOCKS = frozenset({"ext", "buildscript", "allprojects", "dependencies"})
 # ``ext.version = …`` and ``project.version = …`` set such a name too.
 _NAMING_RECEIVERS = frozenset({"ext", "project"})
+
+# What a statement holds before the parentheses that declare names: those of a
+# function, of a loop, of a value taken apart. A Groovy method can have the
+# type of its result there and nothing else.
+_DECLARING_RE = re.compile(
+    r"fun|for|catch|class|constructor|val|var|def|void|boolean|int|static|final|private|public"
+    r"|protected"
+)
+_TYPE_END_RE = re.compile(r"[A-Z]\w*|[>\]]")
+# What follows a name that is declared, and does not follow its type.
+_AFTER_DECLARED = frozenset({",", ")", "=", ":", "in", "->"})
 
 
 class _Scanner(Scanner):
@@ -173,6 +185,46 @@ def read_gradle(text: str, *, kotlin: bool) -> Code:
     return _Scanner(text, kotlin=kotlin).scan()
 
 
+def _parameters(code: Code) -> Iterator[str]:
+    """The names that functions, closures, and loops declare for the code in them."""
+    # The parameter of a closure that declares none.
+    yield "it"
+    # Whether the next parenthesis opens a list of them, and where one ends.
+    expected, end = False, 0
+    for at, token in enumerate(code.tokens):
+        text = code.text(at)
+        if text == "in":
+            # Behind it stands what a loop goes over.
+            end = 0
+        elif at < end:
+            yield from _declared(code, at)
+        elif text == "(" and expected:
+            end = code.closes[at]
+        elif text == "->":
+            before = at - 1
+            while code.kind(before) not in (None, Kind.BREAK) and code.text(before) not in (
+                "{",
+                "->",
+            ):
+                yield from _declared(code, before)
+                before -= 1
+        if token.kind is Kind.BREAK or text in ("(", "{", "=", "by"):
+            expected = False
+        elif _DECLARING_RE.fullmatch(text) or (
+            _TYPE_END_RE.fullmatch(text) and code.kind(at + 1) is Kind.NAME
+        ):
+            expected = True
+
+
+def _declared(code: Code, at: int) -> Iterator[str]:
+    """The name that a token in a list of parameters is, unless it is a type or a mark."""
+    token = code.tokens[at]
+    if token.kind is Kind.LABEL or (
+        token.kind is Kind.NAME and code.text(at + 1) in _AFTER_DECLARED
+    ):
+        yield token.text
+
+
 def static_values(code: Code) -> dict[str, str]:
     """The names that the build file gives one value, a string written out, and no other.
 
@@ -182,7 +234,8 @@ def static_values(code: Code) -> dict[str, str]:
     ``version = "1.0"`` is an argument of a call, not a name that is set.
     """
     openers = {close: at for at, close in enumerate(code.closes) if close != at}
-    assigned: Counter[str] = Counter()
+    # A parameter hides the name that is set outside it.
+    assigned = Counter(_parameters(code))
     values: dict[str, str] = {}
     # The brackets around the current token, innermost last: where each ends,
     # what opens it, and whether the names set in it are read.
@@ -194,11 +247,9 @@ def static_values(code: Code) -> dict[str, str]:
             callee = at - 1 if code.text(at - 1) != ")" else openers.get(at - 1, 0) - 1
             naming = token.text == "{" and code.text(callee) in _NAMING_BLOCKS
             blocks.append((code.closes[at], token.text, blocks[-1][2] and naming))
-        elif token.text == "->" and code.kind(at - 1) is Kind.NAME:
-            # The parameter of a closure hides the name set outside it.
-            assigned[code.text(at - 1)] += 1
-        elif code.text(at) in ("=", "+=") and blocks[-1][1] == "{":
+        elif code.text(at) in ("=", "+=", "by") and blocks[-1][1] == "{":
             # In ``val version: String = "1.0"`` the type is between the two.
+            # Kotlin's ``by`` takes the value from somewhere else.
             typed = code.kind(at - 2) is Kind.LABEL
             name = code.tokens[at - 2].text if typed else code.text(at - 1)
             before = at - 3 if typed else at - 2

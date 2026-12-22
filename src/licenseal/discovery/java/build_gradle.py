@@ -26,7 +26,8 @@ string coordinate (``@aar``, ``@jar``), and the ``ext`` key of the map form,
 name the artifact type: which file of the module the build uses. It is not
 part of the version, so a coordinate is the same dependency with and without
 it. A name in a coordinate (``$libVersion``) is read when the same file gives
-it one string and no other (:func:`~._code.static_values`).
+it one string and no other, and no parameter has the name
+(:func:`~._code.static_values`).
 
 What only the running build knows is recorded as an analysis gap, with
 whatever part is written out: a coordinate with an unknown version is emitted
@@ -152,6 +153,8 @@ def _config_to_group(config: str) -> DependencyGroup | None:
 # What a group and an artifact name are made of. Text that holds a ``$``, a
 # colon, or a space is neither.
 _COORDINATE_NAME_RE = re.compile(r"[A-Za-z0-9_.\-]+")
+# One of them with a part that only the build knows.
+_UNKNOWN_NAME_RE = re.compile(r"(?:[A-Za-z0-9_.\-]|\$\{[^{}]*+\})++")
 # ``$name`` and ``${name}`` in a string.
 _INTERPOLATION_RE = re.compile(r"\$(?:\{([^{}]*+)\}|([^\W\d]\w*+))")
 
@@ -169,6 +172,9 @@ _NOT_MODULES = frozenset(
 )
 # The objects of a build script whose methods are called by name alone as well.
 _RECEIVERS = frozenset({"project", "rootProject", "parent", "layout", "dependencies"})
+# The configurations whose name has no other use in a build file, as ``api``
+# and ``shadow`` have.
+_PLAIN_CONFIGURATION_RE = re.compile(r"\w*[iI]mplementation|\w+Only")
 # The names that can stand before a declaration in the same statement.
 _BEFORE_STATEMENT = frozenset({"else", "return", "do"})
 # Where a ``version { … }`` block states the version, by precedence.
@@ -203,16 +209,25 @@ class _BuildFileReader:
             if declaration is None:
                 at += 1
                 continue
-            group, arguments, end = declaration
-            complete = self._read_arguments(arguments, group)
-            # Outside a ``dependencies`` block a configuration's name can mean
-            # something else, and a constraint adds no dependency.
-            if not complete and ends["constraints"] < at < ends["dependencies"]:
+            configuration, group, arguments, end = declaration
+            complete, has_coordinate = self._read_arguments(arguments, group)
+            # Outside a ``dependencies`` block, in a function that the block
+            # calls, a configuration's name can mean something else. A
+            # constraint adds no dependency.
+            declares = (
+                at < ends["dependencies"]
+                or has_coordinate
+                or _PLAIN_CONFIGURATION_RE.fullmatch(configuration) is not None
+            )
+            if not complete and declares and at > ends["constraints"]:
                 self.unread.add((group, at < max(ends["subprojects"], ends["allprojects"])))
             at = end
 
-    def _declaration(self, at: int) -> tuple[DependencyGroup, list[Range], int] | None:
-        """The call of a configuration at ``at``: its group, its arguments, and what follows it."""
+    def _declaration(self, at: int) -> tuple[str, DependencyGroup, list[Range], int] | None:
+        """The call of a configuration at ``at``.
+
+        Its name, its group, its arguments, and the position after it.
+        """
         code = self.code
         before = code.text(at - 1)
         if before in (".", "?."):
@@ -230,17 +245,17 @@ class _BuildFileReader:
             )
         else:
             is_call = token.kind is Kind.STRING and in_parentheses
-        if is_call and token.text == "add" and in_parentheses:
-            # ``add("implementation", …)``.
+        if is_call and token.text == "add":
+            # ``add("implementation", …)``, in Groovy without parentheses too.
             arguments, end = self._arguments(at + 1)
-            configuration = code.tokens[arguments[0][0]] if arguments else token
-            group = _config_to_group(configuration.text)
+            token = code.tokens[arguments[0][0]] if arguments else token
             arguments = arguments[1:]
-        elif is_call and (group := _config_to_group(token.text)):
+        elif is_call and _config_to_group(token.text):
             arguments, end = self._arguments(at + 1)
         else:
             return None
-        return (group, arguments, end) if group and arguments else None
+        group = _config_to_group(token.text)
+        return (token.text, group, arguments, end) if group and arguments else None
 
     def _arguments(self, start: int) -> tuple[list[Range], int]:
         """The arguments of a call, which start at ``start``, and the position after them."""
@@ -257,12 +272,16 @@ class _BuildFileReader:
             at = code.closes[at] + 1
         return code.split(start, at), at
 
-    def _read_arguments(self, arguments: list[Range], group: DependencyGroup) -> bool:
-        """Read the modules a configuration is given. False when something in them is unknown."""
+    def _read_arguments(self, arguments: list[Range], group: DependencyGroup) -> tuple[bool, bool]:
+        """Read the modules a configuration is given.
+
+        Returns whether all of them are known, and whether one that is not has
+        the form of a coordinate.
+        """
         code = self.code
         closures = [part for part in arguments if code.text(part[0]) == "{"]
         rich_version = self._rich_version(*closures[-1]) if closures else ""
-        complete = True
+        complete, has_coordinate = True, False
         for module in self._modules([part for part in arguments if code.text(part[0]) != "{"]):
             group_id, name, version = module or ("", "", "")
             if _COORDINATE_NAME_RE.fullmatch(group_id) and _COORDINATE_NAME_RE.fullmatch(name):
@@ -271,7 +290,8 @@ class _BuildFileReader:
                 complete = complete and "$" not in version and "\\" not in version
             else:
                 complete = False
-        return complete
+                has_coordinate |= all(map(_UNKNOWN_NAME_RE.fullmatch, (group_id, name)))
+        return complete, has_coordinate
 
     def _modules(self, arguments: list[Range]) -> Iterator[tuple[str, str, str] | None]:
         """Group, name, and version of each module in ``arguments``, ``None`` for one not read."""

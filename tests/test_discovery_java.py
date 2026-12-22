@@ -1755,6 +1755,9 @@ class TestBuildGradleDeclarationForms:
             ("implementation '''g:a:1.0'''", ["g:a:1.0"]),
             ('implementation """g:a:1.0"""', ["g:a:1.0"]),
             ("add('implementation', 'g:a:1.0')", ["g:a:1.0"]),
+            ("add 'implementation', 'g:a:1.0'", ["g:a:1.0"]),
+            ("add 'implementation', group: 'g', name: 'a', version: '1.0'", ["g:a:1.0"]),
+            ("add 'implementation', 'g:a:1.0', { transitive = false }", ["g:a:1.0"]),
             ("implementation testFixtures('g:a:1.0')", ["g:a:1.0"]),
             ("implementation project.dependencies.create('g:a:1.0') { }", ["g:a:1.0"]),
             ("if (modern) implementation 'g:a:1.0'", ["g:a:1.0"]),
@@ -1939,7 +1942,6 @@ class TestBuildGradleNamedValues:
             "def v =",
             "if (modern) { ext.v = '1.0' }",
             "android { v = '1.0' }",
-            "def v = '1.0'\n['2.0'].each { v -> }",
             f"def v = '{'1' * 2000}'",
         ],
     )
@@ -1947,6 +1949,99 @@ class TestBuildGradleNamedValues:
         build = _parse_build_gradle(f'dependencies {{ implementation "g:a:$v" }}\n{code}\n')
         assert [declared[:3] for declared in build.declared] == [("g", "a", "${v}")]
         assert build.unread
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "['2.0'].each { v -> }",
+            "['2.0'].eachWithIndex { String v, int i -> }",
+            "['2.0'].each {\n  v = '3.0',\n  w -> }",
+            "for (v in ['2.0']) { }",
+            "for (String v : ['2.0']) { }",
+            "for (String v: ['2.0']) { }",
+            "try { } catch (Exception v) { }",
+            "def f(v) { }",
+            "def f(w, final String v = '2.0')\n{\n}",
+            "String f(String v) { }",
+            "List<String> f(List<String> v) { }",
+            "def (v, w) = ['2.0', '3.0']",
+        ],
+    )
+    def test_parameter_hides_the_value(self, code: str):
+        # The declaration can stand in the code that the parameter is for.
+        build = _parse_build_gradle(
+            f"def v = '1.0'\n{code}\ndependencies {{ implementation \"g:a:$v\" }}\n"
+        )
+        assert [declared[:3] for declared in build.declared] == [("g", "a", "${v}")]
+        assert build.unread
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            'listOf("2.0").forEach { v -> }',
+            'listOf("2.0").forEach { v: String -> }',
+            'mapOf("a" to "2.0").forEach { (name, v) -> }',
+            'mapOf("a" to "2.0").forEach { (v, name) -> }',
+            "for (v: String in versions) { }",
+            "for ((name, v) in versions) { }",
+            "fun f(v: String) { }",
+            'fun DependencyHandler.f(w: Int, v : String = "2.0") = w',
+            "class Versions(val v: String)",
+            'val (name, v) = "a" to "2.0"',
+            "buildscript { val v: String by project }",
+        ],
+    )
+    def test_parameter_hides_the_value_in_kotlin(self, code: str):
+        build = _parse_build_gradle(
+            f'val v = "1.0"\n{code}\ndependencies {{ implementation("g:a:$v") }}\n', kotlin=True
+        )
+        assert [declared[:3] for declared in build.declared] == [("g", "a", "${v}")]
+        assert build.unread
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "for (w in [v, '2.0']) { }",
+            "if (v) { }",
+            "register(v) { println v }",
+            "def f = create(v)",
+            "versions.each { w -> check(v) }",
+            "def f(w) { return check(v) }",
+        ],
+    )
+    def test_use_of_a_name_does_not_hide_its_value(self, code: str):
+        build = _parse_build_gradle(
+            f"def v = '1.0'\n{code}\ndependencies {{ implementation \"g:a:$v\" }}\n"
+        )
+        assert [declared[:3] for declared in build.declared] == [("g", "a", "1.0")]
+        assert not build.unread
+
+    def test_parameter_that_a_closure_has_by_itself(self):
+        build = _parse_build_gradle(
+            "def it = 'a'\ndependencies { ['b'].each { implementation \"g:$it:1.0\" } }\n"
+        )
+        assert (build.declared, len(build.unread)) == ([], 1)
+
+    @pytest.mark.parametrize(
+        ("declaration", "is_gap"),
+        [
+            ('add("implementation", "g:$lib:1.0")', True),
+            ('implementation("$lib:a:1.0")', True),
+            ('api("g:$lib:1.0")', True),
+            ("implementation(lib)", True),
+            ("testRuntimeOnly(lib)", True),
+            # No dependency has to be meant by these.
+            ("api(lib)", False),
+            ('api("https://example.invalid/$lib")', False),
+        ],
+    )
+    def test_declaration_in_a_function(self, declaration: str, is_gap: bool):
+        # A ``dependencies`` block calls it, so the declaration is in none.
+        build = _parse_build_gradle(
+            f'val lib = "a"\nfun DependencyHandler.add(lib: String) {{ {declaration} }}\n',
+            kotlin=True,
+        )
+        assert (build.declared, bool(build.unread)) == ([], is_gap)
 
 
 class TestParseBuildGradle:
@@ -2034,6 +2129,11 @@ class TestParseBuildGradle:
             "def a = '" + "x" * 900 + "'\nimplementation \"" + "$a" * 50_000 + '"',
             "def a = '" + "x" * 900 + "'\nimplementation " + "a+" * 50_000,
             "add(" * 50_000,
+            "def f(a, " * 50_000,
+            "fun " * 100_000,
+            "{ " + "a, " * 100_000 + "->",
+            "a -> " * 100_000,
+            "implementation 'g:" + "${a}" * 50_000 + "{'",
             "'" * 100_001,
             '"""' * 50_001 + "x",
             "'''a" * 50_001,
