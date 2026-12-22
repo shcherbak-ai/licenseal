@@ -181,18 +181,24 @@ def _versions_from_response(data: dict, name: str) -> list[dict[str, Any]]:
     return versions
 
 
-def _declares_exact_version(version_constraint: str) -> bool:
-    """Whether the constraint names one version rather than a range.
+def _exact_version(version_constraint: str) -> str | None:
+    """The one version the constraint names, as written; None for a range.
 
-    True for a lockfile pin and for a bare Composer version (``1.2.3``,
-    ``v2.0.0-beta1``), which Composer reads as exactly that version. Unlike a
-    lockfile pin, a bare version still goes through the published list: the
-    registry may spell it ``1.2.3.0`` or ``v1.2.3``.
+    A lockfile pin, or a bare Composer version (``1.2.3``, ``v2.0.0-beta1``),
+    which Composer reads as exactly that version. Unlike a lockfile pin, a
+    bare version still goes through the published list: the registry may
+    spell it ``1.2.3.0`` or ``v1.2.3``.
     """
-    spec = version_constraint.strip()
-    if _extract_pinned_version(spec) is not None:
-        return True
-    return composer_version(spec.removeprefix("=")) is not None
+    pinned = _extract_pinned_version(version_constraint)
+    if pinned is not None:
+        return pinned
+    version = version_constraint.strip().removeprefix("=").strip()
+    return None if composer_version(version) is None else version.lstrip("vV")
+
+
+def _declares_exact_version(version_constraint: str) -> bool:
+    """Whether the constraint names one version rather than a range."""
+    return _exact_version(version_constraint) is not None
 
 
 def _select_version_entry(
@@ -236,20 +242,20 @@ def _select_version_entry(
 
 
 def _resolve_version(name: str, spec: str, client: httpx.Client, fetcher: Fetcher) -> str | None:
-    """Resolve ``spec`` to a published version of ``name``, or None when there is none.
+    """Resolve ``spec`` to a version of ``name``, or None when there is none.
 
     The registry walk's version choice. A lockfile pin is returned as it is;
     anything else is selected from the package's Packagist response the way
-    :func:`resolve_php_license` selects it, so both report the same version.
+    :func:`resolve_php_license` selects it, so both report the same version:
+    an exact version Packagist does not list is that version, as written.
     """
     pinned = _extract_pinned_version(spec)
     if pinned:
         return pinned
     data = fetcher(_packagist_url(name), client)
-    if data is None:
-        return None
-    entry = _select_version_entry(_versions_from_response(data, name), spec, None)
-    return entry["version"].lstrip("v") if entry else None
+    entries = _versions_from_response(data, name) if data is not None else []
+    entry = _select_version_entry(entries, spec, None)
+    return entry["version"].lstrip("v") if entry else _exact_version(spec)
 
 
 def resolve_php_license(
@@ -266,7 +272,8 @@ def resolve_php_license(
     HTTP fetch.
     Falls through to a single Packagist v2 metadata fetch for everything
     else (deps the lockfile didn't cover, lockfile entries with an empty
-    license field, or manifest-only mode without a lockfile).
+    license field, or manifest-only mode without a lockfile). A version the
+    dep names exactly and Packagist does not list is UNKNOWN at that version.
     """
     name = dep.name
     spec = dep.version_constraint.strip()
@@ -285,27 +292,20 @@ def resolve_php_license(
             )
 
     data = fetcher(_packagist_url(name), client)
-    if data is None:
-        return LicenseInfo(
-            dependency=dep,
-            license_id="UNKNOWN",
-            license_raw="",
-            from_registry=False,
-        )
-    entries = _versions_from_response(data, name)
+    entries = _versions_from_response(data, name) if data is not None else []
     entry = _select_version_entry(entries, spec, pinned)
     if entry is None:
         return LicenseInfo(
             dependency=dep,
             license_id="UNKNOWN",
             license_raw="",
+            resolved_version=_exact_version(spec) or "",
             from_registry=False,
         )
     raw = _license_field_to_raw(entry.get("license"))
-    resolved_version = ""
-    raw_version = entry.get("version")
-    if isinstance(raw_version, str) and raw_version:
-        resolved_version = raw_version.lstrip("v")
+    # An entry found by its normalized form can lack the displayed one.
+    published = entry.get("version")
+    resolved_version = published.lstrip("v") if isinstance(published, str) else pinned or ""
     return LicenseInfo(
         dependency=dep,
         license_id=normalize_license(raw) if raw else "UNKNOWN",

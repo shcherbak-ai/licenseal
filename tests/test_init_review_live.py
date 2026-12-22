@@ -11,13 +11,16 @@ Each test starts from files on disk and ends with that ``check``.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import httpx
+import pytest
 import respx
 from click.testing import CliRunner, Result
 
 from licenseal.cli import main
+from licenseal.models import Ecosystem
 from licenseal.review import load_review_file, review_key, source_review_key
 from tests._helpers import _check_json, _write
 
@@ -338,3 +341,261 @@ class TestWithoutALockfile:
         assert "No dependencies to resolve." in result.output
         assert "No reviewable flagged dependencies found." in result.output
         assert not (tmp_path / "licenseal.review.toml").exists()
+
+
+# One project per ecosystem whose lockfile holds two packages: ``lib``, which
+# its registry has under MIT, and ``private``, which it does not have. Each
+# entry: the files, the review key of ``private``, and an exact pin of it in a
+# manifest (the file and its text).
+_CARGO = '[package]\nname = "app"\nversion = "1.0.0"\nlicense = "MIT"\n\n[dependencies]\n'
+_CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+_MIX = (
+    "defmodule App.MixProject do\n  use Mix.Project\n  def project, do: [app: :app, deps: deps()]\n"
+    "  defp deps, do: [{deps}]\nend\n"
+)
+_PRIVATE = {
+    "python": (
+        {
+            "pyproject.toml": '[project]\nname = "app"\nversion = "0.1.0"\nlicense = "MIT"\n'
+            'dependencies = ["private", "lib"]\n',
+            "uv.lock": "version = 1\n\n"
+            + _app("private", "lib")
+            + _locked("private", "1.2.3")
+            + _locked("lib", "1.0.0"),
+        },
+        "python:private@1.2.3",
+        ("requirements.txt", "private==1.2.3\n"),
+    ),
+    "npm": (
+        {
+            "package.json": '{"license": "MIT", '
+            '"dependencies": {"private": "^1.2", "lib": "1.0.0"}}',
+            "package-lock.json": json.dumps(
+                {
+                    "lockfileVersion": 3,
+                    "packages": {
+                        "": {"dependencies": {"private": "^1.2", "lib": "1.0.0"}},
+                        "node_modules/private": {"version": "1.2.3"},
+                        "node_modules/lib": {"version": "1.0.0"},
+                    },
+                }
+            ),
+        },
+        "npm:private@1.2.3",
+        ("package.json", '{"dependencies": {"private": "1.2.3"}}'),
+    ),
+    "rust": (
+        {
+            "Cargo.toml": f'{_CARGO}private = "1.2"\nlib = "1.0.0"\n',
+            "Cargo.lock": 'version = 4\n\n[[package]]\nname = "app"\nversion = "1.0.0"\n'
+            'dependencies = ["private", "lib"]\n\n'
+            f'[[package]]\nname = "private"\nversion = "1.2.3"\nsource = "{_CRATES_IO}"\n\n'
+            f'[[package]]\nname = "lib"\nversion = "1.0.0"\nsource = "{_CRATES_IO}"\n',
+        },
+        "rust:private@1.2.3",
+        ("Cargo.toml", f'{_CARGO}private = "=1.2.3"\n'),
+    ),
+    "go": (
+        {
+            "go.mod": "module example.org/app\n\ngo 1.22\n\n"
+            "require (\n\texample.org/team/private v1.2.3\n\texample.org/team/lib v1.0.0\n)\n",
+            "go.sum": "example.org/team/private v1.2.3 h1:a\nexample.org/team/lib v1.0.0 h1:a\n",
+        },
+        "go:example.org/team/private@v1.2.3",
+        (
+            "go.mod",
+            "module example.org/app\n\ngo 1.22\n\nrequire example.org/team/private v1.2.3\n",
+        ),
+    ),
+    "java": (
+        {
+            "build.gradle": "dependencies {\n    implementation 'com.example:private:1.2.+'\n"
+            "    implementation 'com.example:lib:1.0.0'\n}\n",
+            "gradle.lockfile": "com.example:lib:1.0.0=runtimeClasspath\n"
+            "com.example:private:1.2.3=runtimeClasspath\nempty=\n",
+        },
+        "java:com.example:private@1.2.3",
+        ("build.gradle", "dependencies {\n    implementation 'com.example:private:1.2.3'\n}\n"),
+    ),
+    "dotnet": (
+        {
+            "App.csproj": '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
+            '<PackageReference Include="Private" Version="1.2.*" />'
+            '<PackageReference Include="Lib" Version="1.0.0" /></ItemGroup></Project>',
+            "packages.lock.json": json.dumps(
+                {
+                    "version": 1,
+                    "dependencies": {
+                        "net8.0": {
+                            "Private": {"type": "Direct", "resolved": "1.2.3"},
+                            "Lib": {"type": "Direct", "resolved": "1.0.0"},
+                        }
+                    },
+                }
+            ),
+        },
+        "dotnet:private@1.2.3",
+        (
+            "App.csproj",
+            '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
+            '<PackageReference Include="Private" Version="[1.2.3]" /></ItemGroup></Project>',
+        ),
+    ),
+    "php": (
+        {
+            "composer.json": '{"license": "MIT", '
+            '"require": {"team/private": "^1", "team/lib": "^1"}}',
+            "composer.lock": json.dumps(
+                {
+                    "packages": [
+                        {"name": "team/private", "version": "v1.2.3"},
+                        {"name": "team/lib", "version": "1.0.0", "license": ["MIT"]},
+                    ]
+                }
+            ),
+        },
+        "php:team/private@1.2.3",
+        ("composer.json", '{"require": {"team/private": "1.2.3"}}'),
+    ),
+    "ruby": (
+        {
+            "Gemfile": 'source "https://rubygems.org"\ngem "private"\ngem "lib"\n',
+            "Gemfile.lock": "GEM\n  remote: https://rubygems.org/\n  specs:\n    lib (1.0.0)\n"
+            "    private (1.2.3)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  lib\n  private\n",
+        },
+        "ruby:private@1.2.3",
+        ("Gemfile", 'gem "private", "1.2.3"\n'),
+    ),
+    "hex": (
+        {
+            "mix.exs": _MIX.format(deps='{:private, "~> 1.2"}, {:lib, "~> 1.0"}'),
+            "mix.lock": "%{\n"
+            '  "private": {:hex, :private, "1.2.3", "aa", [:mix], [], "hexpm", "bb"},\n'
+            '  "lib": {:hex, :lib, "1.0.0", "aa", [:mix], [], "hexpm", "bb"},\n}\n',
+        },
+        "hex:private@1.2.3",
+        ("mix.exs", _MIX.format(deps='{:private, "1.2.3"}')),
+    ),
+    "r": (
+        {
+            "DESCRIPTION": "Package: app\nVersion: 1.0\nLicense: MIT\nImports: private, lib\n",
+            "renv.lock": json.dumps(
+                {
+                    "R": {"Version": "4.4.1"},
+                    "Packages": {
+                        name: {
+                            "Package": name,
+                            "Version": version,
+                            "Source": "Repository",
+                            "Repository": "CRAN",
+                        }
+                        for name, version in (("private", "1.2.3"), ("lib", "1.0.0"))
+                    },
+                }
+            ),
+        },
+        "r:private@1.2.3",
+        ("DESCRIPTION", "Package: app\nVersion: 1.0\nImports: private (== 1.2.3)\n"),
+    ),
+}
+
+
+def _registries_that_have_lib() -> None:
+    """Every registry, each with a ``lib`` 1.0.0 under MIT and nothing else."""
+
+    def batch(request: httpx.Request) -> httpx.Response:
+        responses = []
+        for item in json.loads(request.content)["requests"]:
+            key = item["versionKey"]
+            answer: dict = {"request": item}
+            if key["name"].lower().endswith("lib"):
+                answer["version"] = {"versionKey": key, "licenses": ["MIT"]}
+            responses.append(answer)
+        return httpx.Response(200, json={"responses": responses})
+
+    respx.post("https://api.deps.dev/v3alpha/versionbatch").mock(side_effect=batch)
+    respx.get("https://hex.pm/api/packages/lib").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "latest_stable_version": "1.0.0",
+                "meta": {"licenses": ["MIT"]},
+                "releases": [{"version": "1.0.0", "inserted_at": "2026-01-01T00:00:00Z"}],
+            },
+        )
+    )
+    respx.get("https://cran.r-project.org/src/contrib/PACKAGES").mock(
+        return_value=httpx.Response(200, text="Package: lib\nVersion: 1.0.0\nLicense: MIT\n")
+    )
+    respx.route().mock(return_value=httpx.Response(404))
+
+
+class TestVersionTheRegistryDoesNotKnow:
+    """A package of another registry, or a release that was withdrawn.
+
+    The project names the version, so the row has it: without one the
+    dependency could be neither scaffolded nor reviewed, and its versions
+    would be one row.
+    """
+
+    @pytest.mark.parametrize("ecosystem", list(Ecosystem), ids=lambda e: e.value)
+    @respx.mock
+    def test_locked_version_is_scaffolded_and_its_review_applies(self, tmp_path, ecosystem):
+        files, key, _ = _PRIVATE[ecosystem.value]
+        for name, content in files.items():
+            _write(tmp_path / name, content)
+        _registries_that_have_lib()
+
+        result, data = _check_json(tmp_path)
+        assert result.exit_code == 1
+        assert _flagged_keys(data) == [key]
+        (row,) = (dep for dep in data["dependencies"] if dep["verdict"] != "compatible")
+        assert (row["license"], row["verdict"], row["estimated"]) == ("UNKNOWN", "unknown", [])
+
+        assert _init(tmp_path).exit_code == 0
+        assert _scaffolded(tmp_path) == [key]
+        _fill_in(tmp_path)
+        result, data = _check_json(tmp_path)
+        assert result.exit_code == 0, result.output
+        assert _flagged_keys(data) == []
+        assert data["summary"]["reviewed"] == 1
+
+    @pytest.mark.parametrize("mode", ["--transitive", "--no-transitive"])
+    @pytest.mark.parametrize("ecosystem", list(Ecosystem), ids=lambda e: e.value)
+    @respx.mock
+    def test_version_pinned_in_a_manifest_is_reported(self, tmp_path, ecosystem, mode):
+        _, key, (manifest, content) = _PRIVATE[ecosystem.value]
+        _write(tmp_path / manifest, content)
+        # A package the registries do have keeps this a scan of one unknown
+        # package, not one of registries that cannot be reached.
+        _write(tmp_path / "npm" / "package.json", '{"dependencies": {"lib": "1.0.0"}}')
+        _registries_that_have_lib()
+
+        _, data = _check_json(tmp_path, mode)
+        assert _flagged_keys(data) == [key]
+        (row,) = (dep for dep in data["dependencies"] if dep["verdict"] != "compatible")
+        assert (row["license"], row["verdict"], row["estimated"]) == ("UNKNOWN", "unknown", [])
+
+    @respx.mock
+    def test_two_versions_are_two_rows_each_with_its_review(self, tmp_path):
+        module = "example.org/team/private"
+        _write(
+            tmp_path / "go.mod",
+            "module example.org/app\n\ngo 1.22\n\n"
+            f"require (\n\t{module} v1.2.3\n\texample.org/team/lib v1.0.0\n)\n",
+        )
+        _write(
+            tmp_path / "go.sum",
+            f"{module} v1.2.3 h1:a\n{module} v1.1.0 h1:a\nexample.org/team/lib v1.0.0 h1:a\n",
+        )
+        _registries_that_have_lib()
+        keys = [f"go:{module}@v1.1.0", f"go:{module}@v1.2.3"]
+
+        _, data = _check_json(tmp_path)
+        assert _flagged_keys(data) == keys
+        _init(tmp_path)
+        assert _scaffolded(tmp_path) == keys
+        _fill_in(tmp_path)
+        result, data = _check_json(tmp_path)
+        assert result.exit_code == 0, result.output
+        assert data["summary"]["reviewed"] == 2

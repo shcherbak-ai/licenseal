@@ -196,12 +196,14 @@ def _select_version(spec: str, data: dict) -> str:
     return select_version(Ecosystem.HEX, spec, published) or ""
 
 
-def _unknown(dep: Dependency, *, from_registry: bool) -> LicenseInfo:
+def _unknown(dep: Dependency, version: str = "") -> LicenseInfo:
+    """UNKNOWN, at the version the project pins when it pins one."""
     return LicenseInfo(
         dependency=dep,
         license_id="UNKNOWN",
         license_raw="",
-        from_registry=from_registry,
+        resolved_version=version,
+        from_registry=False,
     )
 
 
@@ -218,7 +220,8 @@ def resolve_hex_license(
     and the releases the declared requirement is resolved against
     (:func:`_select_version`). A requirement that selects no release is
     UNKNOWN with no version: the license is the package's, but no published
-    version of it is the one declared.
+    version of it is the one declared. A pin of a package hex.pm does not have
+    is UNKNOWN at the pinned version.
 
     The license is the one of the release published last
     (:func:`_described_version`). For any other reported version it is an
@@ -228,11 +231,11 @@ def resolve_hex_license(
     # dep (declared local app name ≠ published package); else just the name.
     data = fetcher(_hex_package_url(dep.effective_registry_name), client)
     if not isinstance(data, dict):
-        return _unknown(dep, from_registry=False)
+        return _unknown(dep, _extract_pinned_version(dep.version_constraint) or "")
 
     resolved_version = _select_version(dep.version_constraint, data)
     if not resolved_version and dep.version_constraint.strip():
-        return _unknown(dep, from_registry=False)
+        return _unknown(dep)
 
     meta = data.get("meta")
     if not isinstance(meta, dict):

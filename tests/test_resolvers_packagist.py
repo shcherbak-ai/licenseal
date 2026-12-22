@@ -445,9 +445,9 @@ class TestResolvePackagistFallback:
         assert info.from_registry is False
 
     @respx.mock
-    def test_entry_without_version_field_yields_empty_resolved_version(self):
+    def test_entry_without_version_field_is_reported_at_the_pin(self):
         # Matched entry carries ``version_normalized`` but no ``version``
-        # field — resolver returns the license without a resolved_version.
+        # field, so the version is the one the lockfile names.
         respx.get(_packagist_url("vendor/pkg")).mock(
             return_value=httpx.Response(
                 200,
@@ -467,7 +467,7 @@ class TestResolvePackagistFallback:
         with httpx.Client() as client:
             info = resolve_php_license(dep, client)
         assert info.license_id == "MIT"
-        assert info.resolved_version == ""
+        assert info.resolved_version == "1.0.0.0"
 
     @respx.mock
     def test_entry_with_empty_license_returns_unknown(self):

@@ -125,12 +125,14 @@ def _same_version(pinned: str, indexed: str) -> bool:
     return pinned == indexed if verdict is None else verdict
 
 
-def _unknown(dep: Dependency, *, from_registry: bool) -> LicenseInfo:
+def _unknown(dep: Dependency, version: str = "") -> LicenseInfo:
+    """UNKNOWN, at the version the project pins when it pins one."""
     return LicenseInfo(
         dependency=dep,
         license_id="UNKNOWN",
         license_raw="",
-        from_registry=from_registry,
+        resolved_version=version,
+        from_registry=False,
     )
 
 
@@ -139,19 +141,19 @@ def resolve_r_license(dep: Dependency, index: CranIndex) -> LicenseInfo:
 
     A package absent from the current index (archived / off-CRAN) resolves to
     UNKNOWN. The reported ``resolved_version`` is the pin of a lockfile entry
-    or of a ``(== x)`` requirement when present, else the index's current
-    version. The index records the license of that current version only, so
-    the license of a pin to any other version (:func:`_same_version`) is an
-    estimate. The index carries no repository/homepage URLs, so
-    those stay empty for R. A package with an ``origin`` (GitHub /
-    Bioconductor / Local) is not a CRAN package; the CLI never passes one to
-    this function.
+    or of a ``(== x)`` requirement when present, whether or not the index has
+    the package, else the index's current version. The index records the
+    license of that current version only, so the license of a pin to any other
+    version (:func:`_same_version`) is an estimate. The index carries no
+    repository/homepage URLs, so those stay empty for R. A package with an
+    ``origin`` (GitHub / Bioconductor / Local) is not a CRAN package; the CLI
+    never passes one to this function.
     """
+    pinned = _extract_pinned_version(dep.version_constraint)
     record = index.get(dep.identity)
     if record is None:
-        return _unknown(dep, from_registry=False)
+        return _unknown(dep, pinned or "")
     raw = record.get("License", "").strip()
-    pinned = _extract_pinned_version(dep.version_constraint)
     current = record.get("Version", "").strip()
     return LicenseInfo(
         dependency=dep,

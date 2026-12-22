@@ -154,12 +154,14 @@ def _resolved_version_from_entry(entry: dict) -> str:
     return ""
 
 
-def _unknown(dep: Dependency, *, from_registry: bool) -> LicenseInfo:
+def _unknown(dep: Dependency, version: str = "") -> LicenseInfo:
+    """UNKNOWN, at ``version`` when the project names one or one was selected."""
     return LicenseInfo(
         dependency=dep,
         license_id="UNKNOWN",
         license_raw="",
-        from_registry=from_registry,
+        resolved_version=version,
+        from_registry=False,
     )
 
 
@@ -202,8 +204,8 @@ def _resolve_pin(
     version list fetched, for the published version equal to the pin.
 
     A pin no published version equals is returned as written: its lookup
-    then finds nothing, and the gem is UNKNOWN. The walker and the license
-    resolver both resolve through here.
+    then finds nothing, and the gem is UNKNOWN at that version. The walker
+    and the license resolver both resolve through here.
     """
     pinned = _extract_pinned_version(spec)
     if pinned is None or spec.strip().startswith("=="):
@@ -282,7 +284,8 @@ def resolve_ruby_license(
     the registry has no document at that endpoint: the latest-release
     response then answers when it describes this very version. Any other
     miss is a lookup that failed. The default knows of no 404, so with it
-    every miss is a failed lookup.
+    every miss is a failed lookup. A version nothing answers for is UNKNOWN,
+    and the result still names it.
 
     ``text_fetcher`` fetches the gem's version list, which is a JSON array.
     """
@@ -293,10 +296,10 @@ def resolve_ruby_license(
     if version is None:
         latest = fetcher(_rubygems_gem_url(name), client)
         if not isinstance(latest, dict):
-            return _unknown(dep, from_registry=False)
+            return _unknown(dep)
         version = _select_version(name, dep.version_constraint, latest, client, text_fetcher)
         if version is None:
-            return _unknown(dep, from_registry=False)
+            return _unknown(dep)
         if not dep.version_constraint.strip():
             return _license_info(dep, latest, version)
 
@@ -308,7 +311,7 @@ def resolve_ruby_license(
         if isinstance(latest, dict) and _resolved_version_from_entry(latest) == version:
             data = latest
     if not isinstance(data, dict):
-        return _unknown(dep, from_registry=False)
+        return _unknown(dep, version)
     return _license_info(dep, data, version)
 
 

@@ -263,7 +263,7 @@ class TestDescriptionPin:
         _mock_cran_index(("other", "1.0.0", "License: MIT"))
         result, data = _check_json(tmp_path, "--no-strict", *flags)
         assert result.exit_code == 0
-        assert _rows(data) == [("gone", "", "UNKNOWN", [], "DESCRIPTION")]
+        assert _rows(data) == [("gone", "0.3.1", "UNKNOWN", [], "DESCRIPTION")]
 
 
 # Three releases of one Hex package. 1.9.1 went out on the older line after

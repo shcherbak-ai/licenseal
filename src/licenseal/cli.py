@@ -856,11 +856,12 @@ def _resolve_license_infos(
                             if cached is None:
                                 # Batch confirmed (name, version) doesn't
                                 # exist on deps.dev. No further fetch —
-                                # return UNKNOWN.
+                                # return UNKNOWN, at the required version.
                                 return LicenseInfo(
                                     dependency=dep,
                                     license_id="UNKNOWN",
                                     license_raw="",
+                                    resolved_version=pinned,
                                     from_registry=False,
                                 )
                             return replace(cached, dependency=dep)

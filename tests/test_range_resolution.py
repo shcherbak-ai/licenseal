@@ -5,7 +5,8 @@ declares each dependency with a range. The scan reports the version the range
 selects among those the registry publishes, with that version's license. It
 never reports the registry's latest release when the range excludes it. A
 range that no published version satisfies, and a constraint that cannot be
-read, are UNKNOWN with no version.
+read, are UNKNOWN with no version. An exact version is reported as that
+version, published or not.
 
 Every scan here reads a project from disk against mocked registries, once with
 ``--transitive`` and once with ``--no-transitive``: the walk and the license
@@ -354,7 +355,7 @@ class TestRubyGems:
         respx.get(f"{self._API}/v2/rubygems/lib/versions/2.0.0.json").mock(
             return_value=httpx.Response(status)
         )
-        assert _row(tmp_path, mode) == _UNRESOLVED
+        assert _row(tmp_path, mode) == ("2.0.0", "UNKNOWN", _ESTIMATED)
 
     @pytest.mark.parametrize("mode", _MODES)
     @respx.mock
@@ -366,7 +367,7 @@ class TestRubyGems:
         respx.get(f"{self._API}/v2/rubygems/lib/versions/1.4.0.json").mock(
             return_value=httpx.Response(404)
         )
-        assert _row(tmp_path, mode) == _UNRESOLVED
+        assert _row(tmp_path, mode) == ("1.4.0", "UNKNOWN", _ESTIMATED)
 
     @pytest.mark.parametrize("mode", _MODES)
     @pytest.mark.parametrize("requirement", ['"1.2.0"', '"= 1.2.0"'])
@@ -662,7 +663,6 @@ class TestComposer:
         [
             "^3.0",  # nothing published is that new
             ">2.0",  # only a prerelease is, and nothing admits it
-            "1.3.0",  # an exact version that was never published
             "dev-main",  # a branch, not a range of versions
             "1.x-dev",
             "not a constraint",
@@ -675,6 +675,19 @@ class TestComposer:
         self._project(tmp_path, constraint)
         self._registry()
         assert _row(tmp_path, mode, "vendor/lib") == _UNRESOLVED
+
+    @pytest.mark.parametrize("mode", _MODES)
+    @pytest.mark.parametrize(
+        ("constraint", "version"),
+        [("1.3.0", "1.3.0"), ("v1.3.0", "1.3.0"), ("=1.3", "1.3"), ("1.3.0-beta1", "1.3.0-beta1")],
+    )
+    @respx.mock
+    def test_exact_version_that_was_never_published_is_unknown_at_that_version(
+        self, tmp_path: Path, mode: str, constraint: str, version: str
+    ):
+        self._project(tmp_path, constraint)
+        self._registry()
+        assert _row(tmp_path, mode, "vendor/lib") == (version, "UNKNOWN", [])
 
     @respx.mock
     def test_locked_version_the_registry_does_not_list_is_unknown(self, tmp_path: Path):
@@ -689,7 +702,7 @@ class TestComposer:
         assert result.exit_code == 0, result.output
         assert [
             (dep["name"], dep["resolved_version"], dep["license"]) for dep in report["dependencies"]
-        ] == [("vendor/lib", "", "UNKNOWN")]
+        ] == [("vendor/lib", "1.3.0", "UNKNOWN")]
 
 
 class TestNuGet:
