@@ -8,10 +8,32 @@ from enum import StrEnum
 
 _PEP503_SEPARATORS_RE = re.compile(r"[-_.]+")
 
+# The scheme of a URL written with backslashes, ``https:\\``. One letter before
+# the colon is a drive.
+_BACKSLASH_SCHEME = r"(?<![\w+.-])[A-Za-z][\w+.-]+:(?=/*\\)[/\\]{2,}"
+_URL_START_RE = re.compile(rf"://|{_BACKSLASH_SCHEME}")
 # ``://user:secret@host``: everything up to the last ``@`` of the authority is
 # user-info.
 _USERINFO_RE = re.compile(r"(?<=://)[^/?#]*@")
+_BACKSLASH_USERINFO_RE = re.compile(rf"({_BACKSLASH_SCHEME})[^/\\?#\s]*@")
 _QUERY_RE = re.compile(r"\?[^#]*")
+# What a word can begin with before the location it holds: a version operator or
+# a quote.
+_OPERATORS = r"[=<>!~^'\"(]*+"
+# ``//user:secret@host`` and ``https:/user:secret@host``. A user alone stays, as
+# ``//host@8080/share`` is a network path.
+_SLASHES_PASSWORD_RE = re.compile(
+    rf"(?<![^\s@:])({_OPERATORS}(?:[A-Za-z][\w+.-]+:[/\\]|[/\\]{{2}})[/\\]*+)"
+    r"[^/\\?#\s@:]*:[^/\\?#\s]*@"
+)
+# ``user:secret@host.example:path``, and the same after a login name (``git@``).
+# ``npm:package@1.2.0`` and ``leaf@patch:leaf@npm:1.0.0`` are packages of this
+# form, so a domain and a path must follow the ``@``, or ``git@`` stand first.
+_SCP_PASSWORD_RE = re.compile(
+    rf"(?<!\S)({_OPERATORS}(?:[a-z]+\+)?+(?:(git@)|[^/\\?#\s@:]+@)*+)"
+    r"[^/\\?#\s@:]+:[^/\\?#\s]*@"
+    r"(?=(?(2)[\w.-]+|(?:[\w-]+\.)+[A-Za-z]{2,})[:/\\]\S)"
+)
 
 
 def strip_url_credentials(text: str) -> str:
@@ -19,13 +41,18 @@ def strip_url_credentials(text: str) -> str:
 
     A token is written into a URL as user-info (``https://token@host/…``) or as
     a query parameter (``…?private_token=…``). Neither is needed to say what a
-    URL points at, so both are dropped whatever they hold. Text without a URL
-    is returned as it is.
+    URL points at, so both are dropped whatever they hold.
+
+    ``user:secret@`` is dropped from a location without a ``://`` as well. The
+    login name of ``git@host:path`` is no secret and stays. Any other text is
+    returned as it is: a package's name and version must not become another's.
     """
-    before, separator, url = text.partition("://")
-    if not separator:
-        return text
-    return before + _QUERY_RE.sub("", _USERINFO_RE.sub("", separator + url))
+    start = _URL_START_RE.search(text)
+    if start:
+        url = _USERINFO_RE.sub("", text[start.start() :])
+        url = _BACKSLASH_USERINFO_RE.sub(r"\1", url)
+        text = text[: start.start()] + _QUERY_RE.sub("", url)
+    return _SCP_PASSWORD_RE.sub(r"\1", _SLASHES_PASSWORD_RE.sub(r"\1", text))
 
 
 class Ecosystem(StrEnum):
@@ -277,6 +304,11 @@ class LicenseInfo:
     # for one that declares nothing. False when the reported release is the
     # one the metadata describes.
     license_estimated: bool = False
+
+    def __post_init__(self) -> None:
+        """Keep the credentials of a URL that the registry gives out of the reports."""
+        self.repository_url = strip_url_credentials(self.repository_url)
+        self.homepage_url = strip_url_credentials(self.homepage_url)
 
     @property
     def detected_license_id(self) -> str:

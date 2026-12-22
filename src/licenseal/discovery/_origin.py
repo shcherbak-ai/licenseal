@@ -44,6 +44,9 @@ BIOCONDUCTOR = "Bioconductor"
 
 # ``user@host:path``, the scp-like form git accepts in place of a URL.
 _SCP_USER_RE = re.compile(r"^[^/@:\s]+@(?=[^/:\s]+:)")
+# ``user:secret@host`` before a path, in the address of a repository. The host
+# needs no domain here: nothing but an address has this form.
+_REPOSITORY_PASSWORD_RE = re.compile(r"^(?:[^/@:\s]+@)*[^/\\@:\s]+:[^/\\\s]*@(?=[^/\\@:\s]+[:/\\])")
 _QUERY_RE = re.compile(r"\?[^#]*")
 _VCS_PREFIX_RE = re.compile(r"^(?P<vcs>git|hg|svn|bzr)\+")
 # The prefix of a repository origin, whatever version-control system it names.
@@ -76,7 +79,7 @@ def git_origin(url: str, revision: str = "", *, vcs: str = "git") -> str:
     if prefixed:
         vcs = prefixed.group("vcs")
         url = url.strip()[prefixed.end() :]
-    origin = f"{vcs}+{strip_credentials(url)}"
+    origin = f"{vcs}+{strip_credentials(_REPOSITORY_PASSWORD_RE.sub('', url.strip()))}"
     revision = strip_url_credentials(revision.strip())
     return f"{origin}@{revision}" if revision else origin
 

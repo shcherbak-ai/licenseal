@@ -29,19 +29,89 @@ class TestStripUrlCredentials:
                 "https://a:1@one.example https://b:2@two.example/x",
                 "https://one.example https://two.example/x",
             ),
-            # No URL: a scoped name, a pattern, an address.
-            ("@scope/name", "@scope/name"),
-            ("lib?/*.props", "lib?/*.props"),
-            ("user@example.org", "user@example.org"),
-            ("", ""),
+            # Written with backslashes, whole or in part.
+            (r"git+https:\\user:pw@example.org\x.git", r"git+https:\\example.org\x.git"),
+            (r"https:\\pw@example.org\x?token=pw#v1", r"https:\\example.org\x#v1"),
+            (r"https:\/user:pw@example.org/x", r"https:\/example.org/x"),
+            (r"./https:\\\\user:pw@example.org\\x", r"./https:\\\\example.org\\x"),
+            # Without a scheme, or with one slash after it.
+            ("//user:pw@host/x.tgz", "//host/x.tgz"),
+            ("==//:pw@host/x.tgz", "==//host/x.tgz"),
+            (r"\\user:pw@host\x", r"\\host\x"),
+            ("https:/user:pw@host/x", "https:/host/x"),
+            ("name@//user:pw@host/x", "name@//host/x"),
+            # The scp form: the password goes, the login name stays.
+            ("git@user:pw@host:x/y.git", "git@host:x/y.git"),
+            ("git@user:pw@git.example.org:x/y.git", "git@git.example.org:x/y.git"),
+            ("user:p@w@git.example.org:x/y.git", "git.example.org:x/y.git"),
+            ("git+user:pw@git.example.org/x/y.git", "git+git.example.org/x/y.git"),
+            ("-e 'user:pw@git.example.org/x'", "-e 'git.example.org/x'"),
         ],
     )
     def test_strips(self, text, expected):
         assert strip_url_credentials(text) == expected
 
-    @pytest.mark.parametrize("text", ["://" * 100_000, "://" + "a" * 300_000, "://?" * 100_000])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "",
+            "user@example.org",
+            "lib?/*.props",
+            # A login name is no secret.
+            "git@host:x/y.git",
+            "git@git.example.org:x/y.git",
+            # Packages: what follows the ``@`` is a version, a range, or a type.
+            "@scope/name",
+            "@scope/name@1.0.0",
+            "npm:real@1.2.3",
+            "npm:@scope/real@^1",
+            "npm:real@1.0.0-beta.io",
+            "workspace:pkg@*",
+            "leaf@npm:1.0.0, leaf@npm:^1.0.0",
+            "leaf@patch:leaf@npm:1.0.0#./leaf.patch",
+            "leaf@file:foo.tgz(peer@18.0.0)(@scope/peer@20)",
+            "group:artifact:1.0:classifier@jar",
+            "example.org/module@v1",
+            # Paths: a network share on a port, a drive, a folder with an ``@``.
+            "//host@8080/share/x",
+            r"\\host@SSL\share\x",
+            r"C:\Users\me@corp\x",
+            "C:/a:b@c/d",
+            "file:/me@work/x",
+            "file:///home/me@work/x",
+            # An ``@`` after the host of a URL.
+            "https://example.org/a//b:c@d/e",
+        ],
+    )
+    def test_text_that_holds_no_credentials_stays_as_it_is(self, text):
+        assert strip_url_credentials(text) == text
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "://" * 100_000,
+            "://" + "a" * 300_000,
+            "://?" * 100_000,
+            "'" * 300_000,
+            "a:" * 150_000,
+            "a+" * 150_000,
+            "ab:/" * 75_000,
+            "ab:\\\\" * 60_000,
+        ],
+    )
     def test_a_long_value_is_read_once(self, text):
         assert "@" not in strip_url_credentials(text)
+
+    def test_the_links_a_registry_gives_hold_none(self):
+        info = LicenseInfo(
+            Dependency("pkg", "", Ecosystem.NPM),
+            license_id="MIT",
+            license_raw="MIT",
+            repository_url="https://user:pw@example.org/x",
+            homepage_url="https://example.org/x?token=pw#readme",
+        )
+        assert info.repository_url == "https://example.org/x"
+        assert info.homepage_url == "https://example.org/x#readme"
 
     def test_a_dependency_holds_none_in_its_name_and_version(self):
         dep = Dependency(

@@ -15,7 +15,13 @@ from licenseal.analysis.spdx import (
     versions_stated_beside,
 )
 from licenseal.discovery.npm._specs import declared_package, published_spec_origin
-from licenseal.models import Dependency, DependencyGroup, Ecosystem, LicenseInfo
+from licenseal.models import (
+    Dependency,
+    DependencyGroup,
+    Ecosystem,
+    LicenseInfo,
+    strip_url_credentials,
+)
 from licenseal.resolvers.deps_dev import resolve_via_deps_dev_stable_get
 from licenseal.resolvers.http import (
     NO_KNOWN_404,
@@ -83,7 +89,8 @@ def _extract_pinned_version(version_constraint: str) -> str | None:
 
 def _normalize_repository_url(url: str) -> str:
     """Normalize npm repository references into browser-friendly HTTPS links."""
-    normalized = url.strip()
+    # Before a location without a scheme becomes a path on github.com.
+    normalized = strip_url_credentials(url.strip())
     if not normalized:
         return ""
     if normalized.startswith("git+"):

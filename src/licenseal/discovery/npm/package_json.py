@@ -14,7 +14,7 @@ from licenseal.discovery._read import (
 )
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.npm._specs import declared_package, npm_spec_origin, path_spec
-from licenseal.models import Dependency, DependencyGroup, Ecosystem
+from licenseal.models import Dependency, DependencyGroup, Ecosystem, strip_url_credentials
 
 # pnpm / yarn ``workspace:^1`` points at a package of the workspace, not a
 # published one: there is no registry artifact to license-check. A sibling
@@ -53,7 +53,7 @@ def _workspace_sibling(
     directory. The origin is ``None`` for a package that the scan reads. A
     sibling that is named and not found has no place to report.
     """
-    sibling = spec[len(_WORKSPACE_PREFIX) :]
+    sibling = strip_url_credentials(spec[len(_WORKSPACE_PREFIX) :])
     alias = _WORKSPACE_ALIAS_RE.fullmatch(sibling)
     if alias:
         name = alias.group("name")

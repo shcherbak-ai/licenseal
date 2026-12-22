@@ -99,6 +99,9 @@ class TestOriginStrings:
             ("https://user:p%40ss@example.org/a/b.git", "https://example.org/a/b.git"),
             ("ssh://git@example.org/a/b.git", "ssh://example.org/a/b.git"),
             ("git@example.org:a/b.git", "example.org:a/b.git"),
+            ("git@user:pw@host:a/b.git", "host:a/b.git"),
+            # A protocol that is not known, and the package it is given for.
+            ("patch:leaf@npm:1.0.0", "patch:leaf@npm:1.0.0"),
             (
                 "https://example.org/pkg.whl?token=s3cret#sha256=ab",
                 "https://example.org/pkg.whl#sha256=ab",
@@ -116,6 +119,21 @@ class TestOriginStrings:
     )
     def test_strip_credentials(self, url, expected):
         assert strip_credentials(url) == expected
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            # A password before a host that has no domain.
+            ("git@user:pw@host:a/b.git", "git+host:a/b.git"),
+            ("git+user:pw@host/a/b.git", "git+host/a/b.git"),
+            (r"user:p@w@host\a\b.git", r"git+host\a\b.git"),
+            # No password: a repository at the root of its host, and a drive.
+            ("git@host:repo@v1", "git+host:repo@v1"),
+            (r"C:\repos\a@b", r"git+C:\repos\a@b"),
+        ],
+    )
+    def test_the_address_of_a_repository_loses_a_password(self, url, expected):
+        assert git_origin(url) == expected
 
     def test_git_origin(self):
         assert git_origin("https://example.org/r.git") == "git+https://example.org/r.git"
@@ -6524,6 +6542,7 @@ class TestPythonLocationNames:
 
 
 _WITH_PASSWORD = "https://user:s3cret@git.example.org/team/pkg"
+_BACKSLASHES = r"git+https:\\user:s3cret@git.example.org\team\pkg.git"
 
 
 def _npm_lock(entry: dict) -> dict[str, str]:
@@ -6632,6 +6651,42 @@ class TestCredentialsOfAUrlReachNoOutput:
                 id="url-in-the-place-of-a-revision",
             ),
             pytest.param(
+                {"package.json": json.dumps({"dependencies": {"pkg": _BACKSLASHES}})},
+                json.dumps(r"git+https:\\git.example.org\team\pkg.git"),
+                id="backslashes",
+            ),
+            pytest.param(
+                {
+                    "package.json": json.dumps(
+                        {"dependencies": {"pkg": f"workspace:{_BACKSLASHES}"}}
+                    )
+                },
+                '"origin": "unrecorded source"',
+                id="npm-workspace",
+            ),
+            pytest.param(
+                {
+                    "package.json": json.dumps(
+                        {"dependencies": {"pkg": "//user:s3cret@host/pkg.tgz"}}
+                    )
+                },
+                '"//host/pkg.tgz"',
+                id="no-scheme",
+            ),
+            pytest.param(
+                {"requirements.txt": "pkg @ git+git@user:s3cret@host:team/pkg.git\n"},
+                '"git+host:team/pkg.git"',
+                id="scp-form",
+            ),
+            pytest.param(
+                {
+                    "DESCRIPTION": "Package: a\nImports: pkg\n"
+                    f"Remotes: git::{_BACKSLASHES.removeprefix('git+')}\n"
+                },
+                json.dumps(r"git+https:\\git.example.org\team\pkg.git"),
+                id="r-remote",
+            ),
+            pytest.param(
                 {"package.json": json.dumps({"license": _WITH_PASSWORD})},
                 "declares the license 'https://git.example.org/team/pkg'",
                 id="project-license",
@@ -6657,6 +6712,34 @@ class TestCredentialsOfAUrlReachNoOutput:
                 assert shown in result.output
         assert not review.exists() or "s3cret" not in review.read_text(encoding="utf-8")
         assert _requests_mentioning("s3cret") == []
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("repository", "shown"),
+        [
+            (f"git+{_WITH_PASSWORD}.git", "https://git.example.org/team/pkg"),
+            ({"type": "git", "url": _BACKSLASHES}, r"https:\\git.example.org\team\pkg"),
+            # Read as a repository on github.com, for want of a scheme.
+            ("user:s3cret@git.example.org/pkg", "https://github.com/git.example.org/pkg"),
+        ],
+    )
+    def test_nor_do_those_of_a_link_from_the_registry(self, tmp_path, repository, shown):
+        _write(tmp_path / "package.json", '{"dependencies": {"pkg": "1.0.0"}}')
+        links = {"repository": repository, "homepage": f"{_WITH_PASSWORD}?token=s3cret"}
+        respx.get("https://registry.npmjs.org/pkg/1.0.0").mock(
+            return_value=httpx.Response(200, json={"license": "GPL-3.0-only", **links})
+        )
+        _refuse_everything_else()
+        _, data = _check_json(tmp_path)
+        (row,) = data["dependencies"]
+        assert (row["repository_url"], row["homepage_url"]) == (
+            shown,
+            "https://git.example.org/team/pkg",
+        )
+        for output in ("json", "table", "markdown"):
+            result = CliRunner().invoke(main, ["check", "--path", str(tmp_path), "-f", output])
+            assert "GPL-3.0-only" in result.output
+            assert "s3cret" not in result.output
 
     def test_review_source_copied_from_the_manifest_matches_the_origin(self):
         origin = git_origin(f"git+{_WITH_PASSWORD}.git", "v1")

@@ -30,7 +30,7 @@ from licenseal.discovery._origin import (
     same_source,
     url_origin,
 )
-from licenseal.models import Ecosystem
+from licenseal.models import Ecosystem, strip_url_credentials
 
 _key = Ecosystem.R.identity
 
@@ -146,6 +146,8 @@ def _read_entry(entry: str, desc_dir: Path, scan_root: Path) -> _Remote:
         kind = kind.lower()
     else:
         kind, host, spec = _untyped_kind(entry), "", entry
+    # Before the spec is taken apart at an ``@``.
+    spec = strip_url_credentials(spec)
     if kind in _REGISTRY_TYPES:
         remote = _Remote(_names(spec.partition("@")[0])[:1], "", is_named=True)
     elif kind in _HOSTS:
