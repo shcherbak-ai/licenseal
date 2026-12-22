@@ -13,8 +13,11 @@ from licenseal.models import Ecosystem
 from licenseal.resolvers.version_selection import (
     composer_version,
     is_gradle_dynamic_version,
+    is_prerelease,
     parse_nuget_range,
     satisfies,
+    select_npm_version,
+    select_python_version,
     select_version,
 )
 
@@ -696,6 +699,142 @@ class TestSelectVersion:
         assert select_version(Ecosystem.DOTNET, "(1.0.0,2.0.0]", published, lowest=True) == "1.0.1"
         assert select_version(Ecosystem.DOTNET, "(,2.0.0)", published, lowest=True) == "1.0.0"
         assert select_version(Ecosystem.DOTNET, "(2.0.0,)", published, lowest=True) is None
+
+
+_OVERSIZED_NUMBER = "9" * 5000
+
+# Every way a grammar splits a number out of a version or a constraint; ``N``
+# stands for the number. The first column holds versions, the second
+# constraints. A version of a registry, a lockfile, or a manifest reaches both.
+_NUMBERS_IN_TEXT = {
+    Ecosystem.PYTHON: (
+        ["N", "1.N", "N!1.0", "1.0rcN", "1.0.postN", "1.0.devN", "1.0+N"],
+        ["N", "==N", ">=1.N,<2", "~=1.N", "==1.N.*", ">=1.0rcN"],
+    ),
+    Ecosystem.NPM: (
+        ["N.0.0", "1.0.N", "1.0.0-N", "1.0.0-rc.N", "v1.N.0"],
+        ["N", "^1.N", "~N", ">=1.0.0-rc.N", "1.0.0 - N", "^1 || N.x", "==1.0.N"],
+    ),
+    Ecosystem.RUST: (
+        ["N.0.0", "1.0.N", "1.0.0-N"],
+        ["N", "^1.N", "=1.0.N", ">=1, <N", "1.N.*", "1.0.0-N"],
+    ),
+    Ecosystem.GO: (
+        ["vN.0.0", "v1.0.N", "v0.0.0-N-abcdef123456"],
+        ["v1.N.0", "==v1.N.0", "v1.0.0-N"],
+    ),
+    Ecosystem.JAVA: (
+        ["N", "1.N", "1.0-rcN", "1.0-N"],
+        ["N", "[1.N]", "[1.0,N)", "(,1.0],[N,)", "1.N.+", "N!!", "==N"],
+    ),
+    Ecosystem.DOTNET: (
+        ["N", "1.0.0.N", "1.0.0-N", "1.0.0-beta.N"],
+        ["N", "[1.N]", "(1.0,N]", "N.*", "1.N.*-*", "==1.0.0-beta.N"],
+    ),
+    Ecosystem.PHP: (
+        ["N", "v1.N", "1.0.0-betaN", "1.0.0.N"],
+        ["N", "^1.N", "N.*", "1.N.x", "1.0 - N", ">=1.0-RCN", "^1 || ~N"],
+    ),
+    Ecosystem.RUBY: (
+        ["N", "1.N", "1.0.rcN", "1.0-N"],
+        ["N", "~> 1.N", ">= 1.0, < N", "= 1.0.rcN"],
+    ),
+    Ecosystem.HEX: (
+        ["N.0.0", "1.0.N", "1.0.0-N"],
+        ["N", "~> 1.N", ">= 1.0.0 and < N.0.0", "== 1.0.0-rc.N"],
+    ),
+    Ecosystem.R: (["N", "1.N", "1.0-N"], [">= N", ">= 1.N", "==1.0-N"]),
+}
+
+
+def _number_cases(column: int):
+    for ecosystem, texts in _NUMBERS_IN_TEXT.items():
+        for text in texts[column]:
+            yield pytest.param(
+                ecosystem, text.replace("N", _OVERSIZED_NUMBER), id=f"{ecosystem.value}:{text}"
+            )
+
+
+class TestOversizedNumber:
+    """A number no version has makes the text no version, and never an exception."""
+
+    def test_every_ecosystem_has_cases(self):
+        assert set(_NUMBERS_IN_TEXT) == set(Ecosystem)
+
+    @pytest.mark.parametrize(("ecosystem", "version"), list(_number_cases(0)))
+    def test_version(self, ecosystem, version):
+        _, constraint, _ = next(case for case in _TABLES[ecosystem] if case[2])
+        published = next(case[0] for case in _TABLES[ecosystem] if case[2])
+        assert satisfies(ecosystem, version, constraint) is None
+        assert is_prerelease(ecosystem, version) is False
+        # The selection passes over it, wherever it stands.
+        assert select_version(ecosystem, constraint, [version, published, version]) == published
+        assert select_version(ecosystem, "", [version]) is None
+
+    @pytest.mark.parametrize(("ecosystem", "constraint"), list(_number_cases(1)))
+    def test_constraint(self, ecosystem, constraint):
+        published = next(case[0] for case in _TABLES[ecosystem] if case[2])
+        assert satisfies(ecosystem, published, constraint) is None
+        assert select_version(ecosystem, constraint, [published]) is None
+
+    @pytest.mark.parametrize(
+        "text", [text.replace("N", _OVERSIZED_NUMBER) for text in ["N", "[1.0,N)", "1.N.*", "==N"]]
+    )
+    def test_readers_of_one_registry(self, text):
+        assert parse_nuget_range(text) is None
+        assert composer_version(text) is None
+        assert select_python_version(text, ["1.0"]) is None
+        assert select_npm_version(text, ["1.0.0"]) is None
+
+    def test_longest_numbers_versions_have_are_read(self):
+        # A timestamp, and a commit hash whose digits are all decimal.
+        for number in ("20240102030405", "1" * 64):
+            assert satisfies(Ecosystem.NPM, f"0.0.0-{number}", f"0.0.0-{number}") is True
+            assert satisfies(Ecosystem.JAVA, f"1.0-{number}", f"[1.0-{number}]") is True
+
+
+# Text a backtracking pattern reads over and over: long runs of what may be
+# skipped, repeated, or split, with something at the end that does not fit.
+_LONG = 200_000
+_PATHOLOGICAL = {
+    "spaces inside an interval": "[" + " " * _LONG + "x y",
+    "spaces after the comma": "[1.0," + " " * _LONG + "x y",
+    "spaces before the bracket": "[1.0" + " " * _LONG + "!",
+    "intervals without an end": "[1.0,2.0)," * (_LONG // 10) + "[",
+    "opening brackets": "[" * _LONG,
+    "spaces around a bar": "1.0" + " " * _LONG + "!",
+    "spaces after a bar": "1.0 |" + " " * _LONG + "!",
+    "bars": "|" * _LONG,
+    "one long word": "a" * _LONG,
+    "words": "a " * (_LONG // 2),
+    "hyphens between words": "1.0 - " * (_LONG // 6),
+    "spaces before a word": ">= 1.0" + " " * _LONG + "o",
+    "spaces after an operator": ">=" + " " * _LONG + "!",
+    "operators": "<" * _LONG,
+    "commas": "," * _LONG,
+    "segments": "1." * (_LONG // 2) + "!",
+    "short numbers": "1-" * (_LONG // 2) + "!",
+    "separators": "1" + "-" * _LONG + "!",
+    "wildcards": "1" + ".*" * (_LONG // 2) + "!",
+}
+
+
+class TestTimeGrowsWithTheLength:
+    """No text holds a scan: a constraint can come from a published package.
+
+    A pattern that is tried again from every position does not return from
+    these sizes within the time a test run has.
+    """
+
+    @pytest.mark.parametrize("ecosystem", list(Ecosystem))
+    @pytest.mark.parametrize("text", list(_PATHOLOGICAL.values()), ids=list(_PATHOLOGICAL))
+    def test_every_grammar_returns(self, ecosystem, text):
+        published = next(case[0] for case in _TABLES[ecosystem] if case[2])
+        # Some grammars read some of these texts; what is asserted is that both
+        # readers return, with one answer.
+        picked = published if satisfies(ecosystem, published, text) else None
+        assert select_version(ecosystem, text, [published]) == picked
+        assert is_prerelease(ecosystem, text) is False
 
 
 class TestNugetRange:

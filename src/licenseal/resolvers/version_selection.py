@@ -18,7 +18,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from packaging.specifiers import SpecifierSet
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.version import InvalidVersion
 from packaging.version import Version as PackagingVersion
 from semantic_version import Version as SemVer
 
@@ -54,6 +55,20 @@ _SEMVER_COMPARATOR_RE = re.compile(
 # A comparison operator and the version it compares with.
 _SemverBound = tuple[str, SemVer]
 
+# A run of digits longer than any version has, a commit hash or a timestamp in
+# one included. Python itself refuses to convert a number past a length that
+# cannot be set as low as this one.
+_OVERSIZED_NUMBER_RE = re.compile(r"\d{101}")
+
+
+def _has_oversized_number(text: str) -> bool:
+    """Whether ``text`` holds a number that is not part of a version.
+
+    Each grammar asks before it splits a version into numbers, and reads the
+    text as no version when it does.
+    """
+    return _OVERSIZED_NUMBER_RE.search(text) is not None
+
 
 def select_python_version(version_constraint: str, published_versions: list[str]) -> str | None:
     """Select the highest published Python version that matches the constraint."""
@@ -61,23 +76,16 @@ def select_python_version(version_constraint: str, published_versions: list[str]
     if not spec or any(marker in spec for marker in _UNSUPPORTED_PYTHON_MARKERS):
         return None
 
-    # ``ValueError`` below covers ``InvalidVersion`` / ``InvalidSpecifier`` and
-    # the plain ``ValueError`` a release segment raises when it has more digits
-    # than the interpreter converts to an integer.
+    specifier = _python_specifier(spec)
+    if specifier is None:
+        return None
     candidates: dict[PackagingVersion, str] = {}
     for raw_version in published_versions:
-        try:
-            parsed = PackagingVersion(raw_version)
-        except ValueError:
-            continue
-        candidates[parsed] = raw_version
+        parsed = _python_version(raw_version)
+        if parsed is not None:
+            candidates[parsed] = raw_version
 
-    if not candidates:
-        return None
-    try:
-        allowed = list(SpecifierSet(spec).filter(candidates, prereleases=None))
-    except ValueError:
-        return None
+    allowed = list(specifier.filter(candidates, prereleases=None))
     if not allowed:
         return None
     return candidates[max(allowed)]
@@ -97,7 +105,7 @@ def _semver_bounds(comparator: str) -> list[_SemverBound] | None:
     ``>1.2`` is ``>=1.3.0``. None when the text is not a comparator.
     """
     match = _SEMVER_COMPARATOR_RE.fullmatch(comparator)
-    if match is None:
+    if match is None or _has_oversized_number(comparator):
         return None
     op = match.group(1) or "="
     numbers: list[int] = []
@@ -273,11 +281,20 @@ def _any_of(alternatives: list[list[_Matcher]]) -> _Matcher:
 
 
 def _python_version(text: str) -> PackagingVersion | None:
+    if _has_oversized_number(text):
+        return None
     try:
         return PackagingVersion(text)
-    except ValueError:
-        # ``InvalidVersion``, or a release segment with more digits than the
-        # interpreter converts to an integer.
+    except InvalidVersion:
+        return None
+
+
+def _python_specifier(spec: str) -> SpecifierSet | None:
+    if _has_oversized_number(spec):
+        return None
+    try:
+        return SpecifierSet(spec)
+    except InvalidSpecifier:
         return None
 
 
@@ -292,9 +309,8 @@ def _python_matcher(constraint: str) -> _Matcher | None:
     if spec[0].isdigit():
         # A bare version pins it.
         spec = f"=={spec}"
-    try:
-        specifier = SpecifierSet(spec)
-    except ValueError:
+    specifier = _python_specifier(spec)
+    if specifier is None:
         return None
     prereleases = bool(specifier.prereleases)
     return lambda version: specifier.contains(version, prereleases=prereleases)
@@ -305,6 +321,8 @@ def _python_matcher(constraint: str) -> _Matcher | None:
 
 def _semver(text: str) -> SemVer | None:
     """Parse strict semver, without its build metadata: it never orders versions."""
+    if _has_oversized_number(text):
+        return None
     try:
         return SemVer(text).truncate("prerelease")
     except ValueError:
@@ -358,10 +376,10 @@ def _hex_matcher(constraint: str) -> _Matcher | None:
     """Elixir requirements: comparators joined by ``and`` / ``or``; bare means ``==``."""
     names_prerelease = False
     alternatives: list[list[_Matcher]] = []
-    for alternative in re.split(r"\s+or\s+", constraint.strip()):
+    for alternative in " ".join(constraint.split()).split(" or "):
         tests: list[_Matcher] = []
-        for raw in re.split(r"\s+and\s+", alternative):
-            match = _HEX_COMPARATOR_RE.fullmatch(raw.strip())
+        for comparator in alternative.split(" and "):
+            match = _HEX_COMPARATOR_RE.fullmatch(comparator)
             if match is None:
                 return None
             op, major, minor, patch, prerelease = match.groups()
@@ -407,7 +425,7 @@ _GemSegments = tuple["int | str", ...]
 def _gem_segments(text: str) -> _GemSegments | None:
     """Split a gem version into its numeric and letter segments."""
     text = text.strip()
-    if not _GEM_VERSION_RE.fullmatch(text):
+    if not _GEM_VERSION_RE.fullmatch(text) or _has_oversized_number(text):
         return None
     # RubyGems reads ``1.0-rc1`` as ``1.0.pre.rc1``.
     found = _GEM_SEGMENT_RE.findall(text.replace("-", ".pre."))
@@ -521,7 +539,6 @@ _COMPOSER_VERSION_RE = re.compile(
 )
 _COMPOSER_WILDCARD_RE = re.compile(r"v?((?:\d+\.){0,3})[*x]", re.IGNORECASE)
 _COMPOSER_OPERATOR_SPACE_RE = re.compile(r"(<=|>=|<>|!=|==|<|>|=|\^|~)\s+")
-_COMPOSER_HYPHEN_RE = re.compile(r"(\S+)\s+-\s+(\S+)")
 
 # Four numeric segments, then the stability rank and its number.
 _ComposerVersion = tuple[int, int, int, int, int, int]
@@ -532,7 +549,7 @@ _ComposerAtom = tuple[list[_Matcher], int]
 def _composer_parse(text: str) -> tuple[_ComposerVersion, int] | None:
     """Parse a Composer version; also return how many numeric segments it states."""
     match = _COMPOSER_VERSION_RE.fullmatch(text.strip())
-    if match is None:
+    if match is None or _has_oversized_number(text):
         return None
     numbers = [int(part) for part in match.group(1, 2, 3, 4) if part is not None]
     stability = _COMPOSER_STABILITY[(match.group(5) or "stable").lower()]
@@ -566,6 +583,8 @@ def _composer_bumped(numbers: list[int], index: int) -> _ComposerVersion:
 
 def _composer_atom(atom: str) -> _ComposerAtom | None:
     """Read one comparator: a wildcard, ``^`` / ``~``, a comparison, or a bare version."""
+    if _has_oversized_number(atom):
+        return None
     wildcard = _COMPOSER_WILDCARD_RE.fullmatch(atom)
     if wildcard is not None:
         prefix = [int(part) for part in wildcard.group(1).split(".") if part]
@@ -613,11 +632,17 @@ def _composer_matcher(constraint: str) -> _Matcher | None:
     """Composer constraints: space or comma is AND, ``|`` / ``||`` is OR."""
     floor = _COMPOSER_STABLE
     alternatives: list[list[_Matcher]] = []
-    for alternative in re.split(r"\s*\|\|?\s*", constraint.strip()):
-        text = _COMPOSER_OPERATOR_SPACE_RE.sub(r"\1", alternative.replace(",", " "))
-        atoms = [_composer_hyphen(low, high) for low, high in _COMPOSER_HYPHEN_RE.findall(text)]
-        for atom in _COMPOSER_HYPHEN_RE.sub(" ", text).split():
-            version, _, flag = atom.partition("@")
+    for alternative in re.split(r"\|\|?", constraint):
+        words = _COMPOSER_OPERATOR_SPACE_RE.sub(r"\1", alternative.replace(",", " ")).split()
+        atoms: list[_ComposerAtom | None] = []
+        index = 0
+        while index < len(words):
+            if words[index + 1 : index + 2] == ["-"] and index + 2 < len(words):
+                atoms.append(_composer_hyphen(words[index], words[index + 2]))
+                index += 3
+                continue
+            version, _, flag = words[index].partition("@")
+            index += 1
             if flag:
                 if flag.lower() not in _COMPOSER_STABILITY_FLAGS:
                     return None
@@ -644,7 +669,6 @@ _NUGET_VERSION_RE = re.compile(
     r"(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?"
 )
 _NUGET_FLOATING_RE = re.compile(r"((?:\d+\.){0,3})\*(-\*)?")
-_NUGET_INTERVAL_RE = re.compile(r"([\[(])\s*([^,\s]*)\s*(?:(,)\s*([^,\s]*)\s*)?([\])])")
 
 # Four numeric segments, then ``(1,)`` for a release or ``(0, identifiers)``
 # for a prerelease, so that a release sorts above its own prereleases.
@@ -660,7 +684,7 @@ def _nuget_parse(text: str) -> tuple[_NugetVersion, str] | None:
     no build metadata. A prerelease label is kept as written.
     """
     match = _NUGET_VERSION_RE.fullmatch(text.strip())
-    if match is None:
+    if match is None or _has_oversized_number(text):
         return None
     numbers = tuple(int(part or 0) for part in match.group(1, 2, 3, 4))
     normalized = ".".join(str(number) for number in (numbers if numbers[3] else numbers[:3]))
@@ -718,6 +742,8 @@ def parse_nuget_range(constraint: str) -> NugetRange | None:
     if spec.startswith("=="):
         # How a lockfile entry is written here: the one-version range.
         spec = f"[{spec[2:].strip()}]"
+    if _has_oversized_number(spec):
+        return None
     floating = _NUGET_FLOATING_RE.fullmatch(spec)
     if floating is not None:
         prefix = tuple(int(part) for part in floating.group(1).split(".") if part)
@@ -728,21 +754,24 @@ def parse_nuget_range(constraint: str) -> NugetRange | None:
             ),
             floating=True,
         )
-    interval = _NUGET_INTERVAL_RE.fullmatch(spec)
-    if interval is None:
+    if not (spec.startswith(("[", "(")) and spec.endswith(("]", ")"))):
         # A bare version is an inclusive minimum, and the version restored.
         bare = _nuget_parse(spec)
         if bare is None:
             return None
         minimum, spelling = bare
         return NugetRange(matches=_nuget_bounded([(">=", minimum)]), minimum=spelling, exact=True)
-    opening, low, comma, high, closing = interval.groups()
-    if comma is None:
+    opening, closing = spec[0], spec[-1]
+    ends = [end.strip() for end in spec[1:-1].split(",")]
+    if len(ends) == 1:
         # ``[1.2.3]`` is the one-version range; ``(1.2.3)`` is not a range.
-        only = _nuget_parse(low)
+        only = _nuget_parse(ends[0])
         if only is None or (opening, closing) != ("[", "]"):
             return None
         return NugetRange(matches=_nuget_bounded([("==", only[0])]), minimum=only[1], exact=True)
+    if len(ends) > 2:
+        return None
+    low, high = ends
     bounds: list[tuple[str, _NugetVersion]] = []
     spellings: dict[str, str] = {}
     for text, op in (
@@ -792,9 +821,8 @@ _MAVEN_QUALIFIER_RANKS = {
 _MAVEN_SHORT_QUALIFIERS = {"a": "alpha", "b": "beta", "m": "milestone"}
 # Qualifiers Maven orders after a release and publishers use before one.
 _MAVEN_PRERELEASE_WORDS = frozenset({"dev", "pre", "preview", "eap", "ea", "nightly", "canary"})
-_MAVEN_RANGE = r"[\[(]\s*[^,\[\]()\s]*\s*(?:,\s*[^,\[\]()\s]*\s*)?[\])]"
-_MAVEN_RANGE_RE = re.compile(r"([\[(])\s*([^,\[\]()\s]*)\s*(?:(,)\s*([^,\[\]()\s]*)\s*)?([\])])")
-_MAVEN_RANGE_SET_RE = re.compile(rf"{_MAVEN_RANGE}(?:\s*,\s*{_MAVEN_RANGE})*")
+# One interval of a range. What its brackets hold is split afterwards.
+_MAVEN_INTERVAL_RE = re.compile(r"([\[(])([^\[\]()]*)([\])])")
 
 _MavenTokens = tuple["int | str", ...]
 
@@ -802,7 +830,7 @@ _MavenTokens = tuple["int | str", ...]
 def _maven_tokens(text: str) -> _MavenTokens | None:
     """Split a Maven version into numbers and lowercased qualifiers."""
     text = text.strip().lower()
-    if _MAVEN_NOT_A_VERSION_RE.search(text):
+    if _MAVEN_NOT_A_VERSION_RE.search(text) or _has_oversized_number(text):
         return None
     found = _MAVEN_TOKEN_RE.findall(text)
     tokens: list[int | str] = []
@@ -919,6 +947,19 @@ def concrete_maven_version(version: str) -> str | None:
     return spec
 
 
+def _maven_intervals(spec: str) -> list[tuple[str, list[str], str]] | None:
+    """Split ``[1.0,2.0),[3.0,)`` into intervals: opening bracket, ends, closing bracket."""
+    intervals: list[tuple[str, list[str], str]] = []
+    position = 0
+    for match in _MAVEN_INTERVAL_RE.finditer(spec):
+        if spec[position : match.start()].strip() != ("," if intervals else ""):
+            return None
+        opening, content, closing = match.groups()
+        intervals.append((opening, [end.strip() for end in content.split(",")], closing))
+        position = match.end()
+    return intervals if position == len(spec) else None
+
+
 def _maven_matcher(constraint: str) -> _Matcher | None:
     """Maven ranges and Gradle's dynamic forms; a bare version is a minimum."""
     spec = constraint.strip()
@@ -936,17 +977,21 @@ def _maven_matcher(constraint: str) -> _Matcher | None:
         # Conflict resolution may raise a declared version, never lower it.
         minimum = _maven_version(spec)
         return None if minimum is None else _compare(">=", minimum)
-    if not _MAVEN_RANGE_SET_RE.fullmatch(spec):
+    intervals = _maven_intervals(spec)
+    if intervals is None:
         return None
     alternatives: list[list[_Matcher]] = []
-    for opening, low, comma, high, closing in _MAVEN_RANGE_RE.findall(spec):
-        if not comma:
+    for opening, ends, closing in intervals:
+        if len(ends) == 1:
             # ``[1.0]`` is exactly that version; ``(1.0)`` is not a range.
-            only = _maven_version(low)
+            only = _maven_version(ends[0])
             if only is None or (opening, closing) != ("[", "]"):
                 return None
             alternatives.append([_compare("==", only)])
             continue
+        if len(ends) > 2:
+            return None
+        low, high = ends
         tests: list[_Matcher] = []
         for text, op in (
             (low, ">=" if opening == "[" else ">"),
@@ -971,7 +1016,7 @@ _R_CONSTRAINT_RE = re.compile(r"(>=|<=|==|!=|>|<)\s*(\S+)")
 
 def _r_version(text: str) -> tuple[int, ...] | None:
     text = text.strip()
-    if not _R_VERSION_RE.fullmatch(text):
+    if not _R_VERSION_RE.fullmatch(text) or _has_oversized_number(text):
         return None
     return tuple(int(part) for part in re.split(r"[.-]", text))
 
