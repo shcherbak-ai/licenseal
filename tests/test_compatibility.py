@@ -1900,11 +1900,65 @@ class TestWithExceptionVerdicts:
         assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
         assert result.reason == bare.reason
 
-    def test_project_license_with_a_recognized_exception_has_no_pair_conflicts(self):
-        result = check_compatibility(
-            "GPL-2.0-only WITH Classpath-exception-2.0", _make_license_info("Apache-2.0")
-        )
-        assert result.verdict == CompatibilityVerdict.COMPATIBLE
+    @pytest.mark.parametrize(
+        "exception", sorted(_LINKING_EXCEPTIONS | _ADDED_PERMISSION_EXCEPTIONS)
+    )
+    def test_project_license_with_a_recognized_exception_keeps_its_pair_conflicts(self, exception):
+        # The exception is a permission for those who use the project.
+        for license_id, conflicting in (
+            ("GPL-2.0-only", ("Apache-2.0", "GPL-3.0-only", "LGPL-3.0-only", "CDDL-1.0")),
+            ("GPL-3.0-only", ("GPL-2.0-only", "CDDL-1.0", "EPL-1.0", "MPL-1.1")),
+        ):
+            project = f"{license_id} WITH {exception}"
+            for dep_license in conflicting:
+                li = _make_license_info(dep_license)
+                assert check_compatibility(project, li).verdict == (
+                    CompatibilityVerdict.INCOMPATIBLE
+                ), (project, dep_license)
+            warned = check_compatibility(project, _make_license_info("EPL-2.0"))
+            assert warned.verdict == CompatibilityVerdict.WARNING
+            assert check_compatibility(project, _make_license_info("MIT")).verdict == (
+                CompatibilityVerdict.COMPATIBLE
+            )
+
+    @pytest.mark.parametrize("project", sorted(_DEPRECATED_WITH_IDS))
+    def test_project_license_with_the_exception_in_its_id_keeps_its_pair_conflicts(self, project):
+        for dep_license in ("EPL-1.0", "GPL-2.0-only" if "GPL-3.0" in project else "Apache-2.0"):
+            result = check_compatibility(project, _make_license_info(dep_license))
+            assert result.verdict == CompatibilityVerdict.INCOMPATIBLE, dep_license
+
+    @pytest.mark.parametrize(
+        "project, license_id, verdict",
+        [
+            ("GPL-3.0-only", "(GPL-2.0-only) WITH GCC-exception-2.0", "incompatible"),
+            ("GPL-2.0-only", "((GPL-3.0-only)) WITH GCC-exception-3.1", "incompatible"),
+            ("GPL-3.0-only", "MIT AND (EPL-1.0) WITH LLVM-exception", "incompatible"),
+            ("MIT", "(GPL-2.0-only) WITH Classpath-exception-2.0", "warning"),
+            # A group of several licenses takes no exception. It is judged as
+            # every license it names applying.
+            (
+                "GPL-3.0-only",
+                "(GPL-3.0-only AND LicenseRef-Acme-Terms) WITH Classpath-exception-2.0",
+                "unknown",
+            ),
+            (
+                "GPL-3.0-only",
+                "(GPL-2.0-only OR MIT) WITH Classpath-exception-2.0",
+                "incompatible",
+            ),
+        ],
+    )
+    def test_exception_after_a_group(self, project, license_id, verdict):
+        li = _make_license_info(normalize_license(license_id))
+        li.license_raw = license_id
+        assert check_compatibility(project, li).verdict.value == verdict
+
+    @pytest.mark.parametrize("license_id", ["OSL-3.0", "CC-BY-SA-4.0", "EUPL-1.2", "GFDL-1.3-only"])
+    def test_linking_exception_on_a_license_it_was_not_written_for(self, license_id):
+        for exception in _LINKING_EXCEPTIONS:
+            result = self._check("MIT", f"{license_id} WITH {exception}")
+            assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
+            assert result.risk_level == RiskLevel.STRONG_COPYLEFT
 
 
 class TestWithExceptionDrivesTheExitCode:
@@ -2766,14 +2820,14 @@ class TestOrArmJudgedWhole:
         ):
             assert self._check(project, license_id).verdict == CompatibilityVerdict.COMPATIBLE
 
-    def test_project_license_without_a_simple_id_arm_has_no_pair_entries(self):
-        # A WITH-compound project license matches no pair entry; the
-        # dependency is still judged on risk class and unresolved licenses.
-        project = "GPL-2.0-only WITH Classpath-exception-2.0"
-        assert self._check(project, "Apache-2.0").verdict == CompatibilityVerdict.COMPATIBLE
-        mixed = self._check(project, "Apache-2.0 OR (MIT AND CustomLicense)")
-        assert mixed.verdict == CompatibilityVerdict.COMPATIBLE
-        assert self._check(project, "MIT AND CustomLicense").verdict == CompatibilityVerdict.UNKNOWN
+    def test_project_license_with_an_exception_elects_like_its_bare_license(self):
+        for project in ("GPL-2.0-only WITH Classpath-exception-2.0", "GPL-2.0-only"):
+            conflicting = self._check(project, "Apache-2.0")
+            assert conflicting.verdict == CompatibilityVerdict.INCOMPATIBLE
+            choice = self._check(project, "Apache-2.0 OR MIT")
+            assert choice.verdict == CompatibilityVerdict.COMPATIBLE
+            unresolved = self._check(project, "MIT AND CustomLicense")
+            assert unresolved.verdict == CompatibilityVerdict.UNKNOWN
 
     _LEAVES = (
         "MIT",

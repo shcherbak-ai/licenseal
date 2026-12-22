@@ -386,10 +386,13 @@ class TestWithExpressionRisk:
         assert classify_risk("GPL-2.0-with-classpath-exception") == RiskLevel.WEAK_COPYLEFT
 
     @pytest.mark.parametrize("exception", sorted(_LINKING_EXCEPTIONS))
-    def test_linking_exception_relaxes_only_a_strong_copyleft_license(self, exception):
+    def test_linking_exception_relaxes_only_a_gpl_license(self, exception):
         for license_id, risk in (
             ("GPL-2.0-only", RiskLevel.WEAK_COPYLEFT),
             ("GPL-3.0-or-later", RiskLevel.WEAK_COPYLEFT),
+            # The exception names the GPL's terms, and only those.
+            ("OSL-3.0", RiskLevel.STRONG_COPYLEFT),
+            ("CC-BY-SA-4.0", RiskLevel.STRONG_COPYLEFT),
             ("LGPL-3.0-only", RiskLevel.WEAK_COPYLEFT),
             ("AGPL-3.0-only", RiskLevel.NETWORK_COPYLEFT),
             ("Apache-2.0", RiskLevel.PERMISSIVE),

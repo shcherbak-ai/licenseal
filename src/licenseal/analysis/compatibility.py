@@ -250,13 +250,14 @@ def _pair_conflict(project_spdx: str, dep_leaf: str) -> tuple[CompatibilityVerdi
     A ``WITH`` leaf is looked up by its bare license: an exception that only
     adds a permission, and one the rules do not recognize, both leave that
     license's conflicts standing (``Apache-2.0 WITH Swift-exception`` and
-    ``Apache-2.0 WITH Commons-Clause`` conflict like ``Apache-2.0``). Two
-    recognized exceptions lift a conflict. A linking exception on a
-    strong-copyleft license permits the combination whatever the other
-    license is — the case in which it relaxes the risk class to weak
-    copyleft — so no entry applies to it. An exception in
-    ``_APACHE_GPL2_WAIVER_EXCEPTIONS`` lifts the Apache-2.0 entry under a
-    GPL-2.0-only project and no other.
+    ``Apache-2.0 WITH Commons-Clause`` conflict like ``Apache-2.0``). A
+    dependency's exception lifts a conflict only where its own text permits
+    the very combination: a linking exception on a GPL license, which
+    permits linking with modules under any license — the case in which it
+    relaxes the risk class to weak copyleft — and an exception in
+    ``_APACHE_GPL2_WAIVER_EXCEPTIONS`` for the Apache-2.0 entry under a
+    GPL-2.0-only project, and no other. An exception on the project's own
+    license lifts none (:func:`_project_pair_leaves`).
     """
     base, exception = split_exception(dep_leaf)
     if (
@@ -402,22 +403,18 @@ def _project_pair_leaves(project_spdx: str) -> list[str]:
 
     Both ``OR`` and ``AND`` flatten: a multi-licensed project distributes
     under every arm it offers, so the dep must clear each one. A leaf with a
-    recognized ``WITH`` exception is dropped — pair entries key on exact
-    simple IDs, and a GPL-with-exception project doesn't match the bare-GPL
-    conflict entries. A deprecated ``-with-`` ID is such a leaf. A leaf with
-    an exception the rules do not recognize keeps the entries of its bare
-    license: terms nobody read cannot lift a conflict. Each leaf is returned
-    in its current SPDX spelling, the form the pair entries key on.
+    ``WITH`` exception, a deprecated ``-with-`` ID included, stands for its
+    bare license: the exception is a permission the project gives those who
+    use it, and changes nothing about what the project itself may combine.
+    Each leaf is returned in its current SPDX spelling, the form the pair
+    entries key on.
     """
     expr = _strip_outer_parens(project_spdx.strip())
     for sep in (" OR ", " AND "):
         parts = _split_top_level(expr, sep)
         if len(parts) > 1:
             return [leaf for part in parts for leaf in _project_pair_leaves(part)]
-    base, exception = split_exception(expr)
-    if exception and not unrecognized_exception(expr):
-        return []
-    return [canonical_license_id(base)] if " " not in base else []
+    return [canonical_license_id(split_exception(expr)[0])]
 
 
 # Verdicts from most to least lenient. INCOMPATIBLE (a definite, documented
@@ -608,14 +605,10 @@ def _judge(
     # under GPL-2.0-only, GPL-incompatible weak copyleft) and unresolved
     # licenses together. A multi-licensed project distributes under every arm
     # it offers, so the dependency is settled against each simple-ID arm and
-    # the strictest outcome stands; a project license with no such arm has no
-    # pair entries and is settled once, on risk class and unresolved licenses.
+    # the strictest outcome stands.
     dep_risk = classify_risk(dep_license)
     outcome = max(
-        (
-            _elect(project_risk, leaf, dep_license)
-            for leaf in _project_pair_leaves(project_spdx) or [project_spdx]
-        ),
+        (_elect(project_risk, leaf, dep_license) for leaf in _project_pair_leaves(project_spdx)),
         key=lambda candidate: _VERDICT_STRICTNESS[_outcome_verdict(project_risk, candidate)[0]],
     )
     verdict, pair_fragment = _outcome_verdict(project_risk, outcome)

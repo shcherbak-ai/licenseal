@@ -1139,12 +1139,14 @@ def _canonical_leaf(leaf: str) -> str:
     is never rewritten. A name of a dual license before ``WITH`` is left
     alone, since nothing says which of the two the exception is for.
     """
-    if _LICENSE_REF_RE.match(leaf):
-        return "Proprietary"
     name, with_keyword, exception = leaf.partition(" WITH ")
+    name = _strip_outer_parens(name)
+    term = name + with_keyword + exception
+    if _LICENSE_REF_RE.match(term):
+        return "Proprietary"
     license_id = _named_license(name)
     if not license_id or (with_keyword and " " in license_id):
-        return leaf
+        return term
     return license_id + with_keyword + exception
 
 
@@ -1621,7 +1623,7 @@ def _connected_names(text: str) -> str:
         split_before = True
     name, with_keyword, exception = text.partition(" WITH ")
     if with_keyword and not split_before:
-        license_id = _named_license(name)
+        license_id = _named_license(_strip_outer_parens(name))
         term = f"{license_id} WITH {exception}"
         if license_id and _looks_like_spdx(term):
             return term
@@ -1817,13 +1819,17 @@ def _looks_like_spdx(value: str) -> bool:
       a leaf and closes directly after one, and every ``(`` has its ``)``.
       A group left open hides the operators inside it from the classifier
       the same way (``MIT OR (GPL-3.0-only`` would read as compatible).
+    * **``WITH`` follows one license** — never a group of several
+      (``(GPL-3.0-only AND MIT) WITH Classpath-exception-2.0``): SPDX defines
+      an exception for a single license, and which one of the group it is
+      for is not said. Redundant parens around one license are fine.
     """
     if len(value) > _MAX_EXPRESSION_LENGTH:
         return False
     parts = value.split()
     if not parts:
         return False
-    prev_was_leaf = False
+    prev_was_leaf = closes_group = False
     depth = 0
     for tok in parts:
         # Grouping parens are set aside before testing the token, so `(MIT`
@@ -1832,7 +1838,7 @@ def _looks_like_spdx(value: str) -> bool:
         closes = len(tok) - len(tok.rstrip(")"))
         bare = tok[opens : len(tok) - closes]
         if bare in _EXPRESSION_OPERATORS:
-            if not prev_was_leaf or bare != tok:
+            if not prev_was_leaf or bare != tok or (bare == "WITH" and closes_group):
                 return False
             prev_was_leaf = False
             continue
@@ -1846,6 +1852,9 @@ def _looks_like_spdx(value: str) -> bool:
         if depth < 0:
             return False
         prev_was_leaf = True
+        # A leaf that closes more parens than it opens ends a group with an
+        # operator in it.
+        closes_group = closes > opens
     # The last token has to be a leaf: an operator there is dangling.
     return prev_was_leaf and depth == 0
 

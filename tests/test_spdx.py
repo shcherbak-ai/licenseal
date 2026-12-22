@@ -549,6 +549,35 @@ class TestDanglingOperators:
     @pytest.mark.parametrize(
         "raw",
         [
+            "(MIT AND ISC) WITH LLVM-exception",
+            "(MIT OR ISC) WITH LLVM-exception",
+            "((MIT) AND (ISC)) WITH LLVM-exception",
+            "Zlib OR (MIT AND ISC) WITH LLVM-exception",
+            "(MIT WITH LLVM-exception) WITH Swift-exception",
+        ],
+    )
+    def test_exception_of_a_group_of_licenses_is_unknown(self, raw):
+        assert normalize_license(raw) == "UNKNOWN"
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            ("(Apache-2.0) WITH LLVM-exception", "Apache-2.0 WITH LLVM-exception"),
+            ("((Apache-2.0)) WITH LLVM-exception", "Apache-2.0 WITH LLVM-exception"),
+            ("( Apache-2.0 ) WITH LLVM-exception", "Apache-2.0 WITH LLVM-exception"),
+            ("((Apache-2.0) WITH LLVM-exception)", "Apache-2.0 WITH LLVM-exception"),
+            ("MIT OR (GPL-2.0) WITH X-exception", "GPL-2.0-only WITH X-exception OR MIT"),
+            ("(GPL v2) WITH X-exception", "GPL-2.0-only WITH X-exception"),
+            ("(LicenseRef-custom) WITH X-exception", "Proprietary"),
+        ],
+    )
+    def test_exception_of_one_license_in_parens_is_the_license_s(self, raw, expected):
+        assert normalize_license(raw) == expected
+        assert normalize_license(expected) == expected
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
             # A group that is never closed, or closed without being opened.
             "(MIT OR Apache-2.0",
             "MIT OR (GPL-3.0-only",
