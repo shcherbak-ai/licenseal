@@ -23,7 +23,8 @@ There is no erlang.mk lockfile, so resolution is manifest-only (the registry
 walk against hex.pm). All deps are :class:`~licenseal.models.Ecosystem.HEX`.
 
 Nothing is run, and which branch of an ``ifdef`` applies is not known: every
-assignment of a variable counts, and so does every branch of an ``$(if …)``.
+assignment of a variable counts, one for a single target (``all: DEPS += baz``)
+among them, and so does every branch of an ``$(if …)``.
 ``$(VAR)`` stands for what the file assigns to it. Any other function, and a
 variable the file does not assign, is an analysis gap.
 """
@@ -53,9 +54,13 @@ _INCLUDE_RE = re.compile(r"include\s+\S*erlang\.mk")
 _CONTINUATION_RE = re.compile(r"(?<!\\)((?:\\\\)*+)\\\r?\n")
 _COMMENT_RE = re.compile(r"(?<!\\)#[^\n]*+")
 _ASSIGNMENT_RE = re.compile(
+    # The targets of an assignment that holds for them only.
+    r"(?:[^:=]++::?+(?![:=]))?+"
     r"\s*+(?:(?:export|override|private)\s++)*+(?P<name>[^\s:#=+?!]++)\s*+"
     r"(?P<operator>:{0,3}|[+?!])=\s*+(?P<value>.*)"
 )
+# ``define NAME``, whose value is the lines up to ``endef``.
+_DEFINE_RE = re.compile(r"\s*+(?:(?:export|override)\s++)*+define\s++(?P<name>[^\s:=+?!]++)")
 _CONDITIONAL_RE = re.compile(r"\s*+(?:ifn?eq|ifn?def|else|endif)\b")
 
 # Variables whose names are the project's dependencies. TEST / BUILD / DOC /
@@ -126,7 +131,11 @@ class _Makefile:
             if in_rule and line.startswith("\t"):
                 continue
             assignment = _ASSIGNMENT_RE.match(line)
-            if assignment:
+            definition = _DEFINE_RE.match(line)
+            if definition:
+                in_rule = False
+                self.values.setdefault(definition["name"], []).append("$(define)")
+            elif assignment:
                 in_rule = False
                 name, operator, value = assignment.group("name", "operator", "value")
                 # The value of ``NAME != command`` is what a command prints.

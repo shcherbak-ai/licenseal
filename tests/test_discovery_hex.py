@@ -1465,6 +1465,9 @@ class TestErlangMkSpellings:
             pytest.param("DEPS = a \\\n  b # \\\n  no", id="comment-over-a-continuation"),
             pytest.param("# DEPS = no \\\nDEPS = no\nDEPS = a b", id="comment-with-a-continuation"),
             pytest.param("DEPS = a \\\r\n b\r", id="carriage-returns"),
+            pytest.param("DEPS = a\nall: DEPS += b", id="for-a-target"),
+            pytest.param("all:: private DEPS=a\nci test-%:DEPS := b", id="for-some-targets"),
+            pytest.param("DEPS = a\nall: DEPS += b\n\nall: DEPS\n\tX = 1", id="target-and-rule"),
             pytest.param("TITLE = x \\\\\nDEPS = a b", id="escaped-backslash"),
         ],
     )
@@ -1491,8 +1494,18 @@ class TestErlangMkSpellings:
         rows, gaps = self._read(tmp_path, f"KNOWN = no\nPREFIX = no\nDEPS = {value}")
         assert (_names(rows), gaps) == (["a"], {_gap(_NOT_IN_MAKEFILE)})
 
-    def test_output_of_a_command_is_a_gap(self, tmp_path):
-        assert self._read(tmp_path, "DEPS != cat deps") == ([], {_gap(_NOT_IN_MAKEFILE)})
+    @pytest.mark.parametrize(
+        "text",
+        ["DEPS != cat deps", "define DEPS\na\nendef", "all: x\noverride define DEPS =\na\nendef"],
+    )
+    def test_value_in_another_form_is_a_gap(self, tmp_path, text):
+        assert self._read(tmp_path, text) == ([], {_gap(_NOT_IN_MAKEFILE)})
+
+    def test_fetch_line_for_a_target(self, tmp_path):
+        text = "DEPS = a\nall: dep_a = git https://example.org/a.git v1"
+        rows, gaps = self._read(tmp_path, text)
+        assert rows == [("a", "", "prod", "git+https://example.org/a.git@v1")]
+        assert gaps == set()
 
     def test_fetch_line_in_a_conditional_keeps_the_package_off_the_registry(self, tmp_path):
         text = "DEPS = a\nifndef UPSTREAM\n  dep_a = git https://example.org/a.git v1\nendif"
@@ -1564,8 +1577,10 @@ class TestErlangMkSpellings:
             "DEPS " + " " * 300_000 + "x",
             "DEPS = " + "\\" * 300_000,
             "export " * 100_000,
+            "a " * 100_000 + ": DEPS",
+            "a:" * 100_000,
         ],
-        ids=["if", "nested", "doubling", "spaces", "backslashes", "modifiers"],
+        ids=["if", "nested", "doubling", "spaces", "backslashes", "modifiers", "targets", "colons"],
     )
     def test_reading_ends(self, tmp_path, text):
         rows, _ = self._read(tmp_path, text)
