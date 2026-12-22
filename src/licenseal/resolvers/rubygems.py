@@ -223,7 +223,13 @@ def _resolve_pin(
 
 
 def _select_version(
-    name: str, spec: str, latest: dict, client: httpx.Client, text_fetcher: Fetcher
+    name: str,
+    spec: str,
+    latest: dict,
+    client: httpx.Client,
+    text_fetcher: Fetcher,
+    *,
+    direct: bool,
 ) -> str | None:
     """The version an unpinned ``spec`` resolves to, or None when there is none.
 
@@ -232,6 +238,11 @@ def _select_version(
     so is a requirement it satisfies: no further request.
     Only when the latest release is outside the requirement is the gem's
     version list fetched, for the highest release inside it.
+
+    Bundler takes a prerelease like any other version when the project's own
+    requirement (``direct``) names one, as ``>= 1.0.pre`` does, so the list is
+    fetched for that too. In the requirement of another gem a release comes
+    first.
 
     A requirement that cannot be read, or that no published version
     satisfies, resolves to nothing; it never falls back to the latest
@@ -243,9 +254,13 @@ def _select_version(
     in_range = satisfies(Ecosystem.RUBY, newest, spec)
     if in_range is None:
         return None
-    if in_range:
+    # A letter, or the ``-`` that RubyGems reads as ``.pre.``, is what makes a
+    # version a prerelease, and no operator has either.
+    names_prerelease = any(char.isalpha() or char == "-" for char in spec)
+    if in_range and not (direct and names_prerelease):
         return newest
-    return select_version(Ecosystem.RUBY, spec, _published_versions(name, client, text_fetcher))
+    published = _published_versions(name, client, text_fetcher)
+    return select_version(Ecosystem.RUBY, spec, published, release_first=not direct)
 
 
 def _license_info(dep: Dependency, data: dict, version: str) -> LicenseInfo:
@@ -310,7 +325,9 @@ def resolve_ruby_license(
         latest = fetcher(_rubygems_gem_url(name), client)
         if not isinstance(latest, dict):
             return _unknown(dep)
-        version = _select_version(name, dep.version_constraint, latest, client, text_fetcher)
+        version = _select_version(
+            name, dep.version_constraint, latest, client, text_fetcher, direct=dep.depth == 0
+        )
         if not version:
             return _unknown(dep)
         if not dep.version_constraint.strip():

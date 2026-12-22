@@ -255,6 +255,7 @@ class TestCargo:
 class TestRubyGems:
     _API = "https://rubygems.org/api"
     _LICENSES = {
+        "2.1.0.rc1": "Unlicense",
         "2.0.0": "Apache-2.0",
         "1.4.0": "MIT",
         "1.2.0": "BSD-3-Clause",
@@ -292,7 +293,7 @@ class TestRubyGems:
                 200,
                 json=[
                     {"number": number, "platform": platform, "summary": "A gem.", "sha": "0" * 64}
-                    for number in ("2.1.0.rc1", *self._LICENSES)
+                    for number in self._LICENSES
                     for platform in ("ruby", "java")
                 ],
             )
@@ -308,10 +309,15 @@ class TestRubyGems:
             ('"< 1"', "0.9.0"),
             # The newest version is a prerelease; a release is preferred.
             ('"!= 2.0.0"', "1.4.0"),
+            # A requirement that names a prerelease takes them like any other.
+            ('">= 1.0.pre"', "2.1.0.rc1"),
+            ('">= 1.0-beta"', "2.1.0.rc1"),
+            ('"~> 2.0.0.rc1"', "2.0.0"),
+            ('">= 1.0.pre", "< 2"', "1.4.0"),
         ],
     )
     @respx.mock
-    def test_latest_release_outside_the_range(
+    def test_version_list_is_asked_for_the_highest_version_inside_the_range(
         self, tmp_path: Path, mode: str, requirement: str, version: str
     ):
         self._project(tmp_path, requirement)
@@ -328,6 +334,20 @@ class TestRubyGems:
         self._project(tmp_path, requirement)
         _, listing = self._registry()
         assert _row(tmp_path, mode) == ("2.0.0", "Apache-2.0", _ESTIMATED)
+        assert not listing.called
+
+    @respx.mock
+    def test_requirement_of_another_gem_takes_a_release_first(self, tmp_path: Path):
+        (tmp_path / "Gemfile").write_text('source "https://rubygems.org"\ngem "app-lib", "1.0"\n')
+        _, listing = self._registry()
+        runtime = [{"name": "lib", "requirements": ">= 1.0.pre"}]
+        _json(
+            f"{self._API}/v2/rubygems/app-lib/versions/1.0.json",
+            {"number": "1.0", "licenses": ["MIT"], "dependencies": {"runtime": runtime}},
+        )
+        _, report = _check_json(tmp_path, "--no-strict", "--no-require-lockfile")
+        rows = {dep["name"]: dep["resolved_version"] for dep in report["dependencies"]}
+        assert rows == {"app-lib": "1.0", "lib": "2.0.0"}
         assert not listing.called
 
     @pytest.mark.parametrize("mode", _MODES)

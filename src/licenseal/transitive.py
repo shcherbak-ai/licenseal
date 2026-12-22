@@ -2503,7 +2503,8 @@ def _resolve_version(
         data = fetcher(_rubygems_gem_url(dep.name), client)
         if data is None:
             return ""
-        return _select_ruby_version(dep.name, spec, data, client, text_fetcher) or ""
+        direct = dep.depth == 0
+        return _select_ruby_version(dep.name, spec, data, client, text_fetcher, direct=direct) or ""
 
     if ecosystem == Ecosystem.HEX:
         pinned = _extract_hex_pinned_version(spec)
