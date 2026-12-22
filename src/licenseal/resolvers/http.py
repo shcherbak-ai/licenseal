@@ -388,16 +388,25 @@ def _is_sendable(url: str) -> bool:
     """Whether ``url`` can be sent and asks for the resource it spells.
 
     False for a URL with no UTF-8 encoding (see :func:`has_utf8_encoding`),
-    and for one whose path has a ``.`` or ``..`` segment. The client resolves
-    such a segment before it sends anything, so the request would be for
-    another resource: ``/pypi/pkg-a/../pkg-b/json`` asks for ``pkg-b``.
-    Percent-encoding the name or version it came from does not prevent that:
-    a server reads an encoded dot as a dot.
+    for one the client refuses to build a request for (an ASCII control
+    character, a host name that cannot be decoded, no host at all), and for one
+    whose path has a ``.`` or ``..`` segment. The client resolves such a segment
+    before it sends anything, so the request would be for another resource:
+    ``/pypi/pkg-a/../pkg-b/json`` asks for ``pkg-b``. Percent-encoding the name
+    or version it came from does not prevent that: a server reads an encoded
+    dot as a dot.
 
     The path is judged the way a server reads it, percent-decoded once, so a
     segment between encoded slashes counts too (``pkg-a%2F..%2Fpkg-b``).
     """
     if not has_utf8_encoding(url):
+        return False
+    try:
+        # Reading ``host`` decodes an international name, as the client does;
+        # what it raises for a malformed one is a UnicodeError.
+        if not httpx.URL(url).host:
+            return False
+    except (httpx.InvalidURL, UnicodeError):
         return False
     path = url.partition("#")[0].partition("?")[0]
     return not any(segment in (".", "..") for segment in unquote(path).split("/"))
@@ -421,14 +430,8 @@ def fetch_registry_json(
     it exists is not known. ``url`` is added to ``not_found`` when the lookup
     ends on a 404, for a caller that has to tell the two apart.
 
-    A URL that cannot be sent is a failed lookup too, here and in the other
-    GET fetchers below. One with no UTF-8 encoding (a lone surrogate in a name
-    or version), or with a ``.`` or ``..`` path segment, is never handed to
-    the client (:func:`_is_sendable`). One the client refuses to build raises
-    ``httpx.InvalidURL`` before anything is sent, which is not a
-    ``RequestError``; it is what a URL carrying a character no URL may hold
-    (an ASCII control character, for example) produces. None is retried: the
-    same URL fails the same way.
+    A URL that cannot be sent (:func:`_is_sendable`) is a failed lookup too,
+    here and in the other GET fetchers below. It is never handed to the client.
 
     A rate-limited response from a host with a rate-limit window (see
     :class:`_HostRateLimitWindow`) is retried once the window reopens without
@@ -466,8 +469,6 @@ def fetch_registry_json(
                 if raw is None:
                     return None
                 return _decode_json_object(raw)
-        except httpx.InvalidURL:
-            return None
         except httpx.RequestError:
             if attempt == _MAX_ATTEMPTS - 1:
                 return None
@@ -586,8 +587,6 @@ def fetch_pep658_metadata(
                 if text is None:
                     return None
                 return _parse_pep658_headers(text)
-        except httpx.InvalidURL:
-            return None
         except httpx.RequestError:
             if attempt == _MAX_ATTEMPTS - 1:
                 return None
@@ -717,8 +716,6 @@ def fetch_registry_text(
                 if text is None:
                     return None
                 return {"text": text}
-        except httpx.InvalidURL:
-            return None
         except httpx.RequestError:
             if attempt == _MAX_ATTEMPTS - 1:
                 return None

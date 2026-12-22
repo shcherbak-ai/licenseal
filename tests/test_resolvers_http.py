@@ -549,6 +549,11 @@ class TestUrlTheClientRefusesToBuild:
             pytest.param("https://pypi.org/pypi/pkg\ud800a/json", id="lone-surrogate"),
             pytest.param("https://pypi.org/pypi/pkg-a/1.0\udfff/json", id="lone-low-surrogate"),
             pytest.param("https://pypi.org/pypi/pkg-a/json?v=\ud800", id="lone-surrogate-query"),
+            # Links as a registry could supply them.
+            pytest.param("https://xn--pkg-.example/pkg_a.whl.metadata", id="undecodable-host"),
+            pytest.param("https://files.example:port/pkg_a.whl.metadata", id="port-in-letters"),
+            pytest.param("pkg_a.whl.metadata", id="no-host"),
+            pytest.param("https:///pkg_a.whl.metadata", id="empty-host"),
         ],
     )
     def test_is_a_failed_lookup_with_no_request_and_no_retry(self, url, fake_registry_clock):
@@ -568,7 +573,7 @@ class TestUrlTheClientRefusesToBuild:
             assert cache.fetch(json_url, client) is None
             assert cache.fetch_text(text_url, client) is None
         assert respx.calls.call_count == 0
-        assert (cache.fetches_attempted, cache.fetches_answered) == (2, 0)
+        assert (cache.fetches_attempted, cache.fetches_answered) == (0, 0)
 
     @respx.mock
     def test_lone_surrogate_through_the_cache_is_a_cached_failed_lookup(self):
@@ -686,9 +691,17 @@ class TestBlockedEgressStillPropagates:
             _FETCHERS[fetcher]("https://example.invalid/data", client)
 
     @pytest.mark.parametrize("fetcher", sorted(_FETCHERS))
-    def test_fetch_helper_does_not_swallow_the_clients_refusal(self, fetcher):
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://example.invalid/data",
+            # The client reads a host here, the rate-limit lookup reads none.
+            "https://[example.invalid/data",
+        ],
+    )
+    def test_fetch_helper_does_not_swallow_the_clients_refusal(self, fetcher, url):
         with _registry_client("check") as client, pytest.raises(_UnlistedHostError):
-            _FETCHERS[fetcher]("https://example.invalid/data", client)
+            _FETCHERS[fetcher](url, client)
 
     def test_cache_does_not_record_it_as_a_failed_lookup(self):
         url = "https://example.invalid/data"

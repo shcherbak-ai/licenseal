@@ -186,6 +186,8 @@ class TestPyPIFieldOfTheWrongType:
         [
             pytest.param("https://files.pythonhosted.org/pkg\x01a.whl", id="control-character"),
             pytest.param("https://files\uff0fpythonhosted.org/pkg_a.whl", id="unparseable-host"),
+            pytest.param("https://xn--files-.example/pkg_a.whl", id="undecodable-host"),
+            pytest.param("pkg_a.whl", id="relative"),
         ],
     )
     def test_wheel_link_that_is_not_a_url_is_a_failed_sidecar_lookup(self, client, wheel_url):
