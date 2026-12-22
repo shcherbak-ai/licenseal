@@ -318,7 +318,10 @@ def fetch_npm_dependencies(
     Returns ``(children, complete)``. Reads ``dependencies``,
     ``peerDependencies``, and ``optionalDependencies`` from the
     version-specific metadata. ``devDependencies`` are skipped (callers
-    handle dev filtering at the orchestrator level via ``--dev``).
+    handle dev filtering at the orchestrator level via ``--dev``). A name in
+    several of them is one dependency, declared as npm reads it: the entry
+    of ``optionalDependencies`` overrides that of ``dependencies``, which
+    overrides that of ``peerDependencies``.
 
     A peer dependency that ``peerDependenciesMeta`` marks optional is not a
     requirement: npm does not install it for this package.
@@ -347,11 +350,12 @@ def fetch_npm_dependencies(
     out: list[Dependency] = []
     seen: set[str] = set()
     peer_meta = object_field(data, "peerDependenciesMeta")
+    # In the order of precedence: the first field that names a package has it.
     fields: list[str] = ["dependencies"]
+    if include_optional:
+        fields.insert(0, "optionalDependencies")
     if include_peer:
         fields.append("peerDependencies")
-    if include_optional:
-        fields.append("optionalDependencies")
     for field_name in fields:
         deps_dict = data.get(field_name)
         if deps_dict is None:

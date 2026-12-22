@@ -1611,24 +1611,48 @@ class TestFetchNpmDependencies:
             assert complete is False
         assert [d.name for d in deps] == ["c"]
 
-    @respx.mock
-    def test_skips_dupes_across_groups(self):
+    _GIT = "git+https://git.example.com/dep.git"
 
-        respx.get("https://registry.npmjs.org/foo/1.0.0").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "dependencies": {"a": "^1.0"},
-                    "peerDependencies": {"a": "^2.0"},
-                },
-            )
-        )
-        with httpx.Client() as client:
-            deps, complete = fetch_npm_dependencies("foo", "1.0.0", client, parent_depth=0)
-            assert complete is True
-        # First-encountered wins (deps before peerDeps).
-        assert len(deps) == 1
-        assert deps[0].version_constraint == "^1.0"
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("maps", "child"),
+        [
+            pytest.param(
+                {"dependencies": {"dep": "^1.0"}, "optionalDependencies": {"dep": "^2.0"}},
+                ("dep", "^2.0", ""),
+                id="optional-over-runtime",
+            ),
+            pytest.param(
+                {"peerDependencies": {"dep": "^1.0"}, "dependencies": {"dep": "^2.0"}},
+                ("dep", "^2.0", ""),
+                id="runtime-over-peer",
+            ),
+            pytest.param(
+                {"peerDependencies": {"dep": "^1.0"}, "optionalDependencies": {"dep": "^2.0"}},
+                ("dep", "^2.0", ""),
+                id="optional-over-peer",
+            ),
+            pytest.param(
+                {"dependencies": {"dep": "^1.0"}, "optionalDependencies": {"dep": _GIT}},
+                ("dep", "", _GIT),
+                id="git",
+            ),
+            pytest.param(
+                {"dependencies": {"dep": _GIT}, "optionalDependencies": {"dep": "^2.0"}},
+                ("dep", "^2.0", ""),
+                id="registry-over-git",
+            ),
+            pytest.param(
+                {"dependencies": {"dep": "^1.0"}, "optionalDependencies": {"dep": "npm:real@^2.0"}},
+                ("real", "^2.0", ""),
+                id="alias",
+            ),
+        ],
+    )
+    def test_name_in_two_maps_is_declared_as_npm_reads_it(self, maps, child):
+        assert self._children(maps) == ([child], True)
+        # Whatever the order of the maps in the document.
+        assert self._children(dict(reversed(maps.items()))) == ([child], True)
 
     @respx.mock
     def test_unpacks_npm_alias_syntax(self):
