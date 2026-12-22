@@ -1596,8 +1596,9 @@ def init_review_file(
     review_file = project_path / REVIEW_FILE_NAME
     exclude_paths = _resolve_excludes(project_path, exclude_dirs)
 
+    unread: list[str] = []
     if from_report is not None:
-        flagged, unscaffoldable = flagged_entries_from_json_report(from_report)
+        flagged, unscaffoldable, unread = flagged_entries_from_json_report(from_report)
     else:
         # The scan `check` runs with its default options, so that each stanza
         # is keyed as `check` reports the row it is for.
@@ -1619,7 +1620,7 @@ def init_review_file(
 
     if not flagged:
         click.echo("No reviewable flagged dependencies found.", err=True)
-        _warn_unscaffoldable(unscaffoldable, unwritable)
+        _warn_unscaffoldable(unscaffoldable, unwritable, unread)
         return
 
     # ``lexists``: a link that leads nowhere is a file that is there, too.
@@ -1640,7 +1641,7 @@ def init_review_file(
         )
         if appended == 0:
             click.echo("No new flagged dependencies to add.", err=True)
-            _warn_unscaffoldable(unscaffoldable, unwritable)
+            _warn_unscaffoldable(unscaffoldable, unwritable, unread)
             return
         with _file_errors("write", review_file):
             review_file.write_bytes(merged_text.encode("utf-8"))
@@ -1651,7 +1652,7 @@ def init_review_file(
             review_file.write_text(render_review_template(flagged), encoding="utf-8", newline="\n")
         suffix = "y" if len(flagged) == 1 else "ies"
         click.echo(f"Wrote {REVIEW_FILE_NAME} with {len(flagged)} review entr{suffix}.")
-    _warn_unscaffoldable(unscaffoldable, unwritable)
+    _warn_unscaffoldable(unscaffoldable, unwritable, unread)
 
 
 _SKILL_NAME = "licenseal-review"
@@ -1850,9 +1851,12 @@ _UNWRITABLE_REASON = (
     "a name, version, or source that is blank or holds a lone surrogate, which a review file "
     "cannot hold, so no review can be recorded for it"
 )
+_UNREAD_REASON = "the report names no package, or an ecosystem licenseal does not know"
 
 
-def _warn_unscaffoldable(unscaffoldable: list[str], unwritable: Sequence[str] = ()) -> None:
+def _warn_unscaffoldable(
+    unscaffoldable: list[str], unwritable: Sequence[str] = (), unread: Sequence[str] = ()
+) -> None:
     """Emit a stderr note for flagged deps that couldn't be scaffolded.
 
     One note per reason, each only when it has dependencies to name.
@@ -1865,11 +1869,17 @@ def _warn_unscaffoldable(unscaffoldable: list[str], unwritable: Sequence[str] = 
     ``unwritable``: a dep whose name, version, or source a review file cannot
     hold. Its stanza was left out so that the rest of the file loads.
 
+    ``unread``: a row of a saved report that does not say which package it is.
+
     The names come from manifests and reports, so they are printed escaped,
     as the reports print them: a lone surrogate as ``\\uNNNN``, a control
     character as ``\\xNN``.
     """
-    for labels, reason in ((unscaffoldable, _NO_VERSION_REASON), (unwritable, _UNWRITABLE_REASON)):
+    for labels, reason in (
+        (unscaffoldable, _NO_VERSION_REASON),
+        (unwritable, _UNWRITABLE_REASON),
+        (unread, _UNREAD_REASON),
+    ):
         if not labels:
             continue
         sample = ", ".join(sorted(_printable(label) for label in labels)[:5])

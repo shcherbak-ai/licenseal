@@ -493,13 +493,15 @@ def _report_text(row: dict[str, Any], *fields: str) -> str:
 
 def flagged_entries_from_json_report(
     json_path: Path,
-) -> tuple[list[FlaggedEntry], list[str]]:
+) -> tuple[list[FlaggedEntry], list[str], list[str]]:
     """Extract flagged dependencies from a saved JSON report.
 
     Lets `init-review-file` skip network resolution when a previous
     `licenseal check -f json` output is available. Returns
-    ``(entries, unscaffoldable)`` — see :func:`flagged_entries_from_results`
-    for the meaning of the second tuple element.
+    ``(entries, unscaffoldable, unread)``: see
+    :func:`flagged_entries_from_results` for the second. ``unread`` lists the
+    rows that name no package, or an ecosystem licenseal does not know, by
+    their place in the report where they have no name to show.
     """
     try:
         data = json.loads(json_path.read_text(encoding="utf-8"))
@@ -517,7 +519,7 @@ def flagged_entries_from_json_report(
         ) from exc
     if not isinstance(data, dict):
         raise click.ClickException(f"Invalid JSON report at {json_path}: expected a JSON object.")
-    deps = data.get("dependencies", [])
+    deps = data.get("dependencies")
     if not isinstance(deps, list):
         raise click.ClickException(
             f"Invalid JSON report at {json_path}: 'dependencies' must be a list."
@@ -525,18 +527,20 @@ def flagged_entries_from_json_report(
 
     entries: list[FlaggedEntry] = []
     unscaffoldable: list[str] = []
+    unread: list[str] = []
     seen_rows: set[tuple[str, str, str, str]] = set()
-    for raw in deps:
-        if not isinstance(raw, dict):
-            continue
+    for index, row_value in enumerate(deps):
+        raw = row_value if isinstance(row_value, dict) else {}
         verdict = _report_text(raw, "verdict")
         if verdict == CompatibilityVerdict.COMPATIBLE.value:
             continue
         ecosystem = _report_text(raw, "ecosystem")
-        if ecosystem not in _VALID_ECOSYSTEMS:
-            continue
         name = raw.get("name")
-        if not isinstance(name, str):
+        if ecosystem not in _VALID_ECOSYSTEMS or not isinstance(name, str):
+            shown = _report_text(raw, "name")
+            unread.append(
+                f"{ecosystem}:{shown}" if ecosystem and shown else f"dependencies[{index}]"
+            )
             continue
         # A package published under another name than the one the report
         # shows it by is another package than that name's own, and is keyed
@@ -565,7 +569,7 @@ def flagged_entries_from_json_report(
                 origin=origin,
             )
         )
-    return _one_per_review_key(entries), unscaffoldable
+    return _one_per_review_key(entries), unscaffoldable, unread
 
 
 # Longest value shown on a generated ``#`` comment line. The comment is a hint

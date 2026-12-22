@@ -199,7 +199,7 @@ class TestSavedReportThatRepeatsARow:
     def test_unresolved_row_listed_twice_is_named_once(self, tmp_path):
         report = self._report(tmp_path, self._row("unpublished"), self._row("unpublished"))
 
-        entries, unscaffoldable = flagged_entries_from_json_report(report)
+        entries, unscaffoldable, _ = flagged_entries_from_json_report(report)
 
         assert entries == []
         assert unscaffoldable == ["npm:unpublished"]
@@ -218,7 +218,7 @@ class TestSavedReportThatRepeatsARow:
             self._row("Pkg", "1.0.0", ecosystem="dotnet"),
         )
 
-        entries, unscaffoldable = flagged_entries_from_json_report(report)
+        entries, unscaffoldable, _ = flagged_entries_from_json_report(report)
 
         assert [(e.ecosystem, e.name, e.version, e.origin) for e in entries] == [
             ("npm", "pkg", "1.0.0", ""),

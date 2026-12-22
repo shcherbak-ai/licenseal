@@ -629,7 +629,7 @@ class TestRegistryNameInReports:
         report = tmp_path / "report.json"
         report.write_text(json.dumps({"dependencies": [row]}), encoding="utf-8")
 
-        entries, unscaffoldable = flagged_entries_from_json_report(report)
+        entries, unscaffoldable, _ = flagged_entries_from_json_report(report)
 
         assert [entry.name for entry in entries] == [expected]
         assert unscaffoldable == []

@@ -5,7 +5,7 @@ A JSON manifest or report can carry a lone surrogate (an unpaired
 TOML string cannot: not as a character, and not as a ``\\uXXXX`` escape. It can
 also carry a blank one, which is no key for a review. Such a dependency gets
 no stanza and is named on stderr. Every other stanza is written, and the file
-loads.
+loads. A row of a report that does not say which package it is is named, too.
 
 Manifests and reports are written as raw JSON text, so the escapes stay
 unpaired on disk exactly as a scan would meet them.
@@ -262,6 +262,41 @@ class TestFromReport:
         noted = _note(4, "python:", "python:  ", "python:by-source", "python:by-version")
         assert noted in result.output
         assert load_review_file(tmp_path).incomplete == ["python:fine@1.0.0"]
+
+    @pytest.mark.parametrize("merge", [False, True])
+    def test_rows_that_name_no_package_are_counted(self, tmp_path, merge):
+        report = _report(
+            tmp_path,
+            _report_row("fine"),
+            '{"name": 5, "ecosystem": "python", "verdict": "unknown", "resolved_version": "1"}',
+            '{"name": "later", "ecosystem": "an\\u001bother", "verdict": "incompatible"}',
+            '{"name": "nowhere", "ecosystem": null}',
+            "null",
+            # A compatible row needs no review, whatever is wrong with it.
+            '{"name": 5, "ecosystem": "python", "verdict": "compatible"}',
+        )
+        note = (
+            "Note: 4 flagged dependencies could not be scaffolded (the report names no package, "
+            "or an ecosystem licenseal does not know): an\\x1bother:later, dependencies[1], "
+            "dependencies[3], dependencies[4]."
+        )
+        result = _init(tmp_path, "--from-report", str(report))
+        assert result.exit_code == 0
+        assert "Wrote licenseal.review.toml with 1 review entry." in result.stdout
+        assert note in result.stderr.splitlines()
+        assert load_review_file(tmp_path).incomplete == ["python:fine@1.0.0"]
+
+        # With nothing to add to the file, and with nothing to write one for.
+        if merge:
+            result = _init(tmp_path, "--from-report", str(report), "--merge")
+            assert "No new flagged dependencies to add." in result.stderr
+        else:
+            (tmp_path / "licenseal.review.toml").unlink()
+            report.write_text(report.read_text(encoding="utf-8").replace("fine", "\\ud800"))
+            result = _init(tmp_path, "--from-report", str(report))
+            assert "No reviewable flagged dependencies found." in result.stderr
+        assert result.exit_code == 0
+        assert note in result.stderr.splitlines()
 
     def test_merge_from_report(self, tmp_path):
         report = _report(tmp_path, _report_row("na\\ud800me"), _report_row("fine"))

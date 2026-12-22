@@ -176,7 +176,7 @@ class TestReviewModuleEdgeCases:
         assert merged.startswith(existing + "\n\n")
         assert 'package = "new-pkg"' in merged
 
-    def test_flagged_entries_from_json_report_skips_invalid_rows(self, tmp_path):
+    def test_flagged_entries_from_json_report_names_the_rows_it_cannot_read(self, tmp_path):
 
         report_path = tmp_path / "r.json"
         report_path.write_text(
@@ -225,11 +225,12 @@ class TestReviewModuleEdgeCases:
                 }
             )
         )
-        entries, unscaffoldable = flagged_entries_from_json_report(report_path)
+        entries, unscaffoldable, unread = flagged_entries_from_json_report(report_path)
         assert [e.name for e in entries] == ["mystery"]
         # ``noversion`` was flagged but had no resolved version → unscaffoldable.
-        # ``alien`` (invalid ecosystem) and the row without a name are dropped entirely.
         assert unscaffoldable == ["python:noversion"]
+        # A row without a name to show is named by its place.
+        assert unread == ["dependencies[0]", "swift:alien", "dependencies[4]"]
 
     def test_merge_keeps_the_line_endings_of_the_file(self):
         existing = (
@@ -305,10 +306,11 @@ class TestReviewModuleEdgeCases:
         with pytest.raises(click.ClickException, match="expected a JSON object"):
             flagged_entries_from_json_report(bad)
 
-    def test_flagged_entries_from_json_rejects_non_list_dependencies(self, tmp_path):
+    @pytest.mark.parametrize("document", [{"dependencies": {}}, {"dependencies": None}, {}])
+    def test_flagged_entries_from_json_rejects_non_list_dependencies(self, tmp_path, document):
 
         bad = tmp_path / "bad.json"
-        bad.write_text(json.dumps({"dependencies": {}}))
+        bad.write_text(json.dumps(document))
         with pytest.raises(click.ClickException, match="'dependencies' must be a list"):
             flagged_entries_from_json_report(bad)
 
@@ -330,7 +332,7 @@ class TestReviewModuleEdgeCases:
                 }
             )
         )
-        entries, _ = flagged_entries_from_json_report(report_path)
+        entries, _, _ = flagged_entries_from_json_report(report_path)
         assert entries[0].verdict == "unknown"
         _assert_one_blank_stanza_per_entry(render_review_template(entries), entries)
 

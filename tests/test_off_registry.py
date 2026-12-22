@@ -925,7 +925,7 @@ class TestScaffoldSourceEntries:
             ),
             encoding="utf-8",
         )
-        entries, unscaffoldable = flagged_entries_from_json_report(report)
+        entries, unscaffoldable, _ = flagged_entries_from_json_report(report)
         assert [(e.name, e.version, e.origin) for e in entries] == [
             ("pinned", "1.0.0", _ORIGIN),
             ("unpinned", "", "../lib"),
