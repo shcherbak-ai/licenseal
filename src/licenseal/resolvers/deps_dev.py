@@ -199,23 +199,19 @@ def _licenses_to_spdx(licenses_field: object, *, system: str = "") -> str:
 def _license_entries(licenses_field: object) -> list[str]:
     """Distinct usable license entries of a ``licenses`` array, in the order given.
 
-    Non-string and empty entries are skipped. An array with a
-    ``"non-standard"`` entry has no usable entries at all (see
-    :func:`_licenses_to_spdx`).
+    An array with an entry that names no license has no usable entries at
+    all: deps.dev's ``"non-standard"``, the "I can't classify this" signal
+    (see :func:`_licenses_to_spdx`), a blank string, or a value that is not a
+    string. The entries beside it are not the whole license.
     """
     if not isinstance(licenses_field, list):
         return []
-    collected: list[str] = []
-    for entry in licenses_field:
-        if not isinstance(entry, str) or not entry:
-            continue
-        if entry.strip().lower() == "non-standard":
-            # deps.dev's "I can't classify this" signal: the array is not
-            # an answer, with or without other entries.
-            return []
-        if entry not in collected:
-            collected.append(entry)
-    return collected
+    entries = [entry for entry in licenses_field if isinstance(entry, str)]
+    if len(entries) != len(licenses_field) or any(
+        entry.strip().lower() in ("", "non-standard") for entry in entries
+    ):
+        return []
+    return list(dict.fromkeys(entries))
 
 
 def _read_conjunction(entries: list[str], *, slash_is_choice: bool) -> tuple[str, str]:
@@ -646,10 +642,10 @@ def _fetch_deps_dev_dependencies(
 
     The third element tells whether the graph was read in full. It was not
     when the fetch failed (a version deps.dev does not know answers 404),
-    the response carries an ``error``, ``nodes`` is not a list, or a node is
-    not a named, versioned package. The nodes that could be read are
-    returned all the same. A ``nodes`` that is absent or ``null`` lists
-    nothing.
+    the response carries an ``error``, ``nodes`` or ``edges`` is not a list,
+    a node is not a named, versioned package, or an edge does not lead from
+    one listed node to another. What could be read is returned all the same.
+    A ``nodes`` or an ``edges`` that is absent or ``null`` lists nothing.
     """
     data = fetcher(url, client)
     if data is None:
@@ -682,25 +678,29 @@ def _fetch_deps_dev_dependencies(
         nodes_out.append((node_name, node_version))
 
     raw_edges = data.get("edges")
+    if raw_edges is None:
+        raw_edges = []
+    if not isinstance(raw_edges, list):
+        return (nodes_out, [], False)
     edges_out: list[tuple[str, str, str, str]] = []
-    if isinstance(raw_edges, list):
-        for raw_edge in raw_edges:
-            if not isinstance(raw_edge, dict):
-                continue
-            from_idx = raw_edge.get("fromNode")
-            to_idx = raw_edge.get("toNode")
-            if not isinstance(from_idx, int) or not isinstance(to_idx, int):
-                continue
-            if from_idx < 0 or from_idx >= len(node_table):
-                continue
-            if to_idx < 0 or to_idx >= len(node_table):
-                continue
-            from_entry = node_table[from_idx]
-            to_entry = node_table[to_idx]
-            if from_entry is None or to_entry is None:
-                continue
-            edges_out.append((from_entry[0], from_entry[1], to_entry[0], to_entry[1]))
+    for raw_edge in raw_edges:
+        parent = _node_at(node_table, raw_edge, "fromNode")
+        child = _node_at(node_table, raw_edge, "toNode")
+        if parent is None or child is None:
+            complete = False
+            continue
+        edges_out.append((*parent, *child))
     return (nodes_out, edges_out, complete)
+
+
+def _node_at(
+    node_table: list[tuple[str, str] | None], edge: object, end: str
+) -> tuple[str, str] | None:
+    """The node that one end of an edge names by its position, if it is one."""
+    index = edge.get(end) if isinstance(edge, dict) else None
+    if type(index) is not int or not 0 <= index < len(node_table):
+        return None
+    return node_table[index]
 
 
 def fetch_maven_dependencies(

@@ -583,46 +583,23 @@ class TestResolveMavenCentralLicense:
         assert info.license_id == "Apache-2.0"
         assert info.from_registry is True
 
-    @respx.mock
-    def test_parent_404_deps_dev_returns_mixed_invalid_entries(self):
-        # deps.dev returns a ``licenses`` list with some entries that
-        # aren't strings (None, empty string, integer). The helper skips
-        # invalid entries and keeps the valid ones.
-        respx.get(
-            "https://repo.maven.apache.org/maven2/com/example/child/1.0.0/child-1.0.0.pom"
-        ).mock(return_value=httpx.Response(200, text=_CHILD_NO_LICENSES_POM))
-        respx.get(
-            "https://repo.maven.apache.org/maven2/com/example/parent/2.0.0/parent-2.0.0.pom"
-        ).mock(return_value=httpx.Response(404))
-        _mock_fallback_404("com/example", "parent", "2.0.0")
-        respx.get(
-            "https://api.deps.dev/v3/systems/MAVEN/packages/com.example%3Aparent/versions/2.0.0"
-        ).mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "versionKey": {
-                        "system": "MAVEN",
-                        "name": "com.example:parent",
-                        "version": "2.0.0",
-                    },
-                    "licenses": [None, "", "Apache-2.0", 42],  # mixed
-                },
-            )
-        )
-        with httpx.Client() as client:
-            info = resolve_maven_central_license(_java_dep(name="com.example:child"), client)
-        assert info.license_id == "Apache-2.0"
-
     @pytest.mark.parametrize(
         "licenses",
-        [["Apache-2.0", "non-standard"], ["non-standard", "Apache-2.0"], ["non-standard"]],
+        [
+            ["Apache-2.0", "non-standard"],
+            ["non-standard", "Apache-2.0"],
+            ["non-standard"],
+            ["Apache-2.0", None],
+            ["Apache-2.0", 42],
+            ["", "Apache-2.0"],
+        ],
     )
     @respx.mock
     def test_parent_404_deps_dev_non_standard_answer_is_no_answer(self, licenses):
-        # A deps.dev array with its ``non-standard`` marker is not an answer
-        # for the parent, with or without a classified entry beside it. The
-        # walk ends, and the artifact's own deps.dev entry is asked.
+        # A deps.dev array with its ``non-standard`` marker, or with an entry
+        # that names no license, is not an answer for the parent, with or
+        # without a classified entry beside it. The walk ends, and the
+        # artifact's own deps.dev entry is asked.
         respx.get(
             "https://repo.maven.apache.org/maven2/com/example/child/1.0.0/child-1.0.0.pom"
         ).mock(return_value=httpx.Response(200, text=_CHILD_NO_LICENSES_POM))

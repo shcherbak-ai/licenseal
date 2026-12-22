@@ -4209,15 +4209,34 @@ class TestDepsDevLicensesToSpdx:
         assert _licenses_to_spdx("garbage") == ""
         assert _licenses_to_spdx({}) == ""
 
-    def test_skips_non_string_entries(self):
-        assert _licenses_to_spdx([123, "MIT", None]) == "MIT"
+    @pytest.mark.parametrize("entry", [123, None, True, ["GPL-3.0-only"], {"id": "MIT"}, "", " "])
+    def test_array_with_an_entry_that_names_no_license_is_no_answer(self, entry):
+        # The entries beside it are not the whole license.
+        assert _licenses_to_spdx(["MIT", entry]) == ""
+        assert _licenses_to_spdx([entry, "MIT"]) == ""
+        assert _licenses_to_spdx([entry]) == ""
 
-    def test_empty_string_skipped(self):
-        assert _licenses_to_spdx(["", "MIT"]) == "MIT"
-
-    def test_only_empty_or_non_string_entries_returns_empty(self):
-        # Every entry is filtered → ``collected`` stays empty → "" return path.
-        assert _licenses_to_spdx(["", None, 123]) == ""
+    @respx.mock
+    @pytest.mark.parametrize("entry", [123, None, {"id": "GPL-3.0-only"}, ""])
+    def test_entry_that_names_no_license_leaves_the_version_unknown(self, entry):
+        # Read through the cache trim and through the batch.
+        version = {"versionKey": {"version": "v1.0.0"}, "licenses": ["MIT", entry]}
+        respx.get(
+            "https://api.deps.dev/v3/systems/GO/packages/github.com%2Ffoo%2Fbar/versions/v1.0.0"
+        ).mock(return_value=httpx.Response(200, json=version))
+        request = {"versionKey": {"name": "github.com/foo/bar", "version": "v1.0.0"}}
+        respx.post("https://api.deps.dev/v3alpha/versionbatch").mock(
+            return_value=httpx.Response(
+                200, json={"responses": [{"request": request, "version": version}]}
+            )
+        )
+        with httpx.Client() as client:
+            single = resolve_go_license(_go_dep(), client, fetcher=RegistryCache().fetch)
+            batch = bulk_resolve_licenses({"GO": [_go_dep()]}, client, max_workers=1)
+        batched = batch["GO"][("github.com/foo/bar", "v1.0.0")]
+        assert batched is not None
+        for info in (single, batched):
+            assert (info.license_id, info.license_raw) == ("UNKNOWN", "")
 
     def test_non_standard_filtered_out(self):
         # deps.dev's ``"non-standard"`` signal is "I can't classify this",
@@ -5494,6 +5513,7 @@ class TestFetchMavenDependencies:
                         {"fromNode": 0, "toNode": "junk"},
                         {"fromNode": -1, "toNode": 1},
                         {"fromNode": 0, "toNode": 999},
+                        {"fromNode": False, "toNode": True},
                         {"fromNode": 0, "toNode": 1},  # valid
                     ],
                 },
@@ -5501,7 +5521,7 @@ class TestFetchMavenDependencies:
         )
         with httpx.Client() as client:
             _, edges, unread = fetch_maven_dependencies("com.example:a", "1.0", client)
-            assert unread == []
+            assert unread == [("com.example:a", "1.0")]
         assert edges == [
             ("com.example:a", "1.0", "com.example:b", "2.0"),
         ]
@@ -5530,7 +5550,7 @@ class TestFetchMavenDependencies:
         )
         with httpx.Client() as client:
             _, edges, unread = fetch_maven_dependencies("com.example:a", "1.0", client)
-            assert unread == []
+            assert unread == [("com.example:a", "1.0")]
         assert edges == []
 
     @respx.mock
@@ -5647,6 +5667,18 @@ class TestFetchMavenDependencies:
                 httpx.Response(200, json={"nodes": [_SELF, "junk", _CHILD]}),
                 id="node-not-an-object",
             ),
+            pytest.param(
+                httpx.Response(200, json={"nodes": [_SELF, _CHILD], "edges": "junk"}),
+                id="edges-not-a-list",
+            ),
+            pytest.param(
+                httpx.Response(200, json={"nodes": [_SELF, _CHILD], "edges": ["junk"]}),
+                id="edge-not-an-object",
+            ),
+            pytest.param(
+                httpx.Response(200, json={"nodes": [_SELF, _CHILD], "edges": [{"fromNode": 0}]}),
+                id="edge-with-one-end",
+            ),
         ],
     )
     def test_graph_not_read_in_full_is_reported_through_the_cache(self, response):
@@ -5733,34 +5765,34 @@ class TestTrimDepsDevDependencies:
         assert trimmed["error"] == "unresolved"
 
     def test_missing_nodes_field(self):
-        assert _trim_deps_dev_dependencies({}) == {"nodes": None, "edges": [], "error": None}
+        assert _trim_deps_dev_dependencies({}) == {"nodes": None, "edges": None, "error": None}
 
     def test_non_list_nodes_field_is_kept_as_it_is(self):
         # Reduced to an empty list, it would read as a package with no
         # dependencies.
         assert _trim_deps_dev_dependencies({"nodes": "junk"}) == {
             "nodes": "junk",
-            "edges": [],
+            "edges": None,
             "error": None,
         }
 
-    def test_non_list_edges_field(self):
+    def test_non_list_edges_field_is_kept_as_it_is(self):
         assert _trim_deps_dev_dependencies({"nodes": [], "edges": "junk"}) == {
             "nodes": [],
-            "edges": [],
+            "edges": "junk",
             "error": None,
         }
 
     def test_non_dict_node_entry_keeps_its_position(self):
         # Edges name nodes by index, so the entry is not removed.
         trimmed = _trim_deps_dev_dependencies({"nodes": ["junk", {"versionKey": {}}], "edges": []})
-        assert trimmed["nodes"] == [{}, {"versionKey": {}}]
+        assert trimmed["nodes"] == ["junk", {"versionKey": {}}]
 
-    def test_skips_non_dict_edge_entries(self):
+    def test_non_dict_edge_entry_is_kept_as_it_is(self):
         trimmed = _trim_deps_dev_dependencies(
-            {"nodes": [], "edges": ["junk", {"fromNode": 0, "toNode": 1}]}
+            {"nodes": [], "edges": ["junk", {"fromNode": 0, "toNode": 1, "requirement": "1"}]}
         )
-        assert trimmed["edges"] == [{"fromNode": 0, "toNode": 1}]
+        assert trimmed["edges"] == ["junk", {"fromNode": 0, "toNode": 1}]
 
     def test_trim_for_cache_routes_dependencies_url(self):
         data = {

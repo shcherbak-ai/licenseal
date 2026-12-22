@@ -880,29 +880,25 @@ _DEPS_DEV_DEPS_EDGE_KEEP = frozenset({"fromNode", "toNode"})
 def _trim_deps_dev_dependencies(data: dict) -> dict:
     """Strip a deps.dev ``:dependencies`` response to walker-read fields.
 
-    A node that is not an object is kept as an empty one: the edges refer to
-    nodes by position, and the walker reads an empty node as a graph it could
-    not read in full. A ``nodes`` that is not a list is cached as it is, for
-    the same reason.
+    A node or an edge that is not an object, and a ``nodes`` or an ``edges``
+    that is not a list, is cached as it is: the walker reads it as a graph it
+    could not read in full.
     """
-    raw_nodes = data.get("nodes")
-    trimmed_nodes = raw_nodes
-    if isinstance(raw_nodes, list):
-        trimmed_nodes = [
-            {k: v for k, v in entry.items() if k in _DEPS_DEV_DEPS_NODE_KEEP}
-            if isinstance(entry, dict)
-            else {}
-            for entry in raw_nodes
-        ]
-    raw_edges = data.get("edges", [])
-    trimmed_edges: list[dict] = []
-    if isinstance(raw_edges, list):
-        for entry in raw_edges:
-            if isinstance(entry, dict):
-                trimmed_edges.append(
-                    {k: v for k, v in entry.items() if k in _DEPS_DEV_DEPS_EDGE_KEEP}
-                )
-    return {"nodes": trimmed_nodes, "edges": trimmed_edges, "error": data.get("error")}
+    return {
+        "nodes": _trim_entries(data.get("nodes"), _DEPS_DEV_DEPS_NODE_KEEP),
+        "edges": _trim_entries(data.get("edges"), _DEPS_DEV_DEPS_EDGE_KEEP),
+        "error": data.get("error"),
+    }
+
+
+def _trim_entries(entries: object, keep: frozenset[str]) -> object:
+    """Reduce each object in a list to the ``keep`` fields; any other value stays as it is."""
+    if not isinstance(entries, list):
+        return entries
+    return [
+        {k: v for k, v in entry.items() if k in keep} if isinstance(entry, dict) else entry
+        for entry in entries
+    ]
 
 
 # Maven Central serves raw POM XML at ``repo.maven.apache.org/maven2/...``
