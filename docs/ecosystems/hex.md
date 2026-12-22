@@ -21,7 +21,7 @@ These count as dev dependencies:
 
 ## What is not read
 
-A `mix.exs` is Elixir code, which licenseal does not run. It reads the `deps:` list of the project through the functions, module attributes, `++`, and the branches of `if`, `case`, and `cond` in the file, and reports every dependency it finds there. A `path:` that starts at `__DIR__` is read. Any other code in the list (`Enum.filter`, a function of another module, options in a variable), or a project that another module defines (`use Shared.MixProject`), is an [analysis gap](../concepts/check-failures.md#analysis-gaps), and what can be read of it is reported.
+A `mix.exs` is Elixir code, which licenseal does not run. It reads the `deps:` list of the project through the functions, module attributes, `++`, and the branches of `if`, `case`, and `cond` in the file, and reports every dependency it finds there. A `path:` that starts at `__DIR__` is read. Any other code in the list (`Enum.filter`, a function of another module, options in a variable), or a project that another module defines (`use Shared.MixProject`), is an [analysis gap](../concepts/check-failures.md#analysis-gaps), and what can be read of it is reported. So is a `rebar.config.script`.
 
 In an erlang.mk `Makefile`, every assignment of a variable counts, whatever `ifdef` it is in, and so does every branch of an `$(if …)`. A name that comes from another function, or from a variable the file does not assign, is an analysis gap.
 

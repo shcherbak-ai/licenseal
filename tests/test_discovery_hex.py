@@ -1114,6 +1114,23 @@ class TestDiscoverRebarConfigDependencies:
         assert [d.name for d in deps] == ["complete"]
 
 
+class TestRebarConfigScript:
+    @pytest.mark.parametrize("config", [None, '{deps, [{a, "1.0.0"}]}.\n'])
+    def test_presence_is_a_gap(self, tmp_path, config):
+        app = tmp_path / "apps" / "one"
+        app.mkdir(parents=True)
+        script = app / "rebar.config.script"
+        script.write_text('[{deps, [{b, "1.0.0"}]} | CONFIG].\n', encoding="utf-8")
+        if config:
+            (app / "rebar.config").write_text(config, encoding="utf-8")
+        with collect_read_diagnostics() as diagnostics:
+            deps, _ = discover_all_dependencies(tmp_path)
+        assert [d.name for d in deps] == (["a"] if config else [])
+        assert [(d.path, d.reason, d.is_gap) for d in diagnostics] == [
+            (script, _gap("a configuration that code computes"), True)
+        ]
+
+
 class TestRebarConfigOwnCode:
     def test_path_source_the_scan_reads_is_not_a_dependency(self, tmp_path):
         for app in ("local_a", "local_b"):

@@ -24,6 +24,9 @@ path, and a tuple that holds no location as an unrecorded source. A
 dependency. The other entries resolve from hex.pm. A list or an entry of
 another shape, and a term with a bracket or a literal that is not closed, is
 an analysis gap; what can be read of the file is still reported.
+
+A ``rebar.config.script`` is Erlang code that computes the configuration, with
+or without a ``rebar.config`` beside it. Its presence is an analysis gap.
 """
 
 from __future__ import annotations
@@ -184,4 +187,8 @@ def discover_rebar_config_dependencies(
                 filtered += 1
                 continue
             out.append(dep)
+    for script in walk_project_files(
+        project_path, "rebar.config.script", exclude_paths=exclude_paths
+    ):
+        record_unread_declaration(script, "a configuration that code computes")
     return out, filtered
