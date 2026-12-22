@@ -394,8 +394,43 @@ class TestYarnLockGaps:
             (lock, "is not valid YAML; skipped", True)
         ]
 
+    @pytest.mark.parametrize("value", ["2001-99-99", "1" * 5000, "!!int x"])
+    def test_berry_value_that_cannot_be_converted_recorded(self, tmp_path: Path, value):
+        # YAML reads a bare date or number as one, whatever the field.
+        lock = tmp_path / "yarn.lock"
+        lock.write_text(
+            f'__metadata:\n  version: 8\n"a@npm:1.0.0":\n  version: {value}\n', encoding="utf-8"
+        )
+        with collect_read_diagnostics() as diags:
+            assert parse_yarn_lock(lock, {"a"}, set(), include_dev=True) == []
+        assert [(d.path, d.reason, d.is_gap) for d in diags] == [
+            (lock, "is not valid YAML; skipped", True)
+        ]
+
+    def test_berry_patches_nested_without_end_are_an_origin(self, tmp_path: Path):
+        # A patch of a patch is looked through a few times, not without end.
+        lock = tmp_path / "yarn.lock"
+        spec = "patch:a@" * 5000 + "npm%3A1.0.0"
+        lock.write_text(
+            '__metadata:\n  version: 8\n"a@npm:1.0.0":\n  version: 1.0.0\n'
+            f'  resolution: "a@{spec}"\n',
+            encoding="utf-8",
+        )
+        (row,) = parse_yarn_lock(lock, {"a"}, set(), include_dev=True)
+        assert (row.name, row.version_constraint) == ("a", "==1.0.0")
+        assert row.origin.startswith("patch:a@patch:a@")
+
 
 class TestBunLockGaps:
+    def test_integer_too_long_to_convert_recorded(self, tmp_path: Path):
+        lock = tmp_path / "bun.lock"
+        lock.write_text(f'{{"lockfileVersion": {"1" * 5000}, "packages": {{}}}}', encoding="utf-8")
+        with collect_read_diagnostics() as diags:
+            assert parse_bun_lock(lock, {"a"}, set(), include_dev=True) == []
+        assert [(d.path, d.reason, d.is_gap) for d in diags] == [
+            (lock, "is not valid JSON; skipped", True)
+        ]
+
     def test_bun_lock_nested_too_deeply_recorded(self, tmp_path: Path):
         lock = tmp_path / "bun.lock"
         lock.write_bytes(_deep('{"lockfileVersion": 1, "packages": ', "[", "", "]", "}"))

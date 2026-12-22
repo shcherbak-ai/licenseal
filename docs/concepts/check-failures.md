@@ -32,6 +32,7 @@ An **analysis gap** is something the scan could not read, so a dependency may be
 - a dependency that a `Gemfile`, gemspec, `mix.exs`, `rebar.config`, erlang.mk `Makefile`, or the `Remotes` field of a `DESCRIPTION` declares in a form licenseal cannot read, such as one that is known only when the code runs;
 - a lockfile that cannot be used: a format version licenseal does not read (`pnpm-lock.yaml` below `lockfileVersion` 6), no entry in a readable form, or merge-conflict markers.
     - The direct dependencies it would have covered are resolved through the registry instead.
+    - A JavaScript lockfile that is read except for an entry or a line of it is a gap as well, and the rest of it is reported.
     - These three checks are not made for `Cargo.lock`, `go.sum`, `packages.lock.json`, `project.assets.json`, `paket.lock`, or `rebar.lock`: an entry of one of those that cannot be read is skipped without a diagnostic;
 - a reference to another file that is not followed:
     - an MSBuild `<Import>` or `go.work` `use` that is not a relative path;

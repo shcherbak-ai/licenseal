@@ -58,6 +58,7 @@ _NPM_MANIFEST = {"name": "app", "dependencies": {"a": "^1.0.0"}, "devDependencie
 # What a scan knows when the lockfile pins nothing: the manifest's constraints.
 _NPM_UNPINNED = {("a", "^1.0.0", PROD), ("d", "^1.0.0", DEV)}
 _NPM_PINNED = {("a", "==1.0.0", PROD), ("b", "==1.0.0", PROD), ("d", "==1.0.0", DEV)}
+_NPM_TARBALL = "https://registry.npmjs.org/a/-/a-1.0.0.tgz"
 
 
 def _npm(tmp_path: Path, lockfile: str, content: str) -> Path:
@@ -171,11 +172,12 @@ class TestPnpmLock:
             """\
             lockfileVersion: '9.0'
             packages:
-              a@link:../a: {}
+              a@link:local/a: {}
               d@file:local/d: {resolution: {directory: local/d, type: directory}}
             """,
         )
-        (tmp_path / "local" / "d").mkdir(parents=True)
+        (tmp_path / "local" / "a").mkdir(parents=True)
+        (tmp_path / "local" / "d").mkdir()
         # A linked package and a directory the scan walks are the project's
         # own code: read, and no rows.
         rows, diags = _resolve(tmp_path)
@@ -244,7 +246,11 @@ class TestPackageLock:
         assert _notes(diags) == {(lock, note, False)}
 
     def test_newer_version_with_no_readable_entry_is_a_gap(self, tmp_path: Path):
-        packages = {"": {"name": "app"}, "node_modules/a": {}, "node_modules/b": {"resolved": "x"}}
+        packages = {
+            "": {"name": "app"},
+            "node_modules/a": {},
+            "node_modules/b": {"resolved": _NPM_TARBALL},
+        }
         lock = _npm(
             tmp_path, "package-lock.json", json.dumps({"lockfileVersion": 4, "packages": packages})
         )
@@ -260,7 +266,11 @@ class TestPackageLock:
         assert diags == []
 
     def test_no_entry_with_a_version_is_a_gap(self, tmp_path: Path):
-        packages = {"": {"name": "app"}, "node_modules/a": {}, "node_modules/b": {"resolved": "x"}}
+        packages = {
+            "": {"name": "app"},
+            "node_modules/a": {},
+            "node_modules/b": {"resolved": _NPM_TARBALL},
+        }
         lock = _npm(
             tmp_path, "package-lock.json", json.dumps({"lockfileVersion": 3, "packages": packages})
         )
@@ -291,7 +301,7 @@ class TestPackageLock:
         assert diags == []
 
     def test_v1_tree_with_no_entry_that_has_a_version_is_a_gap(self, tmp_path: Path):
-        tree = {"a": {}, "b": {"resolved": "x"}}
+        tree = {"a": {}, "b": {"resolved": _NPM_TARBALL}}
         lock = _npm(
             tmp_path, "package-lock.json", json.dumps({"lockfileVersion": 1, "dependencies": tree})
         )
@@ -401,7 +411,11 @@ class TestYarnClassicLock:
         assert _notes(diags) == {(lock, note, False)}
 
     def test_newer_header_version_with_no_readable_entry_is_a_gap(self, tmp_path: Path):
-        lock = _npm(tmp_path, "yarn.lock", '# yarn lockfile v2\n\n\na@^1.0.0:\n  resolved "x"\n')
+        lock = _npm(
+            tmp_path,
+            "yarn.lock",
+            f'# yarn lockfile v2\n\n\na@^1.0.0:\n  resolved "{_NPM_TARBALL}"\n',
+        )
         rows, diags = _resolve(tmp_path)
         assert rows == _NPM_UNPINNED
         assert _notes(diags) == {(lock, _NEWER, False), (lock, _UNREAD, True)}
@@ -415,7 +429,7 @@ class TestYarnClassicLock:
     @pytest.mark.parametrize(
         "body",
         [
-            'a@^1.0.0:\n  resolved "https://example.invalid/a.tgz"\n',
+            f'a@^1.0.0:\n  resolved "{_NPM_TARBALL}"\n',
             '{\n  "a": "1.0.0"\n}\n',
             "- a@1.0.0\n- b@1.0.0\n",
         ],

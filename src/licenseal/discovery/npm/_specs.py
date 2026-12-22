@@ -46,6 +46,10 @@ _ARCHIVE_SUFFIXES = (".tgz", ".tar.gz", ".tar")
 # package manager (``workspace:``, ``catalog:``).
 _SCHEME_RE = re.compile(r"(?:git\+)?[A-Za-z]+:")
 
+# What a version range starts with. No package name does: in ``7zip`` and
+# ``2-way`` the digits are followed by neither a dot nor the end.
+_RANGE_START_RE = re.compile(r"[\^~<>=*\s]|v?\d+(?:$|[.\s|])")
+
 # A tarball in the layout every npm registry serves:
 # ``<registry>/<name>/-/<file>.tgz``.
 _REGISTRY_TARBALL_RE = re.compile(r"/-/[^/]+\.tgz$")
@@ -112,6 +116,23 @@ def npm_spec_origin(spec: str) -> str:
         location, _, fragment = spec.partition("#")
         return hosted_git_origin("github.com", location, fragment)
     return ""
+
+
+def unpack_alias(spec: str) -> tuple[str, str] | None:
+    """The package and the range an npm alias names, ``None`` for any other spec.
+
+    ``npm:real@^1`` and ``npm:@scope/real@^1`` are aliases. So is
+    ``npm:real``, which names no range: its range is empty. ``npm:^1``, the
+    way Yarn Berry spells a plain range, is not.
+    """
+    if not spec.startswith("npm:"):
+        return None
+    target = spec[len("npm:") :]
+    if not target or _RANGE_START_RE.match(target):
+        return None
+    # The ``@`` that starts a scoped name separates nothing.
+    sep = target.find("@", 1)
+    return (target, "") if sep < 0 else (target[:sep], target[sep + 1 :])
 
 
 def npm_resolved_origin(

@@ -863,7 +863,7 @@ _LOCK_ONLY_FIXTURES = {
           "packages": {
             "alpha": ["alpha@1.0.0", "", { "dependencies": { "beta": "^2.0.0" } }, "sha512-a"],
             "beta": ["beta@2.0.0", "", {}, "sha512-b"],
-            "app-lib": ["app-lib@workspace:packages/app-lib"],
+            "app": ["app@root:", {}],
           },
         }
         """,

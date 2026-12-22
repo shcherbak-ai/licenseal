@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import json
 import textwrap
+from pathlib import Path
+from typing import NamedTuple
 
+import httpx
 import pytest
 
+from licenseal.discovery import discover_all_dependencies
+from licenseal.discovery._read import ReadDiagnostic, collect_read_diagnostics
+from licenseal.discovery.npm._specs import unpack_alias
 from licenseal.discovery.npm.lockfiles import (
     _is_in_test_dir,
-    _parse_bun_resolved_id,
     _pnpm_edge_target,
-    _yarn_alias_descriptor_name,
-    _yarn_alias_target,
-    _yarn_name_from_descriptor,
+    _split_descriptor,
     find_npm_lockfiles,
     parse_bun_lock,
     parse_npm_lockfile,
@@ -22,6 +25,8 @@ from licenseal.discovery.npm.lockfiles import (
     parse_yarn_lock,
 )
 from licenseal.models import DependencyGroup, Ecosystem
+from licenseal.transitive import resolve_transitive
+from tests._helpers import _dirs, _gaps, _no_registry, _write
 
 
 class TestFindNpmLockfilesSkipTest:
@@ -1151,6 +1156,9 @@ class TestPnpmEdgeTarget:
             ("@scope/real@2.0.0(@types/node@20.0.0)(peer@3.0.0)", "@scope/real"),
             ("3d-real@1.0.0", "3d-real"),
             ("real@1.0.0-beta.1", "real"),
+            # A package that is not a registry release, under another name.
+            ("real@https://codeload.example.invalid/org/repo/tar.gz/abc123", "real"),
+            ("real@file:../local", "real"),
         ],
     )
     def test_reference_value_resolves_to_real_package(self, value, target):
@@ -1180,11 +1188,6 @@ class TestPnpmEdgeTarget:
             # scp-style remote: has an `@`, but what follows is not a version.
             "git@example.invalid:org/repo.git",
             "",
-            # YAML scalars that are not strings.
-            None,
-            1,
-            1.5,
-            {"version": "1.0.0"},
         ],
     )
     def test_non_reference_value_keeps_the_key(self, value):
@@ -1326,6 +1329,7 @@ class TestParseYarnLock:
         # They are never rows: not when no root is in the lockfile (every
         # package kept), not when a root is, and not when a root names one.
         # Their edges still count, so react is reached through @me/lib.
+        (tmp_path / "packages" / "lib").mkdir(parents=True)
         path = tmp_path / "yarn.lock"
         path.write_text(textwrap.dedent(self._BERRY_WITH_WORKSPACES))
         deps = parse_yarn_lock(path, prod_root_names=prod, dev_root_names=set(), include_dev=False)
@@ -1835,10 +1839,9 @@ class TestParseYarnLock:
         assert by_name["loose-envify"].direct_ancestors == ("react",)
         assert by_name["js-tokens"].direct_ancestors == ("react",)
 
-    def test_berry_skips_empty_descriptor_first_segment(self, tmp_path):
+    def test_berry_ignores_an_empty_descriptor(self, tmp_path):
         # A leading comma in the descriptor list yields an empty first segment,
-        # which `_yarn_name_from_descriptor("")` returns as empty → the entry
-        # is skipped via `if not name: continue`.
+        # which names no package. The entry is the next descriptor's.
         path = tmp_path / "yarn.lock"
         path.write_text(
             textwrap.dedent(
@@ -1857,7 +1860,7 @@ class TestParseYarnLock:
         deps = parse_yarn_lock(
             path, prod_root_names={"real"}, dev_root_names=set(), include_dev=False
         )
-        # ",valid@npm:1.0" parses to first="" → skipped. Only "real" survives.
+        # No root reaches "valid", so only "real" is a row.
         assert {d.name for d in deps} == {"real"}
 
 
@@ -1910,6 +1913,7 @@ class TestParseBunLock:
         # ``name@workspace:path`` is one of the project's own packages. It is
         # never a row: not when no root is in the lockfile (every package
         # kept), and not when a root is.
+        (tmp_path / "packages" / "my-lib").mkdir(parents=True)
         path = self._write(
             tmp_path,
             """\
@@ -2011,29 +2015,49 @@ class TestParseBunLock:
         assert deps[0].name == "react"
 
 
-class TestYarnDescriptorParser:
-    """Direct tests of `_yarn_name_from_descriptor`."""
+class TestDescriptors:
+    """`name@spec` texts, and the aliases among the specs."""
 
-    def test_empty_descriptor_returns_empty(self):
-        assert _yarn_name_from_descriptor("") == ""
+    @pytest.mark.parametrize(
+        ("descriptor", "parts"),
+        [
+            ("react@npm:18.2.0", ("react", "npm:18.2.0")),
+            ("@types/node@npm:18.0", ("@types/node", "npm:18.0")),
+            ("alias@npm:@scope/pkg@^1.0", ("alias", "npm:@scope/pkg@^1.0")),
+            ("@scope/alias@npm:target@^1.0", ("@scope/alias", "npm:target@^1.0")),
+            ("@scope/foo", ("@scope/foo", "")),
+            ("plain-name", ("plain-name", "")),
+            ("", ("", "")),
+        ],
+    )
+    def test_split_descriptor(self, descriptor, parts):
+        assert _split_descriptor(descriptor) == parts
 
-    def test_unaliased_descriptor(self):
-        # Plain Berry resolution: `name@npm:<spec>` — not an alias, the post-
-        # marker portion is just a version spec.
-        assert _yarn_name_from_descriptor("react@npm:18.2.0") == "react"
-        assert _yarn_name_from_descriptor("react@npm:^18.0") == "react"
-        assert _yarn_name_from_descriptor("@types/node@npm:18.0") == "@types/node"
-
-    def test_npm_alias_descriptor_returns_canonical_target(self):
-        # Alias form: `alias@npm:target@spec`. The local alias has no registry
-        # entry; the license belongs to the target.
-        assert (
-            _yarn_name_from_descriptor("string-width-cjs@npm:string-width@^4.2.0") == "string-width"
-        )
-        assert _yarn_name_from_descriptor("react-is-18@npm:react-is@^18") == "react-is"
-
-    def test_npm_alias_with_scoped_target(self):
-        assert _yarn_name_from_descriptor("alias@npm:@scope/pkg@^1.0") == "@scope/pkg"
+    @pytest.mark.parametrize(
+        ("spec", "target"),
+        [
+            ("npm:real@^4.2.0", ("real", "^4.2.0")),
+            ("npm:@scope/pkg@^1.0", ("@scope/pkg", "^1.0")),
+            # Without a range: any version of the package.
+            ("npm:real", ("real", "")),
+            ("npm:@scope/pkg", ("@scope/pkg", "")),
+            # A name that starts with a digit is not a range.
+            ("npm:7zip-like", ("7zip-like", "")),
+            ("npm:2-way", ("2-way", "")),
+            # A range behind the protocol of Yarn Berry.
+            ("npm:^18.0", None),
+            ("npm:18", None),
+            ("npm:18.x", None),
+            ("npm:v18.0.0", None),
+            ("npm:>=1 <2", None),
+            ("npm:*", None),
+            ("npm:", None),
+            ("^1.0.0", None),
+            ("github:user/repo", None),
+        ],
+    )
+    def test_unpack_alias(self, spec, target):
+        assert unpack_alias(spec) == target
 
 
 class TestParseNpmLockfileDispatch:
@@ -2216,33 +2240,6 @@ class TestNpmLockfileHelperEdges:
         outside = tmp_path.parent / "elsewhere" / "package-lock.json"
         assert _is_in_test_dir(outside, tmp_path) is False
 
-    def test_yarn_alias_descriptor_name_scoped_alias(self):
-        # Scoped alias form: `@scope/alias@npm:target@^1`. The alias name to
-        # surface is the local `@scope/alias`, not the target.
-        assert _yarn_alias_descriptor_name("@scope/alias@npm:target@^1.0") == "@scope/alias"
-
-    def test_yarn_alias_descriptor_name_returns_empty_for_non_alias(self):
-        assert _yarn_alias_descriptor_name("react@npm:18.0.0") == ""
-
-    def test_yarn_alias_target_scoped_target_without_version_returns_none(self):
-        # `alias@npm:@scope/pkg` — the post-marker body has no inner '@',
-        # so it can't be the alias form.
-        assert _yarn_alias_target("alias@npm:@scope/pkg") is None
-
-    def test_parse_bun_resolved_id_empty_returns_empty(self):
-        assert _parse_bun_resolved_id("", fallback_key="") == ("", "")
-
-    def test_parse_bun_resolved_id_scoped_without_version(self):
-        # Scoped name with no version separator — rfind returns 0 (the
-        # leading "@"), so the function returns (text, "").
-        assert _parse_bun_resolved_id("@scope/foo", fallback_key="") == ("@scope/foo", "")
-
-    def test_parse_bun_resolved_id_unscoped_without_version(self):
-        assert _parse_bun_resolved_id("plain-name", fallback_key="plain-name") == (
-            "plain-name",
-            "",
-        )
-
 
 class TestParsePnpmLockMalformedScopedKey:
     def test_scoped_key_without_slash_does_not_crash_parser(self, tmp_path):
@@ -2335,8 +2332,7 @@ class TestParseBunLockMalformedInput:
         assert [d.name for d in deps] == ["react"]
 
     def test_unparseable_resolved_id_skipped(self, tmp_path):
-        # `resolved_id` empty AND fallback_key empty — _parse_bun_resolved_id
-        # returns ("", "") and the entry is skipped.
+        # An empty id under an empty key names no package.
         path = self._write(
             tmp_path,
             """\
@@ -2379,3 +2375,1359 @@ class TestParseBunLockMalformedInput:
             include_dev=False,
         )
         assert sum(1 for d in deps if d.name == "react") == 1
+
+
+_SHA = "0123456789abcdef0123456789abcdef01234567"
+_CODELOAD = f"https://codeload.github.com/team/forked/tar.gz/{_SHA}"
+_GIT = f"git+https://github.com/team/forked.git@{_SHA}"
+
+
+def _registry(version: str, **more: object) -> dict[str, object]:
+    return {"version": version, "integrity": "sha512-x", **more}
+
+
+_WHOLE_PACKAGE_LOCK_V3 = json.dumps(
+    {
+        "name": "app",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "app"},
+            "../linked": {"version": "0.1.0", "dependencies": {"via-link": "^1.0.0"}},
+            "node_modules/bundler": _registry(
+                "1.0.0", name="bundler-fork", dependencies={"fork-core": "^1.0.0"}
+            ),
+            "node_modules/fork-core": _registry("1.0.0"),
+            # npm writes no version when the repository's package.json has none.
+            "node_modules/forked": {
+                "resolved": f"git+ssh://git@github.com/team/forked.git#{_SHA}",
+                "dependencies": {"via-git": "^1.0.0"},
+            },
+            "node_modules/inner": _registry("1.0.0"),
+            "node_modules/linked": {"resolved": "../linked", "link": True},
+            "node_modules/native-core": _registry("1.0.0"),
+            "node_modules/shared": _registry("1.0.0"),
+            "node_modules/strings-cjs": _registry(
+                "4.0.0", name="strings", dependencies={"inner": "^1.0.0"}
+            ),
+            "node_modules/tool": _registry(
+                "1.0.0", dev=True, dependencies={"shared": "^2.0.0", "tool-only": "^1.0.0"}
+            ),
+            "node_modules/tool-only": _registry("1.0.0", dev=True),
+            "node_modules/tool/node_modules/shared": _registry("2.0.0", dev=True),
+            "node_modules/top": _registry(
+                "1.0.0",
+                dependencies={
+                    "bundler": "^5.0.0",
+                    "forked": "github:team/forked",
+                    "shared": "^1.0.0",
+                    "strings-cjs": "npm:strings@^4.0.0",
+                },
+            ),
+            "node_modules/top/node_modules/bundler": _registry(
+                "5.0.0", dependencies={"native-core": "^1.0.0"}
+            ),
+            "node_modules/via-git": _registry("1.0.0"),
+            "node_modules/via-link": _registry("1.0.0"),
+        },
+    }
+)
+
+_WHOLE_PACKAGE_LOCK_V1 = json.dumps(
+    {
+        "name": "app",
+        "lockfileVersion": 1,
+        "requires": True,
+        "dependencies": {
+            "bundler": {
+                "version": "npm:bundler-fork@1.0.0",
+                "requires": {"fork-core": "^1.0.0"},
+            },
+            "fork-core": {"version": "1.0.0"},
+            "forked": {
+                "version": f"github:team/forked#{_SHA}",
+                "from": "github:team/forked",
+                "requires": {"via-git": "^1.0.0"},
+            },
+            "inner": {"version": "1.0.0"},
+            "linked": {"version": "file:../linked", "requires": {"via-link": "^1.0.0"}},
+            "native-core": {"version": "1.0.0"},
+            "shared": {"version": "1.0.0"},
+            "strings-cjs": {"version": "npm:strings@4.0.0", "requires": {"inner": "^1.0.0"}},
+            "tool": {
+                "version": "1.0.0",
+                "dev": True,
+                "requires": {"shared": "^2.0.0", "tool-only": "^1.0.0"},
+                "dependencies": {"shared": {"version": "2.0.0", "dev": True}},
+            },
+            "tool-only": {"version": "1.0.0", "dev": True},
+            "top": {
+                "version": "1.0.0",
+                "requires": {
+                    "bundler": "^5.0.0",
+                    "forked": "github:team/forked",
+                    "shared": "^1.0.0",
+                    "strings-cjs": "npm:strings@^4.0.0",
+                },
+                "dependencies": {
+                    "bundler": {"version": "5.0.0", "requires": {"native-core": "^1.0.0"}}
+                },
+            },
+            "via-git": {"version": "1.0.0"},
+            "via-link": {"version": "1.0.0"},
+        },
+    }
+)
+
+_WHOLE_PNPM_V6 = f"""\
+    lockfileVersion: '6.0'
+    dependencies:
+      bundler: {{specifier: npm:bundler-fork@^1.0.0, version: /bundler-fork@1.0.0}}
+      linked: {{specifier: file:../linked, version: file:../linked}}
+      top: {{specifier: ^1.0.0, version: 1.0.0}}
+    devDependencies:
+      tool: {{specifier: ^1.0.0, version: 1.0.0}}
+    packages:
+      /bundler-fork@1.0.0:
+        resolution: {{integrity: sha512-x}}
+        dependencies: {{fork-core: 1.0.0}}
+      /bundler@5.0.0:
+        resolution: {{integrity: sha512-x}}
+        dependencies: {{native-core: 1.0.0}}
+      /fork-core@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      /inner@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      /native-core@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      /shared@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      /shared@2.0.0: {{resolution: {{integrity: sha512-x}}, dev: true}}
+      /strings@4.0.0:
+        resolution: {{integrity: sha512-x}}
+        dependencies: {{inner: 1.0.0}}
+      /tool-only@1.0.0: {{resolution: {{integrity: sha512-x}}, dev: true}}
+      /tool@1.0.0:
+        resolution: {{integrity: sha512-x}}
+        dependencies: {{shared: 2.0.0, tool-only: 1.0.0}}
+        dev: true
+      /top@1.0.0(shared@1.0.0):
+        resolution: {{integrity: sha512-x}}
+        dependencies:
+          bundler: 5.0.0
+          forked: github.com/team/forked/{_SHA}
+          shared: 1.0.0
+          strings-cjs: /strings@4.0.0
+      /via-git@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      /via-link@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      file:../linked:
+        resolution: {{directory: ../linked, type: directory}}
+        name: linked
+        version: 0.1.0
+        dependencies: {{via-link: 1.0.0}}
+      github.com/team/forked/{_SHA}:
+        resolution: {{tarball: {_CODELOAD}}}
+        name: forked
+        version: 1.2.0
+        dependencies: {{via-git: 1.0.0}}
+"""
+
+_WHOLE_PNPM_V9 = f"""\
+    lockfileVersion: '9.0'
+    importers:
+      .:
+        dependencies:
+          bundler: {{specifier: npm:bundler-fork@^1.0.0, version: bundler-fork@1.0.0}}
+          linked: {{specifier: file:../linked, version: file:../linked}}
+          top: {{specifier: ^1.0.0, version: 1.0.0(shared@1.0.0)}}
+        devDependencies:
+          tool: {{specifier: ^1.0.0, version: 1.0.0}}
+    packages:
+      bundler-fork@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      bundler@5.0.0: {{resolution: {{integrity: sha512-x}}}}
+      fork-core@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      forked@{_CODELOAD}:
+        resolution: {{tarball: {_CODELOAD}}}
+        version: 1.2.0
+      inner@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      linked@file:../linked:
+        resolution: {{directory: ../linked, type: directory}}
+      native-core@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      shared@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      shared@2.0.0: {{resolution: {{integrity: sha512-x}}}}
+      strings@4.0.0: {{resolution: {{integrity: sha512-x}}}}
+      tool-only@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      tool@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      top@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      via-git@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+      via-link@1.0.0: {{resolution: {{integrity: sha512-x}}}}
+    snapshots:
+      bundler-fork@1.0.0:
+        dependencies: {{fork-core: 1.0.0}}
+      bundler@5.0.0:
+        dependencies: {{native-core: 1.0.0}}
+      fork-core@1.0.0: {{}}
+      forked@{_CODELOAD}:
+        dependencies: {{via-git: 1.0.0}}
+      inner@1.0.0: {{}}
+      linked@file:../linked:
+        dependencies: {{via-link: 1.0.0}}
+      native-core@1.0.0: {{}}
+      shared@1.0.0: {{}}
+      shared@2.0.0: {{}}
+      strings@4.0.0:
+        dependencies: {{inner: 1.0.0}}
+      tool-only@1.0.0: {{}}
+      tool@1.0.0:
+        dependencies: {{shared: 2.0.0, tool-only: 1.0.0}}
+      top@1.0.0(shared@1.0.0):
+        dependencies:
+          bundler: 5.0.0
+          forked: {_CODELOAD}
+          shared: 1.0.0
+          strings-cjs: strings@4.0.0
+      via-git@1.0.0: {{}}
+      via-link@1.0.0: {{}}
+"""
+
+_WHOLE_YARN_V1 = f"""\
+    # THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.
+    # yarn lockfile v1
+
+
+    "bundler@npm:bundler-fork@^1.0.0":
+      version "1.0.0"
+      resolved "https://registry.yarnpkg.com/bundler-fork/-/bundler-fork-1.0.0.tgz#abc"
+      integrity sha512-x
+      dependencies:
+        fork-core "^1.0.0"
+
+    bundler@^5.0.0:
+      version "5.0.0"
+      dependencies:
+        native-core "^1.0.0"
+
+    fork-core@^1.0.0:
+      version "1.0.0"
+
+    "forked@github:team/forked":
+      version "1.2.0"
+      resolved "{_CODELOAD}"
+      dependencies:
+        via-git "^1.0.0"
+
+    inner@^1.0.0:
+      version "1.0.0"
+
+    "linked@file:../linked":
+      version "0.1.0"
+      dependencies:
+        via-link "^1.0.0"
+
+    native-core@^1.0.0:
+      version "1.0.0"
+
+    shared@^1.0.0:
+      version "1.0.0"
+
+    shared@^2.0.0:
+      version "2.0.0"
+
+    "strings-cjs@npm:strings@^4.0.0":
+      version "4.0.0"
+      dependencies:
+        inner latest
+
+    inner@latest:
+      version "1.0.0"
+
+    tool-only@^1.0.0:
+      version "1.0.0"
+
+    tool@^1.0.0:
+      version "1.0.0"
+      dependencies:
+        shared "^2.0.0"
+        tool-only "^1.0.0"
+
+    top@^1.0.0:
+      version "1.0.0"
+      dependencies:
+        bundler "^5.0.0"
+        forked "github:team/forked"
+        shared "^1.0.0"
+        strings-cjs "npm:strings@^4.0.0"
+
+    via-git@^1.0.0:
+      version "1.0.0"
+
+    via-link@^1.0.0:
+      version "1.0.0"
+"""
+
+
+def _berry_entry(descriptor: str, resolution: str, version: str, **dependencies: str) -> str:
+    lines = [f'"{descriptor}":', f"  version: {version}", f'  resolution: "{resolution}"']
+    if dependencies:
+        lines.append("  dependencies:")
+        lines += [f'    {name.replace("_", "-")}: "{v}"' for name, v in dependencies.items()]
+    return "\n".join([*lines, "  linkType: hard", "", ""])
+
+
+_WHOLE_YARN_BERRY = "__metadata:\n  version: 8\n\n" + "".join(
+    [
+        _berry_entry(
+            "app@workspace:.",
+            "app@workspace:.",
+            "0.0.0-use.local",
+            bundler="npm:bundler-fork@^1.0.0",
+            linked="file:../linked",
+            tool="npm:^1.0.0",
+            top="npm:^1.0.0",
+        ),
+        _berry_entry(
+            "bundler@npm:bundler-fork@^1.0.0",
+            "bundler-fork@npm:1.0.0",
+            "1.0.0",
+            fork_core="npm:^1.0.0",
+        ),
+        _berry_entry("bundler@npm:^5.0.0", "bundler@npm:5.0.0", "5.0.0", native_core="npm:^1.0.0"),
+        _berry_entry("fork-core@npm:^1.0.0", "fork-core@npm:1.0.0", "1.0.0"),
+        _berry_entry(
+            "forked@github:team/forked",
+            f"forked@https://github.com/team/forked.git#commit={_SHA}",
+            "1.2.0",
+            via_git="npm:^1.0.0",
+        ),
+        _berry_entry("inner@npm:^1.0.0", "inner@npm:1.0.0", "1.0.0"),
+        _berry_entry(
+            "linked@file:../linked::locator=app%40workspace%3A.",
+            "linked@file:../linked#../linked::hash=abc123&locator=app%40workspace%3A.",
+            "0.1.0",
+            via_link="npm:^1.0.0",
+        ),
+        _berry_entry("native-core@npm:^1.0.0", "native-core@npm:1.0.0", "1.0.0"),
+        _berry_entry("shared@npm:^1.0.0", "shared@npm:1.0.0", "1.0.0"),
+        _berry_entry("shared@npm:^2.0.0", "shared@npm:2.0.0", "2.0.0"),
+        _berry_entry(
+            "strings-cjs@npm:strings@^4.0.0", "strings@npm:4.0.0", "4.0.0", inner="npm:^1.0.0"
+        ),
+        _berry_entry("tool-only@npm:^1.0.0", "tool-only@npm:1.0.0", "1.0.0"),
+        _berry_entry(
+            "tool@npm:^1.0.0",
+            "tool@npm:1.0.0",
+            "1.0.0",
+            shared="npm:^2.0.0",
+            tool_only="npm:^1.0.0",
+        ),
+        # Before version 8 the protocol of a range is not written here.
+        _berry_entry(
+            "top@npm:^1.0.0",
+            "top@npm:1.0.0",
+            "1.0.0",
+            bundler="^5.0.0",
+            forked="github:team/forked",
+            shared="^1.0.0",
+            strings_cjs="npm:strings@^4.0.0",
+        ),
+        _berry_entry("via-git@npm:^1.0.0", "via-git@npm:1.0.0", "1.0.0"),
+        _berry_entry("via-link@npm:^1.0.0", "via-link@npm:1.0.0", "1.0.0"),
+    ]
+)
+
+_WHOLE_BUN = """\
+    {
+      "lockfileVersion": 1,
+      "workspaces": {
+        "": {
+          "name": "app",
+          "dependencies": {
+            "bundler": "npm:bundler-fork@^1.0.0",
+            "linked": "file:../linked",
+            "top": "^1.0.0",
+          },
+          "devDependencies": { "tool": "^1.0.0" },
+        },
+      },
+      "packages": {
+        "bundler": ["bundler-fork@1.0.0", "", { "dependencies": { "fork-core": "^1.0.0" } }, "x"],
+        "fork-core": ["fork-core@1.0.0", "", {}, "sha512-x"],
+        "forked": [
+          "forked@github:team/forked#0123456",
+          { "dependencies": { "via-git": "^1.0.0" } },
+          "team-forked-0123456",
+        ],
+        "inner": ["inner@1.0.0", "", {}, "sha512-x"],
+        "linked": ["linked@file:../linked", { "dependencies": { "via-link": "^1.0.0" } }],
+        "native-core": ["native-core@1.0.0", "", {}, "sha512-x"],
+        "shared": ["shared@1.0.0", "", {}, "sha512-x"],
+        "strings-cjs": ["strings@4.0.0", "", { "dependencies": { "inner": "^1.0.0" } }, "x"],
+        "tool": [
+          "tool@1.0.0",
+          "",
+          { "dependencies": { "shared": "^2.0.0", "tool-only": "^1.0.0" } },
+          "sha512-x",
+        ],
+        "tool-only": ["tool-only@1.0.0", "", {}, "sha512-x"],
+        "top": [
+          "top@1.0.0",
+          "",
+          {
+            "dependencies": {
+              "bundler": "^5.0.0",
+              "forked": "github:team/forked",
+              "shared": "^1.0.0",
+              "strings-cjs": "npm:strings@^4.0.0",
+            },
+          },
+          "sha512-x",
+        ],
+        "via-git": ["via-git@1.0.0", "", {}, "sha512-x"],
+        "via-link": ["via-link@1.0.0", "", {}, "sha512-x"],
+        "tool/shared": ["shared@2.0.0", "", {}, "sha512-x"],
+        "top/bundler": ["bundler@5.0.0", "", { "dependencies": { "native-core": "^1.0.0" } }, "x"],
+      },
+    }
+"""
+
+
+class _Row(NamedTuple):
+    name: str
+    version: str
+    origin: str = ""
+    group: DependencyGroup = DependencyGroup.PROD
+    ancestors: tuple[str, ...] = ()
+
+
+def _scan(project: Path, *, include_dev: bool) -> tuple[list[_Row], list[ReadDiagnostic]]:
+    """The rows of a scan from the files alone, sorted, and everything it recorded."""
+    with collect_read_diagnostics() as diags, httpx.Client() as client:
+        direct, _ = discover_all_dependencies(project)
+        deps = resolve_transitive(
+            direct,
+            project,
+            include_dev=include_dev,
+            max_depth=50,
+            client=client,
+            fetcher=_no_registry,
+        )
+    rows = [_Row(d.name, d.version_constraint, d.origin, d.group, d.direct_ancestors) for d in deps]
+    return sorted(rows), list(diags)
+
+
+class TestWholeProject:
+    """One project, locked by each package manager in its own format.
+
+    ``bundler`` is an alias of another package, and also the real package of
+    that name, which ``top`` needs. ``top`` needs a second package under an
+    alias and one from a git repository, the project one from a directory
+    outside the scan; each has a dependency of its own. ``shared`` is
+    installed at two versions, one of them for the dev dependency only.
+    """
+
+    _MANIFEST = {
+        "name": "app",
+        "dependencies": {
+            "bundler": "npm:bundler-fork@^1.0.0",
+            "linked": "file:../linked",
+            "top": "^1.0.0",
+        },
+        "devDependencies": {"tool": "^1.0.0"},
+    }
+    _PROD = [
+        _Row("bundler", "==5.0.0", ancestors=("top",)),
+        _Row("bundler-fork", "==1.0.0"),
+        _Row("fork-core", "==1.0.0", ancestors=("bundler-fork",)),
+        _Row("inner", "==1.0.0", ancestors=("top",)),
+        _Row("native-core", "==1.0.0", ancestors=("top",)),
+        _Row("shared", "==1.0.0", ancestors=("top",)),
+        # The versions of a package share its group and ancestors.
+        _Row("shared", "==2.0.0", ancestors=("top",)),
+        _Row("strings", "==4.0.0", ancestors=("top",)),
+        _Row("top", "==1.0.0"),
+        _Row("via-git", "==1.0.0", ancestors=("top",)),
+        _Row("via-link", "==1.0.0", ancestors=("linked",)),
+    ]
+    _DEV = [
+        _Row("tool", "==1.0.0", group=DependencyGroup.DEV),
+        _Row("tool-only", "==1.0.0", group=DependencyGroup.DEV, ancestors=("tool",)),
+    ]
+
+    @pytest.mark.parametrize(
+        ("filename", "content", "forked", "linked"),
+        [
+            pytest.param(
+                "package-lock.json",
+                _WHOLE_PACKAGE_LOCK_V3,
+                ("", f"git+ssh://github.com/team/forked.git@{_SHA}"),
+                "==0.1.0",
+                id="package-lock-v3",
+            ),
+            pytest.param(
+                "package-lock.json",
+                _WHOLE_PACKAGE_LOCK_V1,
+                ("", f"git+https://github.com/team/forked@{_SHA}"),
+                "",
+                id="package-lock-v1",
+            ),
+            pytest.param(
+                "pnpm-lock.yaml", _WHOLE_PNPM_V6, ("==1.2.0", _CODELOAD), "==0.1.0", id="pnpm-v6"
+            ),
+            pytest.param(
+                "pnpm-lock.yaml", _WHOLE_PNPM_V9, ("==1.2.0", _CODELOAD), "", id="pnpm-v9"
+            ),
+            pytest.param(
+                "yarn.lock", _WHOLE_YARN_V1, ("==1.2.0", _CODELOAD), "==0.1.0", id="yarn-v1"
+            ),
+            pytest.param(
+                "yarn.lock", _WHOLE_YARN_BERRY, ("==1.2.0", _GIT), "==0.1.0", id="yarn-berry"
+            ),
+            pytest.param(
+                "bun.lock",
+                _WHOLE_BUN,
+                ("", "git+https://github.com/team/forked@0123456"),
+                "",
+                id="bun",
+            ),
+        ],
+    )
+    def test_every_package_is_a_row(self, tmp_path, filename, content, forked, linked):
+        project = tmp_path / "project"
+        _write(project / "package.json", json.dumps(self._MANIFEST))
+        _write(project / filename, content)
+        prod = [
+            *self._PROD,
+            _Row("forked", *forked, ancestors=("top",)),
+            _Row("linked", linked, "../linked"),
+        ]
+        assert _scan(project, include_dev=False) == (sorted(prod), [])
+        assert _scan(project, include_dev=True) == (sorted(prod + self._DEV), [])
+
+
+_UNLISTED_ALIAS = (
+    "holds an npm alias of a package that it does not list, which is not read; "
+    "dependencies may be missing or incomplete"
+)
+_UNREAD_ENTRY = (
+    "holds an entry without a package name or a version, which is not read; "
+    "dependencies may be missing or incomplete"
+)
+_UNREAD_LINE = (
+    "holds a line in a form Yarn does not write, which is not read; "
+    "dependencies may be missing or incomplete"
+)
+_UNDESCRIBED_LINK = (
+    "links packages to directories that are not scanned and does not describe them; what they "
+    "depend on is not in this report (scan a directory that holds them as well)"
+)
+
+
+def _project(
+    tmp_path: Path, dependencies: dict[str, str], filename: str, content: object
+) -> tuple[Path, Path]:
+    """A project with the lockfile ``content`` (text, or JSON); its directory and the lockfile."""
+    project = tmp_path / "project"
+    _write(project / "package.json", json.dumps({"name": "app", "dependencies": dependencies}))
+    text = content if isinstance(content, str) else json.dumps(content)
+    return project, _write(project / filename, text)
+
+
+def _v3(**packages: dict[str, object]) -> dict[str, object]:
+    return {"lockfileVersion": 3, "packages": {"": {"name": "app"}, **packages}}
+
+
+class TestAliasNotInLockfile:
+    """An alias whose package the lockfile does not list is a gap, never a package."""
+
+    @staticmethod
+    def _locks(field: str) -> dict[str, tuple[str, object]]:
+        """``top`` needs ``nick``, an alias of ``real``, under ``field``."""
+        alias = {field: {"nick": "npm:real@^1.0.0"}}
+        return {
+            "package-lock-v3": (
+                "package-lock.json",
+                _v3(**{"node_modules/top": _registry("1.0.0", **alias)}),
+            ),
+            "pnpm-v6": (
+                "pnpm-lock.yaml",
+                f"""\
+                lockfileVersion: '6.0'
+                packages:
+                  /top@1.0.0:
+                    {field}: {{nick: /real@1.0.0}}
+                """,
+            ),
+            "pnpm-v9": (
+                "pnpm-lock.yaml",
+                f"""\
+                lockfileVersion: '9.0'
+                packages:
+                  top@1.0.0: {{}}
+                snapshots:
+                  top@1.0.0:
+                    {field}: {{nick: real@1.0.0}}
+                """,
+            ),
+            "yarn-v1": (
+                "yarn.lock",
+                f"""\
+                # yarn lockfile v1
+
+
+                top@^1.0.0:
+                  version "1.0.0"
+                  {field}:
+                    nick "npm:real@^1.0.0"
+                """,
+            ),
+            "bun": (
+                "bun.lock",
+                {"lockfileVersion": 1, "packages": {"top": ["top@1.0.0", "", alias, "x"]}},
+            ),
+        }
+
+    @pytest.mark.parametrize("fmt", ["package-lock-v3", "pnpm-v6", "pnpm-v9", "yarn-v1", "bun"])
+    def test_required_alias_is_a_gap(self, tmp_path, fmt):
+        project, lock = _project(tmp_path, {"top": "^1.0.0"}, *self._locks("dependencies")[fmt])
+        rows, diags = _scan(project, include_dev=False)
+        assert rows == [_Row("top", "==1.0.0")]
+        assert _gaps(diags) == {(lock, _UNLISTED_ALIAS)}
+
+    @pytest.mark.parametrize("fmt", ["package-lock-v3", "pnpm-v6", "pnpm-v9", "yarn-v1", "bun"])
+    def test_optional_alias_is_clean(self, tmp_path, fmt):
+        # A package manager may leave an optional dependency out.
+        locks = self._locks("optionalDependencies")
+        project, _ = _project(tmp_path, {"top": "^1.0.0"}, *locks[fmt])
+        assert _scan(project, include_dev=False) == ([_Row("top", "==1.0.0")], [])
+
+    @pytest.mark.parametrize(
+        ("filename", "content"),
+        [
+            pytest.param(
+                "package-lock.json",
+                {
+                    "lockfileVersion": 1,
+                    "dependencies": {
+                        "top": {"version": "1.0.0", "requires": {"nick": "npm:real@^1.0.0"}}
+                    },
+                },
+                id="package-lock-v1",
+            ),
+            pytest.param(
+                "yarn.lock",
+                "__metadata:\n  version: 8\n\n"
+                + _berry_entry("top@npm:^1.0.0", "top@npm:1.0.0", "1.0.0", nick="npm:real@^1.0.0"),
+                id="yarn-berry",
+            ),
+        ],
+    )
+    def test_formats_that_do_not_tell_optional_dependencies(self, tmp_path, filename, content):
+        project, lock = _project(tmp_path, {"top": "^1.0.0"}, filename, content)
+        rows, diags = _scan(project, include_dev=False)
+        assert rows == [_Row("top", "==1.0.0")]
+        assert _gaps(diags) == {(lock, _UNLISTED_ALIAS)}
+
+    def test_package_with_the_name_of_the_alias_is_not_its_target(self, tmp_path):
+        # ``nick`` is a package as well, which only ``other`` needs.
+        project, lock = _project(
+            tmp_path,
+            {"other": "^1.0.0", "top": "^1.0.0"},
+            "yarn.lock",
+            """\
+            # yarn lockfile v1
+
+
+            nick@^2.0.0:
+              version "2.0.0"
+
+            other@^1.0.0:
+              version "1.0.0"
+              dependencies:
+                nick "^2.0.0"
+
+            top@^1.0.0:
+              version "1.0.0"
+              dependencies:
+                nick "npm:real@^1.0.0"
+            """,
+        )
+        rows, diags = _scan(project, include_dev=False)
+        assert rows == [
+            _Row("nick", "==2.0.0", ancestors=("other",)),
+            _Row("other", "==1.0.0"),
+            _Row("top", "==1.0.0"),
+        ]
+        assert _gaps(diags) == {(lock, _UNLISTED_ALIAS)}
+
+
+class TestAliasScope:
+    def test_nested_alias_is_for_its_dependents_only(self, tmp_path):
+        # ``nick`` is ``real`` in the directory of ``top`` and below it, and
+        # the package ``nick`` everywhere else.
+        project, _ = _project(
+            tmp_path,
+            {"other": "^1.0.0", "top": "^1.0.0"},
+            "package-lock.json",
+            _v3(
+                **{
+                    "node_modules/nick": _registry("2.0.0"),
+                    "node_modules/other": _registry("1.0.0", dependencies={"nick": "^2.0.0"}),
+                    "node_modules/top": _registry("1.0.0", dependencies={"deep": "^1.0.0"}),
+                    "node_modules/top/node_modules/deep": _registry(
+                        "1.0.0", dependencies={"nick": "npm:real@^1.0.0"}
+                    ),
+                    "node_modules/top/node_modules/nick": _registry("1.0.0", name="real"),
+                }
+            ),
+        )
+        assert _scan(project, include_dev=False) == (
+            [
+                _Row("deep", "==1.0.0", ancestors=("top",)),
+                _Row("nick", "==2.0.0", ancestors=("other",)),
+                _Row("other", "==1.0.0"),
+                _Row("real", "==1.0.0", ancestors=("top",)),
+                _Row("top", "==1.0.0"),
+            ],
+            [],
+        )
+
+    def test_scoped_names_under_a_dependent_in_a_bun_lock(self, tmp_path):
+        packages = {
+            "@s/nick": ["@s/nick@2.0.0", "", {}, "x"],
+            "@s/other": ["@s/other@1.0.0", "", {"dependencies": {"@s/nick": "^2.0.0"}}, "x"],
+            "@s/top": ["@s/top@1.0.0", "", {"dependencies": {"@s/nick": "npm:@s/real@^1"}}, "x"],
+            "@s/top/@s/nick": ["@s/real@1.0.0", "", {"dependencies": {"leaf": "^1.0.0"}}, "x"],
+            "@s/top/@s/nick/leaf": ["leaf@1.0.0", "", {}, "x"],
+        }
+        project, _ = _project(
+            tmp_path,
+            {"@s/other": "^1.0.0", "@s/top": "^1.0.0"},
+            "bun.lock",
+            {"lockfileVersion": 1, "packages": packages},
+        )
+        assert _scan(project, include_dev=False) == (
+            [
+                _Row("@s/nick", "==2.0.0", ancestors=("@s/other",)),
+                _Row("@s/other", "==1.0.0"),
+                _Row("@s/real", "==1.0.0", ancestors=("@s/top",)),
+                _Row("@s/top", "==1.0.0"),
+                _Row("leaf", "==1.0.0", ancestors=("@s/top",)),
+            ],
+            [],
+        )
+
+    def test_alias_without_a_version_in_a_yarn_v1_lock(self, tmp_path):
+        project, _ = _project(
+            tmp_path,
+            {"top": "^1.0.0"},
+            "yarn.lock",
+            """\
+            # yarn lockfile v1
+
+
+            "nick@npm:real":
+              version "2.0.0"
+
+            top@^1.0.0:
+              version "1.0.0"
+              dependencies:
+                nick "npm:real"
+            """,
+        )
+        assert _scan(project, include_dev=False) == (
+            [_Row("real", "==2.0.0", ancestors=("top",)), _Row("top", "==1.0.0")],
+            [],
+        )
+
+    def test_yarn_resolutions(self, tmp_path):
+        # ``resolutions`` replaces what a dependent asks for and leaves the
+        # dependent's entry as it was. ``moved`` is asked for as ``^1.0.0``
+        # and locked under the version it was moved to; ``swapped`` is another
+        # package for one dependent, and the lockfile does not say for which.
+        project, _ = _project(
+            tmp_path,
+            {"other": "^1.0.0", "top": "^1.0.0"},
+            "yarn.lock",
+            """\
+            # yarn lockfile v1
+
+
+            moved@3.0.0:
+              version "3.0.0"
+
+            other@^1.0.0:
+              version "1.0.0"
+              dependencies:
+                swapped "^1.0.0"
+
+            swapped@^1.0.0:
+              version "1.0.0"
+
+            "swapped@npm:swapped-fork@1.0.0":
+              version "1.0.0"
+
+            top@^1.0.0:
+              version "1.0.0"
+              dependencies:
+                moved "^1.0.0"
+                swapped "^1.0.0"
+            """,
+        )
+        assert _scan(project, include_dev=False) == (
+            [
+                _Row("moved", "==3.0.0", ancestors=("top",)),
+                _Row("other", "==1.0.0"),
+                _Row("swapped", "==1.0.0", ancestors=("other", "top")),
+                _Row("swapped-fork", "==1.0.0", ancestors=("other", "top")),
+                _Row("top", "==1.0.0"),
+            ],
+            [],
+        )
+
+
+class TestUnreadEntries:
+    """What a lockfile holds in a form that is not read is a gap, and the rest is rows."""
+
+    @pytest.mark.parametrize(
+        ("filename", "content"),
+        [
+            pytest.param(
+                "package-lock.json",
+                _v3(
+                    **{
+                        "node_modules/bare": {"dependencies": {"leaf": "^1.0.0"}},
+                        "node_modules/leaf": _registry("1.0.0"),
+                        "node_modules/top": _registry("1.0.0", dependencies={"bare": "^1.0.0"}),
+                        "packages/x/node_modules/": _registry("1.0.0"),
+                    }
+                ),
+                id="package-lock-v3",
+            ),
+            pytest.param(
+                "package-lock.json",
+                {
+                    "lockfileVersion": 1,
+                    "dependencies": {
+                        "": {"version": "1.0.0"},
+                        "bare": {"requires": {"leaf": "^1.0.0"}},
+                        "leaf": {"version": "1.0.0"},
+                        "top": {"version": "1.0.0", "requires": {"bare": "^1.0.0"}},
+                    },
+                },
+                id="package-lock-v1",
+            ),
+            pytest.param(
+                "yarn.lock",
+                """\
+                # yarn lockfile v1
+
+
+                bare@^1.0.0:
+                  dependencies:
+                    leaf "^1.0.0"
+
+                leaf@^1.0.0:
+                  version "1.0.0"
+
+                top@^1.0.0:
+                  version "1.0.0"
+                  dependencies:
+                    bare "^1.0.0"
+
+                "":
+                  version "1.0.0"
+                """,
+                id="yarn-v1",
+            ),
+            pytest.param(
+                "yarn.lock",
+                """\
+                __metadata:
+                  version: 8
+
+                "bare@npm:^1.0.0":
+                  resolution: "bare@npm:1.0.0"
+                  dependencies:
+                    leaf: "npm:^1.0.0"
+
+                "leaf@npm:^1.0.0":
+                  version: 1.0.0
+
+                "top@npm:^1.0.0":
+                  version: 1.0.0
+                  dependencies:
+                    bare: "npm:^1.0.0"
+
+                ",":
+                  version: 1.0.0
+                """,
+                id="yarn-berry",
+            ),
+        ],
+    )
+    def test_entry_without_a_version_keeps_its_edges(self, tmp_path, filename, content):
+        project, lock = _project(tmp_path, {"top": "^1.0.0"}, filename, content)
+        rows, diags = _scan(project, include_dev=False)
+        assert rows == [_Row("leaf", "==1.0.0", ancestors=("top",)), _Row("top", "==1.0.0")]
+        assert _gaps(diags) == {(lock, _UNREAD_ENTRY)}
+
+    @pytest.mark.parametrize(
+        ("filename", "content"),
+        [
+            pytest.param(
+                "pnpm-lock.yaml",
+                """\
+                lockfileVersion: '9.0'
+                packages:
+                  top@1.0.0: {}
+                  bare: {}
+                  bare@latest: {}
+                snapshots:
+                  top@1.0.0: {}
+                  file:../unnamed: {}
+                """,
+                id="pnpm",
+            ),
+            pytest.param(
+                "bun.lock",
+                {
+                    "lockfileVersion": 1,
+                    "packages": {"top": ["top@1.0.0", "", {}, "x"], "bare": ["bare", "", {}, "x"]},
+                },
+                id="bun",
+            ),
+        ],
+    )
+    def test_key_that_names_no_version(self, tmp_path, filename, content):
+        project, lock = _project(tmp_path, {"top": "^1.0.0"}, filename, content)
+        rows, diags = _scan(project, include_dev=False)
+        assert rows == [_Row("top", "==1.0.0")]
+        assert _gaps(diags) == {(lock, _UNREAD_ENTRY)}
+
+    @pytest.mark.parametrize(
+        "line",
+        ["    broken", '    a "b" c', '    "unclosed ^1.0.0', "    {"],
+        ids=["one-word", "three-words", "unclosed-quote", "brace"],
+    )
+    def test_line_yarn_does_not_write_does_not_end_the_entry(self, tmp_path, line):
+        project, lock = _project(
+            tmp_path,
+            {"top": "^1.0.0"},
+            "yarn.lock",
+            '# yarn lockfile v1\n\n\nleaf@^1.0.0:\n  version "1.0.0"\n\ntop@^1.0.0:\n'
+            f'  version "1.0.0"\n  dependencies:\n{line}\n    leaf "^1.0.0"\n',
+        )
+        rows, diags = _scan(project, include_dev=False)
+        assert rows == [_Row("leaf", "==1.0.0", ancestors=("top",)), _Row("top", "==1.0.0")]
+        assert _gaps(diags) == {(lock, _UNREAD_LINE)}
+
+    def test_lines_outside_an_entry_or_a_block(self, tmp_path):
+        project, lock = _project(
+            tmp_path,
+            {"top": "^1.0.0"},
+            "yarn.lock",
+            '# yarn lockfile v1\n\n\n  version "1.0.0"\n\ntop@^1.0.0:\n'
+            '  version "1.0.0"\n    leaf "^1.0.0"\n',
+        )
+        rows, diags = _scan(project, include_dev=False)
+        assert rows == [_Row("top", "==1.0.0")]
+        assert _gaps(diags) == {(lock, _UNREAD_LINE)}
+
+    def test_every_form_yarn_v1_writes_is_read(self, tmp_path):
+        # Yarn quotes a value only when its own syntax needs it: a tag, a
+        # hosting shorthand, and a bare name are written as they are.
+        project, _ = _project(
+            tmp_path,
+            {"top": "^1.0.0"},
+            "yarn.lock",
+            """\
+            # yarn lockfile v1
+
+
+            "@s/scoped@^1.0.0", "@s/scoped@>= 1 < 2":
+              version "1.0.0"
+
+            hosted@team/hosted:
+              version "1.0.0"
+              resolved "https://codeload.github.com/team/hosted/tar.gz/abc"
+
+            starred@*:
+              version "1.0.0"
+
+            tagged@latest, tagged@next:
+              version "1.0.0"
+              prebuiltVariants:
+                darwin-x64 "abc"
+                broken
+
+            top@^1.0.0:
+              version "1.0.0"
+              uid abc
+              dependencies:
+                "@s/scoped" ">= 1 < 2"
+                hosted team/hosted
+                starred "*"
+              optionalDependencies:
+                tagged next
+            """,
+        )
+        origin = "https://codeload.github.com/team/hosted/tar.gz/abc"
+        assert _scan(project, include_dev=False) == (
+            [
+                _Row("@s/scoped", "==1.0.0", ancestors=("top",)),
+                _Row("hosted", "==1.0.0", origin, ancestors=("top",)),
+                _Row("starred", "==1.0.0", ancestors=("top",)),
+                _Row("tagged", "==1.0.0", ancestors=("top",)),
+                _Row("top", "==1.0.0"),
+            ],
+            [],
+        )
+
+
+class TestLinksAndRepositories:
+    """A package that is not a registry release is a row with its origin and its edges."""
+
+    @pytest.mark.parametrize(
+        ("link", "origin"),
+        [
+            ({"resolved": "../outside", "link": True}, "../outside"),
+            ({"link": True}, "unrecorded source"),
+        ],
+        ids=["target-not-listed", "no-target"],
+    )
+    def test_link_whose_target_is_not_described_is_a_gap(self, tmp_path, link, origin):
+        project, lock = _project(
+            tmp_path,
+            {"outside": "file:../outside"},
+            "package-lock.json",
+            _v3(**{"node_modules/outside": link}),
+        )
+        rows, diags = _scan(project, include_dev=False)
+        assert rows == [_Row("outside", "", origin)]
+        assert _gaps(diags) == {(lock, _UNDESCRIBED_LINK)}
+
+    def test_what_is_not_installed_is_clean(self, tmp_path):
+        # A peer that is not installed, and a link to a scanned directory
+        # that the lockfile does not describe: its package.json is read.
+        project, _ = _project(
+            tmp_path,
+            {"top": "^1.0.0"},
+            "package-lock.json",
+            _v3(
+                **{
+                    "node_modules/member": {"resolved": "packages/member", "link": True},
+                    "node_modules/top": _registry("1.0.0", peerDependencies={"peer": "^1.0.0"}),
+                }
+            ),
+        )
+        _dirs(project, "packages/member")
+        assert _scan(project, include_dev=False) == ([_Row("top", "==1.0.0")], [])
+
+    def test_edges_of_a_member_start_from_its_own_directory(self, tmp_path):
+        # ``plugin`` needs ``member``, which the scan reads. The member's own
+        # copy of ``leaf`` is the one it depends on.
+        project, _ = _project(
+            tmp_path,
+            {"plugin": "^1.0.0"},
+            "package-lock.json",
+            _v3(
+                **{
+                    "node_modules/leaf": _registry("1.0.0", name="other-leaf"),
+                    "node_modules/member": {"resolved": "packages/member", "link": True},
+                    "node_modules/plugin": _registry("1.0.0", dependencies={"member": "^1.0.0"}),
+                    "packages/member": {"version": "1.0.0", "dependencies": {"leaf": "^2.0.0"}},
+                    "packages/member/node_modules/leaf": _registry("2.0.0"),
+                }
+            ),
+        )
+        _dirs(project, "packages/member")
+        assert _scan(project, include_dev=False) == (
+            [_Row("leaf", "==2.0.0", ancestors=("plugin",)), _Row("plugin", "==1.0.0")],
+            [],
+        )
+
+    def test_pnpm_link_of_a_package(self, tmp_path):
+        # An override can make a package depend on a directory. A member that
+        # the project's own manifest declares is linked in ``importers`` only.
+        project, lock = _project(
+            tmp_path,
+            {"top": "^1.0.0"},
+            "pnpm-lock.yaml",
+            """\
+            lockfileVersion: '9.0'
+            importers:
+              .:
+                dependencies:
+                  inside: {specifier: workspace:^, version: link:packages/inside}
+                  top: {specifier: ^1.0.0, version: 1.0.0}
+                  unversioned: {specifier: ^1.0.0}
+            packages:
+              top@1.0.0: {}
+            snapshots:
+              top@1.0.0:
+                dependencies:
+                  inside: link:packages/inside
+                  outside: link:../outside
+            """,
+        )
+        _dirs(project, "packages/inside")
+        rows, diags = _scan(project, include_dev=False)
+        assert rows == [
+            _Row("outside", "", "../outside", ancestors=("top",)),
+            _Row("top", "==1.0.0"),
+        ]
+        assert _gaps(diags) == {(lock, _UNDESCRIBED_LINK)}
+
+    @pytest.mark.parametrize(
+        ("filename", "content", "version", "origin"),
+        [
+            pytest.param(
+                "package-lock.json",
+                _v3(
+                    **{
+                        "node_modules/leaf": _registry("1.0.0"),
+                        "node_modules/nick": {
+                            "name": "real-name",
+                            "version": "2.0.0",
+                            "resolved": f"git+ssh://git@github.com/team/forked.git#{_SHA}",
+                            "dependencies": {"leaf": "^1.0.0"},
+                        },
+                    }
+                ),
+                "==2.0.0",
+                f"git+ssh://github.com/team/forked.git@{_SHA}",
+                id="package-lock-v3",
+            ),
+            pytest.param(
+                "pnpm-lock.yaml",
+                f"""\
+                lockfileVersion: '6.0'
+                dependencies:
+                  nick:
+                    specifier: github:team/forked
+                    version: git@github.com+team/forked/{_SHA}
+                packages:
+                  /leaf@1.0.0: {{}}
+                  git@github.com+team/forked/{_SHA}:
+                    resolution: {{commit: {_SHA}, repo: git@github.com:team/forked.git, type: git}}
+                    name: real-name
+                    version: 2.0.0
+                    dependencies: {{leaf: 1.0.0}}
+                """,
+                "==2.0.0",
+                f"git+github.com:team/forked.git@{_SHA}",
+                id="pnpm-v6",
+            ),
+            pytest.param(
+                "pnpm-lock.yaml",
+                f"""\
+                lockfileVersion: '9.0'
+                importers:
+                  .:
+                    dependencies:
+                      nick:
+                        specifier: github:team/forked
+                        version: real-name@{_CODELOAD}
+                packages:
+                  leaf@1.0.0: {{}}
+                  real-name@{_CODELOAD}:
+                    resolution: {{tarball: {_CODELOAD}}}
+                    version: 2.0.0
+                snapshots:
+                  leaf@1.0.0: {{}}
+                  real-name@{_CODELOAD}:
+                    dependencies: {{leaf: 1.0.0}}
+                """,
+                "==2.0.0",
+                _CODELOAD,
+                id="pnpm-v9",
+            ),
+            pytest.param(
+                "yarn.lock",
+                f"""\
+                # yarn lockfile v1
+
+
+                leaf@^1.0.0:
+                  version "1.0.0"
+
+                "nick@github:team/forked":
+                  name real-name
+                  version "2.0.0"
+                  resolved "{_CODELOAD}"
+                  dependencies:
+                    leaf "^1.0.0"
+                """,
+                "==2.0.0",
+                _CODELOAD,
+                id="yarn-v1",
+            ),
+            pytest.param(
+                "yarn.lock",
+                "__metadata:\n  version: 8\n\n"
+                + _berry_entry("leaf@npm:^1.0.0", "leaf@npm:1.0.0", "1.0.0")
+                + _berry_entry(
+                    "nick@github:team/forked",
+                    f"real-name@https://github.com/team/forked.git#commit={_SHA}",
+                    "2.0.0",
+                    leaf="npm:^1.0.0",
+                ),
+                "==2.0.0",
+                _GIT,
+                id="yarn-berry",
+            ),
+            pytest.param(
+                "bun.lock",
+                {
+                    "lockfileVersion": 1,
+                    "packages": {
+                        "leaf": ["leaf@1.0.0", "", {}, "x"],
+                        "nick": [
+                            "real-name@github:team/forked#0123456",
+                            {"dependencies": {"leaf": "^1.0.0"}},
+                            "team-forked-0123456",
+                        ],
+                    },
+                },
+                "",
+                "git+https://github.com/team/forked@0123456",
+                id="bun",
+            ),
+        ],
+    )
+    def test_repository_with_a_package_of_another_name(
+        self, tmp_path, filename, content, version, origin
+    ):
+        # Declared, it is the declaration's row, under the declared name. A
+        # package that nobody declares goes by its own.
+        project, lock = _project(tmp_path, {"nick": "github:team/forked"}, filename, content)
+        assert _scan(project, include_dev=False) == (
+            [_Row("leaf", "==1.0.0", ancestors=("nick",)), _Row("nick", version, origin)],
+            [],
+        )
+        undeclared = parse_npm_lockfile(lock, set(), set(), include_dev=False)
+        assert {(d.name, d.origin) for d in undeclared} == {("leaf", ""), ("real-name", origin)}
+
+    def test_snapshot_that_the_packages_do_not_hold_is_a_row(self, tmp_path):
+        project, _ = _project(
+            tmp_path,
+            {"top": "^1.0.0"},
+            "pnpm-lock.yaml",
+            """\
+            lockfileVersion: '9.0'
+            packages:
+              top@1.0.0: {}
+            snapshots:
+              leaf@1.0.0: {}
+              top@1.0.0:
+                dependencies: {leaf: 1.0.0}
+            """,
+        )
+        assert _scan(project, include_dev=False) == (
+            [_Row("leaf", "==1.0.0", ancestors=("top",)), _Row("top", "==1.0.0")],
+            [],
+        )
+
+    def test_one_package_from_the_registry_and_from_a_repository_is_two_rows(self, tmp_path):
+        project, _ = _project(
+            tmp_path,
+            {"top": "^1.0.0"},
+            "package-lock.json",
+            _v3(
+                **{
+                    "node_modules/other": _registry("1.0.0", dependencies={"twin": "^1.0.0"}),
+                    "node_modules/other/node_modules/twin": _registry(
+                        "1.0.0", dependencies={"leaf": "^1.0.0"}
+                    ),
+                    "node_modules/leaf": _registry("1.0.0"),
+                    "node_modules/top": _registry(
+                        "1.0.0", dependencies={"other": "^1.0.0", "twin": "github:team/forked"}
+                    ),
+                    "node_modules/twin": {
+                        "version": "1.0.0",
+                        "resolved": f"git+ssh://git@github.com/team/forked.git#{_SHA}",
+                    },
+                }
+            ),
+        )
+        origin = f"git+ssh://github.com/team/forked.git@{_SHA}"
+        assert _scan(project, include_dev=False) == (
+            [
+                _Row("leaf", "==1.0.0", ancestors=("top",)),
+                _Row("other", "==1.0.0", ancestors=("top",)),
+                _Row("top", "==1.0.0"),
+                _Row("twin", "==1.0.0", ancestors=("top",)),
+                _Row("twin", "==1.0.0", origin, ancestors=("top",)),
+            ],
+            [],
+        )
+
+
+class TestWorkspaceMembers:
+    """A member is the project's own code by where its entry leads, not by its name."""
+
+    _BERRY = "__metadata:\n  version: 8\n\n" + "".join(
+        [
+            _berry_entry("leaf@npm:^1.0.0", "leaf@npm:1.0.0", "1.0.0"),
+            _berry_entry("plugin@npm:^1.0.0", "plugin@npm:1.0.0", "1.0.0", core="npm:^1.0.0"),
+        ]
+    )
+
+    def test_published_range_that_a_member_satisfies(self, tmp_path):
+        lock = self._BERRY + _berry_entry(
+            "core@npm:^1.0.0, core@workspace:packages/core",
+            "core@workspace:packages/core",
+            "0.0.0-use.local",
+            leaf="npm:^1.0.0",
+        )
+        project, _ = _project(tmp_path, {"plugin": "^1.0.0"}, "yarn.lock", lock)
+        _write(project / "packages" / "core" / "package.json", '{"name": "core"}')
+        assert _scan(project, include_dev=False) == (
+            [_Row("leaf", "==1.0.0", ancestors=("plugin",)), _Row("plugin", "==1.0.0")],
+            [],
+        )
+
+    def test_published_version_beside_the_member_is_a_row(self, tmp_path):
+        lock = (
+            self._BERRY
+            + _berry_entry("core@npm:^1.0.0", "core@npm:1.0.0", "1.0.0")
+            + _berry_entry(
+                "core@workspace:packages/core", "core@workspace:packages/core", "0.0.0-use.local"
+            )
+        )
+        project, _ = _project(tmp_path, {"plugin": "^1.0.0"}, "yarn.lock", lock)
+        _write(project / "packages" / "core" / "package.json", '{"name": "core"}')
+        assert _scan(project, include_dev=False) == (
+            [_Row("core", "==1.0.0", ancestors=("plugin",)), _Row("plugin", "==1.0.0")],
+            [],
+        )
+
+    @pytest.mark.parametrize("fmt", ["yarn-berry", "bun"])
+    def test_member_in_a_directory_that_is_not_scanned_is_a_row(self, tmp_path, fmt):
+        locks = {
+            "yarn-berry": (
+                "yarn.lock",
+                self._BERRY
+                + _berry_entry(
+                    "core@workspace:^, core@workspace:examples/core",
+                    "core@workspace:examples/core",
+                    "0.0.0-use.local",
+                    leaf="npm:^1.0.0",
+                ),
+            ),
+            "bun": (
+                "bun.lock",
+                {
+                    "lockfileVersion": 1,
+                    "workspaces": {
+                        "": {"name": "app"},
+                        "examples/core": {"name": "core", "dependencies": {"leaf": "^1.0.0"}},
+                    },
+                    "packages": {
+                        "core": ["core@workspace:examples/core"],
+                        "leaf": ["leaf@1.0.0", "", {}, "x"],
+                    },
+                },
+            ),
+        }
+        project, _ = _project(tmp_path, {"core": "workspace:^"}, *locks[fmt])
+        _write(project / "examples" / "core" / "package.json", '{"name": "core"}')
+        assert _scan(project, include_dev=False) == (
+            [_Row("core", "", "examples/core"), _Row("leaf", "==1.0.0", ancestors=("core",))],
+            [],
+        )

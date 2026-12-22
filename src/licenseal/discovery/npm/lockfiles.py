@@ -1,4 +1,4 @@
-"""Lockfile parsers for npm (package-lock.json, yarn.lock, pnpm-lock.yaml).
+"""Lockfile parsers for npm (package-lock.json, yarn.lock, pnpm-lock.yaml, bun.lock).
 
 Each parser returns a flat list of `Dependency` objects pinned to exact
 versions. Group attribution is reachability-based: a transitive is `prod`
@@ -11,28 +11,38 @@ ancestors.
 `yarn.lock` v1 uses a custom format; v2 (Berry) uses YAML. Both are handled.
 `pnpm-lock.yaml` is YAML with importer-scoped packages map.
 
+A package can be installed under another name than its own (an npm alias, a
+repository or a directory declared by any name). The name means that package
+only to the dependents that find it there, and to others the same name can
+mean the real package of that name. So an edge is followed the way each
+format resolves it: by install path in ``package-lock.json`` and
+``bun.lock``, by the reference in a ``pnpm-lock.yaml``, by the descriptor in
+a ``yarn.lock``. Graph nodes and rows carry the package's own name.
+
 A package a lockfile records as fetched from a git repository, a tarball URL
 that is not a registry's, or a path that the scan does not read is not a
 registry release. Its row carries an ``origin`` and is never looked up. A
 package fetched from another registry is still a registry row. A workspace
-member, and a path that the scan reads, is the project's own code:
-it stays in the edge graph and gets no row.
+member is like any other path: one that the scan reads is the project's own
+code, which stays in the edge graph and gets no row.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from dataclasses import replace
+from collections.abc import Hashable, Iterable, Iterator
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from urllib.parse import unquote
 
 import yaml
 
 from licenseal._graph import compute_direct_ancestors
-from licenseal.discovery._origin import git_origin, path_origin, url_origin
+from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin, url_origin
 from licenseal.discovery._read import (
+    YAML_CONTENT_ERRORS,
     check_lockfile_version,
     decode_lockfile_text,
     decode_text,
@@ -40,6 +50,8 @@ from licenseal.discovery._read import (
     load_yaml,
     record_parse_failure,
     record_unexpected_type,
+    record_unlisted_dependencies,
+    record_unread_declaration,
     record_unread_entries,
     root_table,
     typed_field,
@@ -50,6 +62,7 @@ from licenseal.discovery.npm._specs import (
     npm_resolved_origin,
     npm_spec_origin,
     path_spec,
+    unpack_alias,
 )
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
@@ -180,39 +193,78 @@ def _attribute(
     return group_by_name, ancestors_by_name
 
 
-def _finalize(
-    deps: list[Dependency],
-    edges: dict[str, set[str]],
-    name_case: dict[str, str],
-    prod_root_names: set[str],
-    dev_root_names: set[str],
-    include_dev: bool,
-) -> list[Dependency]:
-    """Apply reachability-based group + ancestor stamping; drop orphans + dev (if not included)."""
-    group_by_name, ancestors_by_name = _attribute(edges, name_case, prod_root_names, dev_root_names)
-    out: list[Dependency] = []
-    for dep in deps:
-        normalized = _key(dep.name)
-        group = group_by_name.get(normalized)
-        if group is None:
-            continue
-        if group == DependencyGroup.DEV and not include_dev:
-            continue
-        is_root = normalized in prod_root_names or normalized in dev_root_names
-        out.append(
-            replace(
-                dep,
-                group=group,
-                depth=0 if is_root else dep.depth or 1,
-                direct_ancestors=() if is_root else ancestors_by_name.get(normalized, ()),
-            )
+@dataclass
+class _LockGraph:
+    """The packages of one lockfile: the edges between their names, and the rows."""
+
+    rows: dict[tuple[str, str, str], Dependency] = field(default_factory=dict)
+    edges: dict[str, set[str]] = field(default_factory=dict)
+    names: dict[str, str] = field(default_factory=dict)
+
+    def add(
+        self,
+        name: str,
+        version: str,
+        origin: str | None,
+        children: Iterable[str] = (),
+        depth: int = 1,
+    ) -> None:
+        """Add one entry of the lockfile, which depends on the packages ``children``.
+
+        Entries that agree on name, version, and origin are one row, with
+        the edges of all of them. An entry of the project's own code (no
+        ``origin``), and one with neither a version nor a source, stays in
+        the graph and is not a row.
+        """
+        key = _key(name)
+        self.names.setdefault(key, name)
+        self.edges.setdefault(key, set()).update(_key(child) for child in children)
+        if origin is None or not (version or origin):
+            return
+        self.rows.setdefault(
+            (key, version, origin),
+            Dependency(
+                name=name,
+                version_constraint=f"=={version}" if version else "",
+                ecosystem=Ecosystem.NPM,
+                group=DependencyGroup.PROD,  # overwritten by reachability
+                depth=depth,
+                origin=origin,
+            ),
         )
-    return out
+
+    def dependencies(
+        self, prod_root_names: set[str], dev_root_names: set[str], include_dev: bool
+    ) -> list[Dependency]:
+        """The rows with their group and ancestors, without orphans and unwanted dev rows."""
+        group_by_name, ancestors_by_name = _attribute(
+            self.edges, self.names, prod_root_names, dev_root_names
+        )
+        out: list[Dependency] = []
+        for (key, _version, _origin), dep in self.rows.items():
+            group = group_by_name.get(key)
+            if group is None or (group == DependencyGroup.DEV and not include_dev):
+                continue
+            is_root = key in prod_root_names or key in dev_root_names
+            out.append(
+                replace(
+                    dep,
+                    group=group,
+                    depth=0 if is_root else dep.depth,
+                    direct_ancestors=() if is_root else ancestors_by_name.get(key, ()),
+                )
+            )
+        return out
 
 
 # What a gap names when an entry of a lockfile's package map, or a field inside
 # one, is not the type the lockfile format defines.
 _PACKAGES_ENTRY = 'an entry of "packages"'
+
+# What a gap names when a lockfile is read and a part of it is not.
+_UNREAD_ENTRY = "an entry without a package name or a version"
+_UNREAD_LINE = "a line in a form Yarn does not write"
+_UNLISTED_ALIAS = "an npm alias of a package that it does not list"
 
 # The major lockfile versions each parser was written for. A lockfile that
 # declares another one is still read, with a diagnostic that is not a gap;
@@ -229,41 +281,166 @@ _BUN_LOCK_VERSIONS = frozenset({0, 1})
 _PNPM_UNREADABLE_BELOW = 6
 
 
-def _collect_npm_edge_children(
-    path: Path, meta: dict[str, Any], what: str, *, pnpm_references: bool = False
-) -> list[str]:
-    """Union dependencies + peerDependencies + optionalDependencies (as graph keys).
+def _record_unread(path: Path, entries: int, read: int, parts: set[str]) -> None:
+    """Record what of a lockfile was not read: all of its entries, or the ``parts`` named."""
+    record_unread_entries(path, entries, read)
+    if read:
+        for what in sorted(parts):
+            record_unread_declaration(path, what)
+
+
+class _Edge(NamedTuple):
+    """A dependency of a lockfile entry, as the entry writes it."""
+
+    # The name the dependency is installed under, which can be an alias.
+    installed: str
+    # What the entry gives for it: a range, a reference, or no string at all.
+    spec: object
+    # Whether a lockfile that does not list the package is incomplete.
+    required: bool
+
+
+def _edges(path: Path, meta: dict[str, Any], what: str) -> list[_Edge]:
+    """Union dependencies + peerDependencies + optionalDependencies.
 
     Also captures ``transitivePeerDependencies`` (pnpm-lock v9 ``snapshots:``
     convention — peers consumed deeper in the tree that propagate to the
     consumer's resolution closure). This field is shaped as a ``list[str]``
     rather than a name-keyed dict like the other three.
 
-    ``pnpm_references`` is set for pnpm-lock maps, whose values can name the
-    real package behind an alias key — see :func:`_pnpm_edge_target`.
-
     A field of another type holds edges that cannot be read: it is recorded
-    as a gap on ``path``, named ``what``. So is a pnpm map value that is
-    neither a string nor empty, since it cannot say which package it means;
-    the edge then points at its key.
+    as a gap on ``path``, named ``what``.
     """
-    children: list[str] = []
+    edges: list[_Edge] = []
     for field_name in ("dependencies", "peerDependencies", "optionalDependencies"):
-        deps_dict = typed_field(path, meta, field_name, dict, what) or {}
-        for child_name, value in deps_dict.items():
-            if isinstance(child_name, str):
-                if pnpm_references:
-                    if value is not None and not isinstance(value, str):
-                        record_unexpected_type(path, what)
-                    child_name = _pnpm_edge_target(child_name, value)
-                children.append(_key(child_name))
-    for child_name in typed_field(path, meta, "transitivePeerDependencies", list, what) or []:
-        if isinstance(child_name, str):
-            children.append(_key(child_name))
-    return children
+        declared = typed_field(path, meta, field_name, dict, what) or {}
+        edges += [
+            _Edge(name, spec, field_name == "dependencies") for name, spec in declared.items()
+        ]
+    peers = typed_field(path, meta, "transitivePeerDependencies", list, what) or []
+    edges += [_Edge(name, None, False) for name in peers]
+    return _named_edges(path, edges, what)
 
 
-# ---------------------------------------------------------------- package-lock
+def _named_edges(path: Path, edges: list[_Edge], what: str) -> list[_Edge]:
+    """The edges whose name is a string. YAML reads a bare ``on`` or ``1`` as another type."""
+    named = [edge for edge in edges if isinstance(edge.installed, str)]
+    if len(named) < len(edges):
+        record_unexpected_type(path, what)
+    return named
+
+
+def _alias_target(edge: _Edge) -> str | None:
+    """The package an edge names when its spec is an npm alias, else ``None``."""
+    alias = unpack_alias(edge.spec) if isinstance(edge.spec, str) else None
+    return alias and alias[0]
+
+
+def _unlisted_target(path: Path, edge: _Edge) -> str:
+    """The package an edge leads to when the lockfile holds no entry for it.
+
+    An alias is no package's name: the edge leads to the package the alias
+    names. When the lockfile had to list that package, what is missing is
+    recorded as a gap.
+    """
+    alias = _alias_target(edge)
+    if alias is None:
+        return edge.installed
+    if edge.required:
+        record_unread_declaration(path, _UNLISTED_ALIAS)
+    return alias
+
+
+def _reported_name(name: str, installed: Iterable[str], origin: str | None, roots: set[str]) -> str:
+    """The name of a package that is installed under the names ``installed``.
+
+    A registry package goes by its own name, whatever alias it is installed
+    under: that is the name it is looked up by. One with an origin is looked
+    up nowhere, and a manifest can declare it by any name. It then goes by
+    the declared name, or its row would not be the declaration's.
+    """
+    if not origin:
+        return name
+    return next((alias for alias in installed if _key(alias) in roots), name)
+
+
+# Protocols of the entries a lockfile holds for the project's own packages:
+# ``workspace:<path>``, and bun's ``root:`` for the directory it is in.
+_WORKSPACE_PROTOCOLS = ("workspace:", "root:")
+
+
+def _locked_path(spec: str) -> str | None:
+    """The path the spec of a lockfile entry names, ``None`` when it does not name one."""
+    for protocol in _WORKSPACE_PROTOCOLS:
+        if spec.startswith(protocol):
+            return spec[len(protocol) :]
+    return path_spec(spec)
+
+
+# --- Install trees -----------------------------------------------------------
+
+
+class _InstallTree:
+    """Which package is installed where, for a lockfile that records an install layout.
+
+    A dependent finds a name in its own ``node_modules``, and failing that in
+    the nearest directory above it that has the name. So one name can be two
+    packages, an alias for some dependents and the package itself for others.
+    A directory is whatever key the parser gives it; ``""`` is the lockfile's.
+    """
+
+    def __init__(self) -> None:
+        self._names: dict[Hashable, dict[str, str]] = {}
+        self._parents: dict[Hashable, Hashable] = {}
+
+    def install(self, directory: Hashable, parent: Hashable, installed: str, name: str) -> None:
+        """Place the package ``name`` in ``directory``, as ``installed`` in ``parent``."""
+        self._names.setdefault(parent, {})[installed] = name
+        self._parents[directory] = parent
+
+    def find(self, directory: Hashable, installed: str) -> str | None:
+        """The package that ``installed`` is to the package in ``directory``."""
+        while True:
+            name = self._names.get(directory, {}).get(installed)
+            if name is not None or directory == "":
+                return name
+            directory = self._parents.get(directory, "")
+
+
+class _Installed(NamedTuple):
+    """One entry of a lockfile that records an install layout."""
+
+    # Where its dependencies are looked for.
+    directory: Hashable
+    name: str
+    version: str
+    origin: str | None
+    edges: list[_Edge]
+    depth: int
+
+
+def _graph_of_tree(path: Path, tree: _InstallTree, entries: list[_Installed]) -> _LockGraph:
+    """The graph of the entries of a lockfile that records an install layout."""
+    graph = _LockGraph()
+    for entry in entries:
+        children = [
+            tree.find(entry.directory, edge.installed) or _unlisted_target(path, edge)
+            for edge in entry.edges
+        ]
+        graph.add(entry.name, entry.version, entry.origin, children, entry.depth)
+    return graph
+
+
+# --- package-lock.json -------------------------------------------------------
+
+
+def _record_undescribed_link(path: Path) -> None:
+    """Record that a lockfile links a directory without saying what it depends on."""
+    record_unlisted_dependencies(
+        path,
+        "links packages to directories that are not scanned and does not describe them",
+        "scan a directory that holds them as well",
+    )
 
 
 def parse_package_lock_json(
@@ -281,8 +458,10 @@ def parse_package_lock_json(
       itself contain a nested ``dependencies`` map for sub-resolved versions.
 
     An entry whose ``resolved`` is a git URL, a tarball URL outside any
-    registry, or a path outside ``scan_root`` is a row with an origin; so is
-    a version 1 entry whose ``version`` is such a spec.
+    registry, or a path outside ``scan_root`` is a row with an origin, with
+    or without a ``version``; so is a version 1 entry whose ``version`` is
+    such a spec. A link has the version and the edges of the directory it
+    leads to.
     """
     scan_root = scan_root or path.parent
     data = root_table(path, load_json(path))
@@ -291,44 +470,22 @@ def parse_package_lock_json(
     check_lockfile_version(path, data.get("lockfileVersion"), _PACKAGE_LOCK_VERSIONS)
 
     if "packages" not in data:
-        tree = typed_field(path, data, "dependencies", dict, '"dependencies"') or {}
+        dependencies = typed_field(path, data, "dependencies", dict, '"dependencies"') or {}
         try:
-            return _parse_package_lock_v1(
-                path, tree, prod_root_names, dev_root_names, include_dev, scan_root
-            )
+            graph = _read_package_lock_v1(path, dependencies, scan_root)
         except RecursionError:
             # The tree walk recurses once per nesting level, so a tree the JSON
             # parser accepted can still be too deep to walk.
             record_parse_failure(path, "JSON")
             return []
+        return graph.dependencies(prod_root_names, dev_root_names, include_dev)
 
     packages = typed_field(path, data, "packages", dict, '"packages"') or {}
-
-    # First pass: build the alias→canonical map. npm uses an alias when a dep
-    # is declared as ``"alias": "npm:target@spec"``; the entry's key path
-    # carries the alias name (``node_modules/<alias>``) but the meta dict's
-    # ``name`` field carries the canonical package. Without this map, child
-    # references to the alias name (other packages' ``dependencies`` blocks)
-    # point at a node that doesn't exist after we rename, breaking
-    # reachability attribution.
-    alias_to_canonical: dict[str, str] = {}
-    for key, raw in packages.items():
-        if key == "" or not isinstance(raw, dict):
-            continue
-        meta = cast("dict[str, Any]", raw)
-        key_name = key.rsplit("node_modules/", 1)[-1]
-        declared = meta.get("name")
-        if isinstance(declared, str) and declared and _key(declared) != _key(key_name):
-            alias_to_canonical[_key(key_name)] = declared
-
-    def _resolve_alias(child: str) -> str:
-        return _key(alias_to_canonical.get(_key(child), child))
-
-    deps: list[Dependency] = []
-    seen: set[tuple[str, str, str]] = set()
-    edges: dict[str, set[str]] = {}
-    name_case: dict[str, str] = {}
+    roots = prod_root_names | dev_root_names
+    tree = _InstallTree()
+    entries: list[_Installed] = []
     read = 0
+    unread: set[str] = set()
     for key, raw in packages.items():
         if key == "":
             # The empty-string key holds the project's own metadata; skip.
@@ -337,127 +494,95 @@ def parse_package_lock_json(
             record_unexpected_type(path, _PACKAGES_ENTRY)
             continue
         meta = cast("dict[str, Any]", raw)
-        resolved = typed_field(path, meta, "resolved", str, _PACKAGES_ENTRY) or ""
-        origin: str | None
-        if "link" in meta:
-            # ``node_modules/<name>`` linked to a directory. One the scan
-            # reads is a workspace member: read, and not a row. Any other is
-            # a path dependency, at the version the directory's own entry
-            # records.
-            read += 1
-            origin = path_origin(resolved, path.parent, scan_root) if resolved else None
-            target = packages.get(resolved)
-            linked_version = target.get("version") if isinstance(target, dict) else None
-            version = linked_version if isinstance(linked_version, str) else ""
-        else:
-            entry_version = typed_field(path, meta, "version", str, _PACKAGES_ENTRY)
-            if entry_version is None:
-                # A workspace member can carry no version: that entry is
-                # read, it is just not a row.
-                read += "node_modules/" not in key
-                continue
-            read += 1
-            version = entry_version
-            integrity = typed_field(path, meta, "integrity", str, _PACKAGES_ENTRY) or ""
-            origin = npm_resolved_origin(resolved, integrity, path.parent, scan_root)
-
-        # Only `node_modules/<name>` keys are installed-from-registry. Other
-        # shapes are workspace metadata:
+        # Only `node_modules/<name>` keys are installed packages. Other
+        # shapes describe a directory:
         #   - `packages/foo`        — workspace member (npm/pnpm workspaces).
         #   - `../path/to/pkg`      — out-of-tree workspace ref or `file:` dep.
         #   - `apps/web` etc.       — any non-prefixed relative path.
-        # Their declared `name` is the workspace's own name, NOT a registry
+        # Their declared `name` is the directory's own, NOT a registry
         # package; emitting them treats a local sibling as a published dep and
-        # poisons resolution. Each workspace member also appears under its own
-        # `node_modules/<name>` entry where applicable, so this filter drops
-        # only the metadata duplicates, not the genuine installs.
-        if "node_modules/" not in key:
+        # poisons resolution. Each one that is installed has a
+        # `node_modules/<name>` entry that links to it, which is where the
+        # version and the edges of the directory are read.
+        above, in_node_modules, installed = key.rpartition("node_modules/")
+        if not in_node_modules:
+            read += 1
             continue
-        # Key is "node_modules/<name>" or nested "node_modules/<a>/node_modules/<b>".
-        key_name = key.rsplit("node_modules/", 1)[-1]
-        if not key_name:
+        if not installed:
+            unread.add(_UNREAD_ENTRY)
             continue
-        # Prefer the declared canonical name when present (npm aliases).
-        name = typed_field(path, meta, "name", str, _PACKAGES_ENTRY) or key_name
+        resolved = typed_field(path, meta, "resolved", str, _PACKAGES_ENTRY) or ""
+        directory, described = key, meta
+        origin: str | None
+        if typed_field(path, meta, "link", bool, _PACKAGES_ENTRY):
+            origin = path_origin(resolved, path.parent, scan_root) if resolved else UNRECORDED
+            target = packages.get(resolved) if resolved else None
+            if not isinstance(target, dict):
+                target = {}
+                if origin is not None:
+                    _record_undescribed_link(path)
+            directory, described = resolved, cast("dict[str, Any]", target)
+        else:
+            integrity = typed_field(path, meta, "integrity", str, _PACKAGES_ENTRY) or ""
+            origin = npm_resolved_origin(resolved, integrity, path.parent, scan_root)
+        version = typed_field(path, described, "version", str, _PACKAGES_ENTRY) or ""
+        if version or origin != "":
+            read += 1
+        elif isinstance(described.get("version") or "", str):
+            unread.add(_UNREAD_ENTRY)
 
-        normalized = _key(name)
-        edges.setdefault(normalized, set()).update(
-            _resolve_alias(c) for c in _collect_npm_edge_children(path, meta, _PACKAGES_ENTRY)
+        # The entry of an npm alias, and of a repository whose package has
+        # another name than the one it is installed under, states the name.
+        name = (
+            typed_field(path, meta, "name", str, _PACKAGES_ENTRY)
+            or typed_field(path, described, "name", str, _PACKAGES_ENTRY)
+            or installed
         )
-        name_case.setdefault(normalized, name)
-
-        # The project's own code stays in the graph and is not a row.
-        if origin is None or (normalized, version, origin) in seen:
-            continue
-        seen.add((normalized, version, origin))
-
-        deps.append(
-            Dependency(
-                name=name,
-                version_constraint=f"=={version}" if version else "",
-                ecosystem=Ecosystem.NPM,
-                group=DependencyGroup.PROD,  # overwritten by reachability in _finalize
-                depth=_depth_from_key(key),
-                origin=origin,
-            )
+        name = _reported_name(name, [installed], origin, roots)
+        tree.install(key, above.rstrip("/"), installed, name)
+        edges = _edges(path, described, _PACKAGES_ENTRY)
+        entries.append(
+            _Installed(directory, name, version, origin, edges, key.count("node_modules/"))
         )
-    record_unread_entries(path, len(packages) - ("" in packages), read)
-    return _finalize(deps, edges, name_case, prod_root_names, dev_root_names, include_dev)
+    _record_unread(path, len(packages) - ("" in packages), read, unread)
+    graph = _graph_of_tree(path, tree, entries)
+    return graph.dependencies(prod_root_names, dev_root_names, include_dev)
 
 
-def _depth_from_key(key: str) -> int:
-    """Approximate depth by counting `node_modules/` segments after the first."""
-    return max(1, key.count("node_modules/"))
-
-
-def _parse_package_lock_v1(
-    path: Path,
-    deps_map: dict[str, Any],
-    prod_root_names: set[str],
-    dev_root_names: set[str],
-    include_dev: bool,
-    scan_root: Path,
-) -> list[Dependency]:
-    """Walk the legacy lockfileVersion=1 nested ``dependencies`` tree.
+def _read_package_lock_v1(path: Path, dependencies: dict[str, Any], scan_root: Path) -> _LockGraph:
+    """Read the legacy lockfileVersion=1 nested ``dependencies`` tree.
 
     Each entry exposes ``version`` (pinned), an optional ``requires`` map of
     edge children, and an optional nested ``dependencies`` map for
     deeper-installed copies (npm's old conflict resolution). Recurses
-    depth-first; reachability attribution is delegated to ``_finalize``.
+    depth-first.
 
     For a package that is not a registry release, ``version`` holds the spec
     it was installed from (``git+ssh://…#<commit>``, ``github:user/repo#…``,
     a tarball URL, ``file:../dir``) instead of a version: that entry is a
-    row with an origin and no version.
+    row with an origin and no version. For an npm alias it holds the alias
+    spec, ``npm:<name>@<version>``.
     """
-    deps: list[Dependency] = []
-    seen: set[tuple[str, str, str]] = set()
-    edges: dict[str, set[str]] = {}
-    name_case: dict[str, str] = {}
     entry_of = 'an entry of "dependencies"'
+    tree = _InstallTree()
+    entries: list[_Installed] = []
     read = 0
+    unread: set[str] = set()
 
-    def _walk(current: dict[str, Any], depth: int) -> None:
+    def _walk(current: dict[str, Any], parent: Hashable, depth: int) -> None:
         nonlocal read
-        for name, raw in current.items():
+        for installed, raw in current.items():
             if not isinstance(raw, dict):
                 record_unexpected_type(path, entry_of)
                 continue
             meta = cast("dict[str, Any]", raw)
-            version = typed_field(path, meta, "version", str, entry_of)
-            if version is None:
-                continue
-            read += 1
-
-            normalized = _key(name)
-            name_case.setdefault(normalized, name)
-
-            requires = typed_field(path, meta, "requires", dict, entry_of) or {}
-            edges.setdefault(normalized, set()).update(_key(n) for n in requires)
-
+            version = typed_field(path, meta, "version", str, entry_of) or ""
+            name, version = unpack_alias(version) or (installed, version)
             origin: str | None
             spec_path = path_spec(version)
-            if spec_path is not None:
+            if not name:
+                origin, version = "", ""
+            elif spec_path is not None:
                 origin, version = path_origin(spec_path, path.parent, scan_root), ""
             elif npm_spec_origin(version):
                 origin, version = npm_spec_origin(version), ""
@@ -465,31 +590,34 @@ def _parse_package_lock_v1(
                 resolved = typed_field(path, meta, "resolved", str, entry_of) or ""
                 integrity = typed_field(path, meta, "integrity", str, entry_of) or ""
                 origin = npm_resolved_origin(resolved, integrity, path.parent, scan_root)
+            if version or origin != "":
+                read += 1
+            elif isinstance(meta.get("version") or "", str):
+                unread.add(_UNREAD_ENTRY)
 
-            # The project's own code stays in the graph and is not a row.
-            if origin is not None and (normalized, version, origin) not in seen:
-                seen.add((normalized, version, origin))
-                deps.append(
-                    Dependency(
-                        name=name,
-                        version_constraint=f"=={version}" if version else "",
-                        ecosystem=Ecosystem.NPM,
-                        group=DependencyGroup.PROD,  # overwritten by reachability
-                        depth=depth,
-                        origin=origin,
-                    )
-                )
-
+            directory = len(entries)
+            tree.install(directory, parent, installed, name)
+            requires = typed_field(path, meta, "requires", dict, entry_of) or {}
+            edges = [_Edge(child, spec, True) for child, spec in requires.items()]
+            entries.append(_Installed(directory, name, version, origin, edges, depth))
             nested = typed_field(path, meta, "dependencies", dict, entry_of)
             if nested:
-                _walk(nested, depth + 1)
+                _walk(nested, directory, depth + 1)
 
-    _walk(deps_map, 1)
-    record_unread_entries(path, len(deps_map), read)
-    return _finalize(deps, edges, name_case, prod_root_names, dev_root_names, include_dev)
+    _walk(dependencies, "", 1)
+    _record_unread(path, len(dependencies), read, unread)
+    return _graph_of_tree(path, tree, entries)
 
 
-# ---------------------------------------------------------------- pnpm
+# --- pnpm-lock.yaml ----------------------------------------------------------
+
+
+class _PnpmPackage(NamedTuple):
+    """One entry of a pnpm ``packages`` map."""
+
+    name: str
+    version: str
+    origin: str | None
 
 
 def parse_pnpm_lock(
@@ -510,8 +638,7 @@ def parse_pnpm_lock(
     A package that does not come from the registry (a git repository, a
     tarball URL, a directory or archive outside ``scan_root``) is a row with
     an origin, read from its ``resolution``; it is never looked up. One
-    that the scan reads, or linked from the workspace, is the project's own
-    code and gets no row.
+    that the scan reads is the project's own code and gets no row.
     """
     scan_root = scan_root or path.parent
     data = root_table(path, load_yaml(path))
@@ -523,106 +650,120 @@ def parse_pnpm_lock(
     ):
         return []
 
-    packages = typed_field(path, data, "packages", dict, '"packages"') or {}
+    # The packages by reference, and the entries that hold their edges: those of
+    # ``packages`` in version 6, and since version 9 those of ``snapshots``. Two
+    # entries that differ in their peers only (``react-dom@18.0.0(react@18.0.0)``)
+    # are one package with the edges of both: for license scanning we want
+    # every transitive that any variant reached. A snapshot that ``packages``
+    # does not hold is the package its key names.
+    known: dict[str, _PnpmPackage] = {}
+    described: list[tuple[str, dict[str, Any], str]] = []
+    entries = 0
+    unread: set[str] = set()
+    for section in ("packages", "snapshots"):
+        what = f'an entry of "{section}"'
+        for key, raw in (typed_field(path, data, section, dict, f'"{section}"') or {}).items():
+            entries += 1
+            # A package key always holds an ``@``, so YAML never reads a real
+            # one as anything but a string.
+            if not isinstance(key, str) or not isinstance(raw, dict):
+                record_unexpected_type(path, what)
+                continue
+            meta = cast("dict[str, Any]", raw)
+            reference = _pnpm_reference(key)
+            if reference not in known:
+                package = _pnpm_package(path, key, meta, what, scan_root)
+                if package is None:
+                    unread.add(_UNREAD_ENTRY)
+                    continue
+                known[reference] = package
+            described.append((reference, meta, what))
+    _record_unread(path, entries, len(known), unread)
 
-    deps: list[Dependency] = []
-    seen: set[tuple[str, str]] = set()
-    edges: dict[str, set[str]] = {}
-    name_case: dict[str, str] = {}
-    non_registry = 0
-    seen_off_registry: set[tuple[str, str, str]] = set()
-    for key, raw in packages.items():
-        # A package key always holds an ``@``, so YAML never reads a real one
-        # as anything but a string.
-        if not isinstance(key, str) or not isinstance(raw, dict):
-            record_unexpected_type(path, _PACKAGES_ENTRY)
+    def _referenced(installed: str, value: str) -> str:
+        """The reference of the package a dependency map gives for a name, or ``""``.
+
+        The value is the resolved version (``1.0.0``), and for a package that
+        is installed under another name its whole reference
+        (``real@1.0.0``), each with an optional ``(peer@version)`` suffix.
+        """
+        reference = _pnpm_reference(value)
+        return next((r for r in (f"{installed}@{reference}", reference) if r in known), "")
+
+    roots = prod_root_names | dev_root_names
+    for installed, value in _pnpm_direct_references(path, data):
+        reference = _referenced(installed, value)
+        if reference:
+            package = known[reference]
+            name = _reported_name(package.name, [installed], package.origin, roots)
+            known[reference] = package._replace(name=name)
+
+    graph = _LockGraph()
+
+    def _child(edge: _Edge, what: str) -> str:
+        """The package a dependency-map entry leads to."""
+        if not isinstance(edge.spec, str):
+            if edge.spec is not None:
+                # It cannot say which package it means.
+                record_unexpected_type(path, what)
+            return edge.installed
+        reference = _referenced(edge.installed, edge.spec)
+        if reference:
+            return known[reference].name
+        if edge.spec.startswith("link:"):
+            # A directory is not in the packages map: no entry says what it
+            # depends on.
+            origin = path_origin(edge.spec[len("link:") :], path.parent, scan_root)
+            if origin is not None:
+                graph.add(edge.installed, "", origin)
+                _record_undescribed_link(path)
+            return edge.installed
+        target = _pnpm_edge_target(edge.installed, edge.spec)
+        if target != edge.installed and edge.required:
+            record_unread_declaration(path, _UNLISTED_ALIAS)
+        return target
+
+    for reference, meta, what in described:
+        children = [_child(edge, what) for edge in _edges(path, meta, what)]
+        graph.add(*known[reference], children)
+    return graph.dependencies(prod_root_names, dev_root_names, include_dev)
+
+
+def _pnpm_direct_references(path: Path, data: dict[str, Any]) -> Iterator[tuple[str, str]]:
+    """The name and the resolved version of each dependency the project's manifests declare.
+
+    They are listed by importer (a workspace member), or at the top level in
+    the version 6 lockfile of a project without a workspace.
+    """
+    what = '"importers"'
+    importers = typed_field(path, data, "importers", dict, what) or {}
+    for importer in (data, *importers.values()):
+        if not isinstance(importer, dict):
+            record_unexpected_type(path, what)
             continue
-        meta = cast("dict[str, Any]", raw)
-        # pnpm-lock keys for non-registry deps embed the spec after the `@`:
-        # ``'pkg@file:../tmp/pkg-0.0.0.tgz'``, ``'pkg@link:../sibling'``,
-        # ``'pkg@workspace:^1'``, ``'pkg@git+ssh://...'``. These resolve to a
-        # local tarball / sibling / workspace pkg / git repo, NOT a registry
-        # version — there's no package on npmjs.org under that name+version.
-        # Such a package is a row of its own, with an origin, or no row at
-        # all when it is the project's own code.
-        off_registry = _pnpm_off_registry_package(path, key, meta, scan_root)
-        if off_registry is not None:
-            non_registry += 1
-            name, version, origin = off_registry
-            # Its edges stay in the graph either way: the registry packages
-            # it depends on are reached through it.
-            edges.setdefault(_key(name), set()).update(
-                _collect_npm_edge_children(path, meta, _PACKAGES_ENTRY, pnpm_references=True)
-            )
-            if origin is not None and (_key(name), version, origin) not in seen_off_registry:
-                seen_off_registry.add((_key(name), version, origin))
-                name_case.setdefault(_key(name), name)
-                deps.append(
-                    Dependency(
-                        name=name,
-                        version_constraint=f"=={version}" if version else "",
-                        ecosystem=Ecosystem.NPM,
-                        group=DependencyGroup.PROD,
-                        depth=1,
-                        origin=origin,
-                    )
-                )
-            continue
+        importer = cast("dict[str, Any]", importer)
+        for section in ("dependencies", "devDependencies", "optionalDependencies"):
+            for installed, entry in (
+                typed_field(path, importer, section, dict, what) or {}
+            ).items():
+                version = entry.get("version") if isinstance(entry, dict) else entry
+                if isinstance(installed, str) and isinstance(version, str):
+                    yield installed, version
 
-        name, version = _parse_pnpm_package_key(key)
-        if not name or not version:
-            continue
 
-        normalized = _key(name)
-        edges.setdefault(normalized, set()).update(
-            _collect_npm_edge_children(path, meta, _PACKAGES_ENTRY, pnpm_references=True)
-        )
-        name_case.setdefault(normalized, name)
+def _pnpm_reference(text: str) -> str:
+    """A packages-map key, or a reference to one, without what tells variants apart.
 
-        if (normalized, version) in seen:
-            continue
-        seen.add((normalized, version))
-
-        deps.append(
-            Dependency(
-                name=name,
-                version_constraint=f"=={version}",
-                ecosystem=Ecosystem.NPM,
-                group=DependencyGroup.PROD,
-                depth=1,
-            )
-        )
-    record_unread_entries(path, len(packages), len(seen) + non_registry)
-
-    # pnpm-lock v9 split dependency edges out of ``packages:`` into a separate
-    # ``snapshots:`` block. v6/v8 lockfiles don't have this block, so this loop
-    # is a no-op for them. Snapshot keys may carry a ``(peer@version)`` suffix
-    # that ``_PNPM_KEY_RE`` already strips. Union edges across peer-resolved
-    # variants of the same package: for license scanning we want every
-    # transitive that any variant reached.
-    snapshots_entry = 'an entry of "snapshots"'
-    snapshots = typed_field(path, data, "snapshots", dict, '"snapshots"') or {}
-    for snap_key, snap_raw in snapshots.items():
-        if not isinstance(snap_key, str) or not isinstance(snap_raw, dict):
-            record_unexpected_type(path, snapshots_entry)
-            continue
-        snap_name, _ = _parse_pnpm_package_key(snap_key)
-        if not snap_name:
-            continue
-        edges.setdefault(_key(snap_name), set()).update(
-            _collect_npm_edge_children(path, snap_raw, snapshots_entry, pnpm_references=True)
-        )
-
-    return _finalize(deps, edges, name_case, prod_root_names, dev_root_names, include_dev)
+    That is the leading slash of version 6 and the ``(peer@version)`` suffix.
+    """
+    return text.removeprefix("/").partition("(")[0]
 
 
 _PNPM_KEY_RE = re.compile(r"^/?(?P<name>(?:@[^/]+/)?[^/@]+)@(?P<version>[^()/]+)")
 
 # Spec prefixes pnpm embeds after the `@` for non-registry sources. Entries
 # matching these aren't fetchable from npmjs.org — the package is either a
-# local tarball, workspace sibling, git repo, or HTTP URL. The version
-# regex truncates these specs at the first ``/`` and emits a phantom-pinned
-# Dependency that breaks downstream resolution.
+# local tarball, workspace sibling, git repo, or HTTP URL.
 _PNPM_NON_REGISTRY_PREFIXES = (
     "file:",
     "link:",
@@ -638,68 +779,62 @@ _PNPM_NON_REGISTRY_PREFIXES = (
 
 def _pnpm_key_spec(key: str) -> tuple[str, str]:
     """Split a pnpm packages-map key into ``(name, spec)``; empty when it has no ``@``."""
-    # Strip leading slash (pnpm v6 prefix) and the name segment; what's left
-    # after the rightmost `@` (before any peer-qualifier paren) is the spec.
-    head = key[1:] if key.startswith("/") else key
+    head = _pnpm_reference(key)
     # Skip a leading scope (@scope/name) so the next `@` separates name@spec.
     scope_end = head.find("/") + 1 if head.startswith("@") else 0
     sep = head.find("@", scope_end)
     if sep < 0 or (head.startswith("@") and not scope_end):
         return "", ""
-    spec = head[sep + 1 :]
-    paren = spec.find("(")
-    if paren >= 0:
-        spec = spec[:paren]
-    return head[:sep], spec
+    return head[:sep], head[sep + 1 :]
 
 
-# Key specs that name the project's own code: a workspace member or a link.
-_PNPM_OWN_PREFIXES = ("link:", "workspace:")
+def _pnpm_package(
+    path: Path, key: str, meta: dict[str, Any], what: str, scan_root: Path
+) -> _PnpmPackage | None:
+    """Read which package an entry (``what``) is, ``None`` when it does not say.
 
-
-def _pnpm_off_registry_package(
-    path: Path, key: str, meta: dict[str, Any], scan_root: Path
-) -> tuple[str, str, str | None] | None:
-    """Read a pnpm ``packages`` entry that does not come from the registry.
-
-    Returns ``(name, version, origin)``, with a ``None`` origin for the
-    project's own code, or ``None`` when the entry is a registry package.
-
-    Such an entry is recognised by the spec its key embeds
-    (``pkg@git+https://…``, ``pkg@https://…/pkg.tgz``, ``pkg@file:../pkg``),
-    or, when the key holds no ``name@`` at all (``github.com/user/repo/<sha>``),
-    by a ``name`` field beside a ``resolution`` that names a repository or a
-    tarball. The origin comes from ``resolution`` (the repository and commit,
-    the tarball URL and integrity, the directory) and from the key's spec
-    when ``resolution`` holds none of those.
+    An entry that does not come from the registry is recognised by the spec
+    its key embeds (``pkg@git+https://…``, ``pkg@https://…/pkg.tgz``,
+    ``pkg@file:../pkg``), which holds a ``:`` where no version does, or, when
+    the key is a location instead (``github.com/user/repo/<sha>``,
+    ``git@host+user/repo/<sha>``, ``file:../pkg``), by a ``name`` field
+    beside a ``resolution`` that names a repository, a tarball, or a
+    directory. There is no package on npmjs.org under that name and version.
+    The origin comes from ``resolution`` (the repository and commit, the
+    tarball URL and integrity, the directory) and from the key's spec when
+    ``resolution`` holds none of those. It is ``None`` for the project's own
+    code.
     """
+    package, version = _parse_pnpm_package_key(key)
     name, spec = _pnpm_key_spec(key)
-    resolution = meta.get("resolution")
-    resolution = cast("dict[str, Any]", resolution) if isinstance(resolution, dict) else {}
-    repo, commit = resolution.get("repo"), resolution.get("commit")
-    tarball, directory = resolution.get("tarball"), resolution.get("directory")
-    if not spec.startswith(_PNPM_NON_REGISTRY_PREFIXES):
-        declared = meta.get("name")
-        located = isinstance(repo, str) or isinstance(tarball, str)
-        if name or not (isinstance(declared, str) and declared and located):
+    if version[:1].isdigit() and ":" not in package and ":" not in spec:
+        return _PnpmPackage(package, version, "")
+
+    resolution = typed_field(path, meta, "resolution", dict, what) or {}
+    repo, commit, tarball, integrity, directory = (
+        typed_field(path, resolution, field_name, str, what) or ""
+        for field_name in ("repo", "commit", "tarball", "integrity", "directory")
+    )
+    if ":" in name or ":" not in spec:
+        name = typed_field(path, meta, "name", str, what) or ""
+        if not name or not (repo or tarball or directory):
             return None
-        name = declared
-    version = meta.get("version")
-    version = version if isinstance(version, str) else ""
-    if spec.startswith(_PNPM_OWN_PREFIXES):
-        return name, version, None
-    if isinstance(repo, str) and repo:
-        return name, version, git_origin(repo, commit if isinstance(commit, str) else "")
-    if isinstance(directory, str) and directory:
-        return name, version, path_origin(directory, path.parent, scan_root)
-    if isinstance(tarball, str) and tarball.startswith("file:"):
-        return name, version, path_origin(tarball, path.parent, scan_root)
-    if isinstance(tarball, str) and tarball:
-        integrity = resolution.get("integrity")
-        return name, version, url_origin(tarball, integrity if isinstance(integrity, str) else "")
-    if spec.startswith("file:"):
-        return name, version, path_origin(spec, path.parent, scan_root)
-    return name, version, npm_spec_origin(spec) or url_origin(spec)
+    version = typed_field(path, meta, "version", str, what) or ""
+    spec_path = _locked_path(spec)
+    origin: str | None
+    if repo:
+        origin = git_origin(repo, commit)
+    elif directory:
+        origin = path_origin(directory, path.parent, scan_root)
+    elif tarball.startswith("file:"):
+        origin = path_origin(tarball, path.parent, scan_root)
+    elif tarball:
+        origin = url_origin(tarball, integrity)
+    elif spec_path is not None:
+        origin = path_origin(spec_path, path.parent, scan_root)
+    else:
+        origin = npm_spec_origin(spec) or url_origin(spec) or UNRECORDED
+    return _PnpmPackage(name, version, origin)
 
 
 def _parse_pnpm_package_key(key: str) -> tuple[str, str]:
@@ -721,56 +856,114 @@ def _parse_pnpm_package_key(key: str) -> tuple[str, str]:
 _PNPM_PLAIN_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 
 
-def _pnpm_edge_target(child_name: str, value: object) -> str:
-    """Return the package a pnpm dependency-map entry points at.
+def _pnpm_edge_target(child_name: str, value: str) -> str:
+    """Return the package a dependency-map entry names when no ``packages`` entry is its target.
 
-    The value is normally the resolved version (``1.0.0``, possibly with a
-    ``(peer@version)`` suffix) and the entry points at its key. For an npm
-    alias the key is the alias, which has no ``packages`` entry of its own,
-    and the value references the real package: ``real@1.0.0`` (v9),
-    ``/real@1.0.0`` (v6), ``@scope/real@2.0.0``, each optionally peer-suffixed.
-    The edge must then point at the real package or it is dropped as an
-    orphan.
-
-    Anything that is not such a reference keeps pointing at the key: plain
-    versions, ``link:`` / ``file:`` / ``workspace:`` specs, and URLs.
+    For a package installed under another name the value is a reference that
+    states the real one: ``real@1.0.0`` (v9), ``/real@1.0.0`` (v6),
+    ``@scope/real@2.0.0``, ``real@https://…``, each optionally
+    peer-suffixed. Anything else keeps pointing at the key: plain versions,
+    ``link:`` / ``file:`` / ``workspace:`` specs, and URLs.
     """
-    if (
-        not isinstance(value, str)
-        or value.startswith(_PNPM_NON_REGISTRY_PREFIXES)
-        or _PNPM_PLAIN_VERSION_RE.match(value)
-    ):
+    if value.startswith(_PNPM_NON_REGISTRY_PREFIXES) or _PNPM_PLAIN_VERSION_RE.match(value):
         return child_name
     name, version = _parse_pnpm_package_key(value.split("(", 1)[0])
-    if name and version[:1].isdigit():
+    if name and (version[:1].isdigit() or version.startswith(_PNPM_NON_REGISTRY_PREFIXES)):
         return name
     return child_name
 
 
-# ---------------------------------------------------------------- yarn
+# --- yarn.lock ---------------------------------------------------------------
 
 
-_YARN_VERSION_RE = re.compile(r'^\s+version\s+"([^"]+)"')
-_YARN_RESOLVED_RE = re.compile(r'^  resolved\s+"?(?P<resolved>[^"\s]+)"?\s*$')
-_YARN_INTEGRITY_RE = re.compile(r"^  integrity\s+(?P<integrity>\S+)\s*$")
 # The commit a Berry resolution pins a repository to: ``…#commit=<sha>``.
 _BERRY_COMMIT_RE = re.compile(r"(?:^|&)commit=(?P<commit>[^&]+)")
-_YARN_DEP_RE = re.compile(r'^\s{4}"?([^"\s]+)"?\s+"[^"]*"\s*$')
+# The version Berry writes for a package that it links instead of installing.
+_BERRY_LINKED_VERSION = "0.0.0-use.local"
+# How many patches of a patched package are looked through for the package.
+_BERRY_MAX_PATCHES = 10
 # The comment a v1 lockfile opens with: ``# yarn lockfile v1``.
 _YARN_CLASSIC_HEADER_RE = re.compile(r"^# yarn lockfile v(\S+)", re.MULTILINE)
+# One descriptor of a v1 entry header, quoted or bare.
+_YARN_DESCRIPTOR_RE = re.compile(r'"([^"]*)"|([^",]+)')
+# A ``key value`` line of a v1 entry. Yarn quotes a string that starts with
+# anything but a letter or that holds a character of its own syntax, and
+# writes any other one bare: ``ms "^2.1.1"``, ``ms latest``, ``ms user/repo``.
+_YARN_PROPERTY_RE = re.compile(r'("[^"]*"|[^\s"]+)\s+("[^"]*"|[^\s"]+)')
+# Optional dependencies are installed too (platform-specific builds are usually
+# declared this way), so both blocks of a v1 entry are edges.
+_YARN_EDGE_BLOCKS = ("dependencies", "optionalDependencies")
 
 
-def _yarn_descriptor_spec(descriptor: str) -> str:
-    """The spec of a ``name@spec`` descriptor, ``@scope/name@spec`` included."""
-    unscoped = descriptor[1:] if descriptor.startswith("@") else descriptor
-    return unscoped.partition("@")[2]
+def _split_descriptor(descriptor: str) -> tuple[str, str]:
+    """Split ``name@spec``, ``@scope/name@spec`` included; the spec is empty without one."""
+    sep = descriptor.find("@", 1)
+    return (descriptor, "") if sep < 0 else (descriptor[:sep], descriptor[sep + 1 :])
+
+
+class _YarnEntry(NamedTuple):
+    """One entry of a ``yarn.lock``: a package and the descriptors that resolve to it."""
+
+    descriptors: list[str]
+    name: str
+    version: str
+    origin: str | None
+    edges: list[_Edge]
+
+
+def _graph_of_descriptors(path: Path, entries: list[_YarnEntry], roots: set[str]) -> _LockGraph:
+    """The graph of a ``yarn.lock``, whose edges name the descriptor they resolve to.
+
+    ``resolutions`` in the root manifest redirect a dependency without a
+    trace in the dependent's entry, which goes on naming the descriptor it
+    declares. They leave an entry that no dependent names. Unless a manifest
+    declares its package, it is taken for that of every dependent that asks
+    for the name. A descriptor the lockfile does not hold leads to what is
+    installed under its name, unless it is an alias: that says which package
+    it means.
+    """
+    by_descriptor: dict[str, str] = {}
+    by_name: dict[str, set[str]] = {}
+    unclaimed: dict[str, set[str]] = {}
+    named = {
+        descriptor
+        for entry in entries
+        for edge in entry.edges
+        for descriptor in (f"{edge.installed}@{edge.spec}", f"{edge.installed}@npm:{edge.spec}")
+    }
+    for entry in entries:
+        claimed = _key(entry.name) in roots or not named.isdisjoint(entry.descriptors)
+        for descriptor in entry.descriptors:
+            installed = _split_descriptor(descriptor)[0]
+            by_descriptor.setdefault(descriptor, entry.name)
+            by_name.setdefault(installed, set()).add(entry.name)
+            if not claimed:
+                unclaimed.setdefault(installed, set()).add(entry.name)
+
+    graph = _LockGraph()
+    for entry in entries:
+        children: set[str] = set()
+        for edge in entry.edges:
+            # Berry writes the protocol in the descriptor, and since version 8
+            # in the dependency too.
+            exact = by_descriptor.get(f"{edge.installed}@{edge.spec}") or by_descriptor.get(
+                f"{edge.installed}@npm:{edge.spec}"
+            )
+            targets = unclaimed.get(edge.installed, set())
+            if exact:
+                targets = targets | {exact}
+            elif not targets and _alias_target(edge) is None:
+                targets = by_name.get(edge.installed, set())
+            children |= targets or {_unlisted_target(path, edge)}
+        graph.add(entry.name, entry.version, entry.origin, children)
+    return graph
 
 
 def _yarn_spec_origin(spec: str, lock_dir: Path, scan_root: Path) -> str | None:
     """Origin the spec of a Yarn Classic descriptor declares.
 
-    Empty for a registry spec (a range, a tag, an ``npm:`` alias); ``None``
-    for a path that the scan reads.
+    Empty for a registry spec (a range, a tag); ``None`` for a path that the
+    scan reads.
     """
     spec_path = path_spec(spec)
     if spec_path is not None:
@@ -783,19 +976,20 @@ def _berry_origin(spec: str, checksum: str, lock_dir: Path, scan_root: Path) -> 
 
     ``npm:``, and a spec with no protocol, is a registry release. ``patch:``
     is a locally patched package and resolves like the package it patches.
-    ``file:`` / ``portal:`` / ``link:`` are a path, ``None`` when inside
-    ``scan_root``. A resolution with a ``#commit=`` is a repository at that
-    commit, and so is a git URL without one. Any other
-    spec is a direct URL, with ``checksum`` as its hash, or a protocol this
-    parser does not know; both are origins as written.
+    ``workspace:`` / ``file:`` / ``portal:`` / ``link:`` are a path, ``None``
+    when the scan reads it. A resolution with a ``#commit=`` is a repository
+    at that commit, and so is a git URL without one. Any other spec is a
+    direct URL, with ``checksum`` as its hash, or a protocol this parser does
+    not know; both are origins as written.
     """
+    for _ in range(_BERRY_MAX_PATCHES):
+        if spec.startswith("patch:"):
+            patched = unquote(spec[len("patch:") :].partition("#")[0])
+            spec = _split_descriptor(patched)[1]
     if spec.startswith("npm:") or not spec:
         return ""
-    if spec.startswith("patch:"):
-        patched = unquote(spec[len("patch:") :].partition("#")[0])
-        return _berry_origin(_yarn_descriptor_spec(patched), checksum, lock_dir, scan_root)
     location, _, fragment = spec.partition("#")
-    spec_path = path_spec(location.partition("::")[0])
+    spec_path = _locked_path(location.partition("::")[0])
     if spec_path is not None:
         return path_origin(spec_path, lock_dir, scan_root)
     if ":" not in location:
@@ -833,294 +1027,174 @@ def parse_yarn_lock(
     # first non-comment line is always ``__metadata:`` — anything else
     # means v1 (where the first non-comment line is a dep descriptor like
     # ``"@types/node@^18.0.0":``).
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("__metadata"):
-            return _parse_yarn_berry(
-                text, path, prod_root_names, dev_root_names, include_dev, scan_root
-            )
-        break
-    header = _YARN_CLASSIC_HEADER_RE.search(text)
-    check_lockfile_version(path, header and header.group(1), _YARN_CLASSIC_VERSIONS)
-    return _parse_yarn_v1(text, path, prod_root_names, dev_root_names, include_dev, scan_root)
+    first = next(
+        (line for line in map(str.strip, text.splitlines()) if line and not line.startswith("#")),
+        "",
+    )
+    roots = prod_root_names | dev_root_names
+    if first.startswith("__metadata"):
+        entries = _read_yarn_berry(text, path, roots, scan_root)
+    else:
+        header = _YARN_CLASSIC_HEADER_RE.search(text)
+        check_lockfile_version(path, header and header.group(1), _YARN_CLASSIC_VERSIONS)
+        entries = _read_yarn_v1(text, path, roots, scan_root)
+    graph = _graph_of_descriptors(path, entries, roots)
+    return graph.dependencies(prod_root_names, dev_root_names, include_dev)
 
 
-def _parse_yarn_berry(
-    text: str,
-    path: Path,
-    prod_root_names: set[str],
-    dev_root_names: set[str],
-    include_dev: bool,
-    scan_root: Path,
-) -> list[Dependency]:
+def _read_yarn_berry(text: str, path: Path, roots: set[str], scan_root: Path) -> list[_YarnEntry]:
+    """Read the entries of a Berry lockfile, which is YAML.
+
+    A key lists the descriptors that resolve to the entry
+    (``"react@npm:^18, react@npm:18.2.0"``), and ``resolution`` the package
+    itself (``react@npm:18.2.0``). Only the second says what an entry is: an
+    alias (``"nick@npm:real@^1"``) resolves to ``real@npm:1.0.0``, and a
+    range that a workspace member satisfies to that member.
+    """
     try:
         data = root_table(path, yaml.safe_load(text))
-    except (yaml.YAMLError, RecursionError):
+    except YAML_CONTENT_ERRORS:
         record_parse_failure(path, "YAML")
         return []
     if data is None:
         return []
     metadata = typed_field(path, data, "__metadata", dict, "__metadata") or {}
     check_lockfile_version(path, metadata.get("version"), _YARN_BERRY_VERSIONS)
-    entry = "a package entry"
-
-    # First pass: collect alias→canonical mappings from any aliased descriptor.
-    alias_to_canonical: dict[str, str] = {}
-    for key in data:
-        if key == "__metadata" or not isinstance(key, str):
-            continue
-        for descriptor in key.split(","):
-            descriptor = descriptor.strip()
-            alias = _yarn_alias_descriptor_name(descriptor)
-            target = _yarn_alias_target(descriptor)
-            if alias and target:
-                alias_to_canonical[_key(alias)] = target
-
-    def _resolve_alias(child: str) -> str:
-        return _key(alias_to_canonical.get(_key(child), child))
-
-    deps: list[Dependency] = []
-    seen: set[tuple[str, str, str]] = set()
-    edges: dict[str, set[str]] = {}
-    name_case: dict[str, str] = {}
-    workspaces = 0
+    what = "a package entry"
+    entries: list[_YarnEntry] = []
+    read = 0
+    unread: set[str] = set()
     for key, raw in data.items():
         if key == "__metadata":
             continue
         # A descriptor key always holds an ``@``, so YAML never reads a real
         # one as anything but a string.
         if not isinstance(key, str) or not isinstance(raw, dict):
-            record_unexpected_type(path, entry)
+            record_unexpected_type(path, what)
             continue
         meta = cast("dict[str, Any]", raw)
-        version = typed_field(path, meta, "version", str, entry)
-        if version is None:
+        descriptors = [d for d in map(str.strip, key.split(",")) if d]
+        resolution = typed_field(path, meta, "resolution", str, what)
+        if resolution:
+            name, spec = _split_descriptor(resolution)
+        elif descriptors:
+            name, spec = _split_descriptor(descriptors[0])
+            alias = unpack_alias(spec)
+            if alias and alias[1]:
+                name, spec = alias
+        else:
+            unread.add(_UNREAD_ENTRY)
             continue
-        # Berry keys: "react@npm:^18, react@npm:18.2.0"
-        first = key.split(",")[0].strip()
-        name = _yarn_name_from_descriptor(first)
-        if not name:
-            continue
-        normalized = _key(name)
-
-        deps_field = typed_field(path, meta, "dependencies", dict, entry) or {}
-        children = [_resolve_alias(child) for child in deps_field if isinstance(child, str)]
-        edges.setdefault(normalized, set()).update(children)
-        name_case.setdefault(normalized, name)
-
-        # ``name@workspace:path`` is one of the project's own packages, not a
-        # registry package: its edges stay in the graph, but it is no row.
-        # So is a package resolved from a path that the scan reads.
-        resolution = typed_field(path, meta, "resolution", str, entry) or first
-        checksum = typed_field(path, meta, "checksum", str, entry) or ""
-        origin = (
-            None
-            if "@workspace:" in first
-            else _berry_origin(_yarn_descriptor_spec(resolution), checksum, path.parent, scan_root)
-        )
-        if origin is None:
-            workspaces += 1
-            continue
-        if (normalized, version, origin) in seen:
-            continue
-        seen.add((normalized, version, origin))
-        deps.append(
-            Dependency(
-                name=name,
-                version_constraint=f"=={version}",
-                ecosystem=Ecosystem.NPM,
-                group=DependencyGroup.PROD,
-                depth=1,
-                origin=origin,
-            )
-        )
-    record_unread_entries(path, len(data) - ("__metadata" in data), len(deps) + workspaces)
-    return _finalize(deps, edges, name_case, prod_root_names, dev_root_names, include_dev)
+        checksum = typed_field(path, meta, "checksum", str, what) or ""
+        origin = _berry_origin(spec, checksum, path.parent, scan_root)
+        version = typed_field(path, meta, "version", str, what) or ""
+        if version == _BERRY_LINKED_VERSION:
+            version = ""
+        if version or origin != "":
+            read += 1
+        elif isinstance(meta.get("version") or "", str):
+            unread.add(_UNREAD_ENTRY)
+        installed = [_split_descriptor(descriptor)[0] for descriptor in descriptors]
+        edges: list[_Edge] = []
+        for child, value in (typed_field(path, meta, "dependencies", dict, what) or {}).items():
+            # ``npm:`` is also the protocol of a plain range and of a tag
+            # here. An alias has a range of its own.
+            if isinstance(value, str) and "@" not in value[len("npm:@") :]:
+                value = value.removeprefix("npm:")
+            edges.append(_Edge(child, value, True))
+        name = _reported_name(name, installed, origin, roots)
+        edges = _named_edges(path, edges, what)
+        entries.append(_YarnEntry(descriptors, name, version, origin, edges))
+    _record_unread(path, len(data) - ("__metadata" in data), read, unread)
+    return entries
 
 
-def _parse_yarn_v1(
-    text: str,
-    path: Path,
-    prod_root_names: set[str],
-    dev_root_names: set[str],
-    include_dev: bool,
-    scan_root: Path,
-) -> list[Dependency]:
-    """Parse the legacy yarn v1 format (custom, not YAML).
+def _read_yarn_v1(text: str, path: Path, roots: set[str], scan_root: Path) -> list[_YarnEntry]:
+    """Read the entries of a yarn v1 lockfile (custom format, not YAML).
 
     Where an entry comes from is read from its ``resolved`` line, and from
     the spec in its header (``name@github:user/repo``, ``name@file:../dir``)
     when ``resolved`` does not say.
     """
-    # First pass: scan entry headers for alias→canonical mappings.
-    alias_to_canonical: dict[str, str] = {}
-    for line in text.splitlines():
-        if not line or line.startswith("#") or line.startswith(" "):
-            continue
-        stripped = line.rstrip(":")
-        for descriptor in stripped.split(","):
-            descriptor = descriptor.strip().strip('"')
-            alias = _yarn_alias_descriptor_name(descriptor)
-            target = _yarn_alias_target(descriptor)
-            if alias and target:
-                alias_to_canonical[_key(alias)] = target
-
-    def _resolve_alias(child: str) -> str:
-        return _key(alias_to_canonical.get(_key(child), child))
-
-    deps: list[Dependency] = []
-    seen: set[tuple[str, str, str]] = set()
-    edges: dict[str, set[str]] = {}
-    name_case: dict[str, str] = {}
-    current_name: str | None = None
-    current_version: str | None = None
-    current_spec = ""
-    current_resolved = ""
-    current_integrity = ""
-    in_deps_block = False
-    pending_deps: list[str] = []
-    entries = 0
+    blocks, unread = _split_yarn_v1(text)
+    entries: list[_YarnEntry] = []
     read = 0
-
-    def flush_entry() -> None:
-        nonlocal read
-        if current_name is None or current_version is None:
-            return
-        read += 1
-        normalized = _key(current_name)
-        edges.setdefault(normalized, set()).update(pending_deps)
-        name_case.setdefault(normalized, current_name)
-        origin = npm_resolved_origin(current_resolved, current_integrity, path.parent, scan_root)
-        if origin == "":
-            origin = _yarn_spec_origin(current_spec, path.parent, scan_root)
-        # The project's own code stays in the graph and is not a row.
-        if origin is None or (normalized, current_version, origin) in seen:
-            return
-        seen.add((normalized, current_version, origin))
-        deps.append(
-            Dependency(
-                name=current_name,
-                version_constraint=f"=={current_version}",
-                ecosystem=Ecosystem.NPM,
-                group=DependencyGroup.PROD,
-                depth=1,
-                origin=origin,
-            )
+    for descriptors, fields, edges in blocks:
+        if not descriptors:
+            unread.add(_UNREAD_ENTRY)
+            continue
+        name, spec = _split_descriptor(descriptors[0])
+        name, spec = unpack_alias(spec) or (name, spec)
+        origin = npm_resolved_origin(
+            fields.get("resolved", ""), fields.get("integrity", ""), path.parent, scan_root
         )
-
-    for line in text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        if not line.startswith(" "):
-            flush_entry()
-            entries += 1
-            stripped = line.rstrip(":")
-            first = stripped.split(",")[0].strip().strip('"')
-            current_name = _yarn_name_from_descriptor(first)
-            current_spec = _yarn_descriptor_spec(first)
-            current_version = None
-            current_resolved = current_integrity = ""
-            in_deps_block = False
-            pending_deps = []
-            continue
-        if current_name is None:
-            continue
-        if line.startswith("  version"):
-            m = _YARN_VERSION_RE.match(line)
-            if m:
-                current_version = m.group(1)
-            in_deps_block = False
-            continue
-        located = _YARN_RESOLVED_RE.match(line) or _YARN_INTEGRITY_RE.match(line)
-        if located:
-            current_resolved = located.groupdict().get("resolved", current_resolved)
-            current_integrity = located.groupdict().get("integrity", current_integrity)
-            in_deps_block = False
-            continue
-        # Optional dependencies are installed too (platform-specific builds
-        # are usually declared this way), so both blocks are edges.
-        if line.startswith(("  dependencies:", "  optionalDependencies:")):
-            in_deps_block = True
-            continue
-        if in_deps_block:
-            m = _YARN_DEP_RE.match(line)
-            if m:
-                pending_deps.append(_resolve_alias(m.group(1)))
-            else:
-                in_deps_block = False
-    flush_entry()
+        if origin == "":
+            origin = _yarn_spec_origin(spec, path.parent, scan_root)
+        version = fields.get("version", "")
+        if origin == "" and not version[:1].isdigit():
+            unread.add(_UNREAD_ENTRY)
+            version = ""
+        else:
+            read += 1
+        if origin:
+            # A repository's package can have another name than the one it is
+            # declared by. (For an npm alias the field can hold the alias.)
+            name = fields.get("name") or name
+        installed = [_split_descriptor(descriptor)[0] for descriptor in descriptors]
+        name = _reported_name(name, installed, origin, roots)
+        entries.append(_YarnEntry(descriptors, name, version, origin, edges))
     # Every line that starts in the first column is an entry header; one
     # that is not followed by a version line was not read as a package.
-    record_unread_entries(path, entries, read)
-    return _finalize(deps, edges, name_case, prod_root_names, dev_root_names, include_dev)
+    _record_unread(path, len(blocks), read, unread)
+    return entries
 
 
-def _yarn_name_from_descriptor(descriptor: str) -> str:
-    """Extract the package name from a Yarn descriptor.
+# An entry of a v1 lockfile: its descriptors, its fields, and its edges.
+_YarnBlock = tuple[list[str], dict[str, str], list[_Edge]]
 
-    Handles `react@^18.0`, `@types/node@npm:18.0`, etc. For npm package
-    aliases (`alias@npm:target@spec`), returns the canonical target name —
-    the alias is the consumer's local naming choice and has no registry
-    entry; the license belongs to the underlying package.
+
+def _split_yarn_v1(text: str) -> tuple[list[_YarnBlock], set[str]]:
+    """Split a yarn v1 lockfile into its entries, and name what could not be read.
+
+    A header starts in the first column. The fields of the entry are indented
+    by two spaces, and the lines of a block among them (``dependencies:``)
+    further. A line that is none of what Yarn writes is skipped, and the
+    lines after it are read all the same.
     """
-    target = _yarn_alias_target(descriptor)
-    if target is not None:
-        return target
-    if descriptor.startswith("@"):
-        # Scoped: @scope/name@spec
-        head, _, _ = descriptor[1:].partition("@")
-        return "@" + head
-    # Unscoped: name@spec
-    return descriptor.split("@", 1)[0]
+    blocks: list[_YarnBlock] = []
+    unread: set[str] = set()
+    block = ""
+    for line in text.splitlines():
+        content = line.strip()
+        if not content or content.startswith("#"):
+            continue
+        if not line[0].isspace():
+            header = _YARN_DESCRIPTOR_RE.finditer(content.removesuffix(":"))
+            descriptors = [(m.group(1) or m.group(2) or "").strip() for m in header]
+            blocks.append(([d for d in descriptors if d], {}, []))
+            block = ""
+            continue
+        is_field = len(line) - len(line.lstrip()) <= 2
+        if is_field and content.endswith(":"):
+            block = content[:-1]
+            continue
+        if is_field:
+            block = ""
+        elif block and block not in _YARN_EDGE_BLOCKS:
+            continue
+        pair = _YARN_PROPERTY_RE.fullmatch(content)
+        if pair is None or not blocks or not (is_field or block):
+            unread.add(_UNREAD_LINE)
+            continue
+        key, value = (token.strip('"') for token in pair.groups())
+        if is_field:
+            blocks[-1][1][key] = value
+        else:
+            blocks[-1][2].append(_Edge(key, value, block == "dependencies"))
+    return blocks, unread
 
 
-def _yarn_alias_descriptor_name(descriptor: str) -> str:
-    """For alias descriptors (`alias@npm:target@spec`), return the alias name.
-
-    Used to seed the alias→canonical map from a yarn lockfile so child
-    references to the alias name elsewhere in the lockfile resolve to the
-    canonical package node.
-    """
-    target = _yarn_alias_target(descriptor)
-    if target is None:
-        return ""
-    if descriptor.startswith("@"):
-        head, _, _ = descriptor[1:].partition("@")
-        return "@" + head
-    return descriptor.split("@", 1)[0]
-
-
-def _yarn_alias_target(descriptor: str) -> str | None:
-    """If ``descriptor`` is an npm alias form, return the target name; else None.
-
-    Distinguishes the alias form (``alias@npm:target@spec``) from Berry's
-    plain version-resolution form (``name@npm:^1.2.3``). The marker ``@npm:``
-    appears in both — only the alias form has an additional ``@`` separating
-    a target name from a version spec in the post-marker portion.
-    """
-    marker = "@npm:"
-    idx = descriptor.find(marker, 1)  # start at 1 to skip leading "@" of scoped names
-    if idx < 0:
-        return None
-    rest = descriptor[idx + len(marker) :]
-    if rest.startswith("@"):
-        # Scoped target: "@scope/name@spec". Must have an inner '@' after the
-        # scope/name to qualify as alias (vs. e.g. bare "@scope/name").
-        body = rest[1:]
-        if "@" not in body:
-            return None
-        return "@" + body.split("@", 1)[0]
-    # Unscoped target: "name@spec". Without an inner '@' the post-marker
-    # portion is just a version spec (e.g. "18.2.0" or "^18 || ^17"),
-    # which means this is plain Berry resolution, not an alias.
-    if "@" not in rest:
-        return None
-    return rest.split("@", 1)[0]
-
-
-# ---------------------------------------------------------------- bun
+# --- bun.lock ----------------------------------------------------------------
 
 
 # Bun's text lockfile (replaced the binary ``bun.lockb`` in late 2024) is JSONC:
@@ -1148,20 +1222,24 @@ def parse_bun_lock(
           "workspaces": { "": { "name": "...", "dependencies": {...}, ... } },
           "packages": {
             "<name>": ["<name>@<version>", "", { "dependencies": {...} }, "sha512-..."],
+            "<dependent>/<name>": ["<name>@<other version>", "", {...}, "sha512-..."],
             ...
           },
         }
 
-    Each ``packages`` entry is a tuple where index 0 is the resolved
-    ``name@version`` string and index 2 is a metadata dict carrying
-    ``dependencies`` / ``peerDependencies`` / ``optionalDependencies``
-    (whose values are version constraints). The dict at index 2 is what
-    drives the edge graph for reachability attribution.
+    A key is an install path without its ``node_modules``. Each ``packages``
+    entry is a tuple where index 0 is the resolved ``name@version`` string,
+    with the package's own name whatever name the key ends in, and index 2 is
+    a metadata dict carrying ``dependencies`` / ``peerDependencies`` /
+    ``optionalDependencies`` (whose values are version constraints). The dict
+    at index 2 is what drives the edge graph for reachability attribution.
 
     For a package that is not a registry release, what follows ``name@`` is
     the spec it was installed from (``github:user/repo#<commit>``, a git or
     tarball URL, ``file:../dir``): that entry is a row with an origin and no
-    version, or no row when the scan reads the path.
+    version, or no row when the scan reads the path. The entry of a
+    workspace member (``workspace:<path>``) has no metadata dict: its edges
+    are under that path in ``workspaces``.
     """
     scan_root = scan_root or path.parent
     raw_text = decode_text(path)
@@ -1170,7 +1248,7 @@ def parse_bun_lock(
     cleaned = _BUN_TRAILING_COMMA_RE.sub(r"\1", raw_text)
     try:
         data = root_table(path, json.loads(cleaned))
-    except (json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):  # JSONDecodeError is a ValueError subclass
         record_parse_failure(path, "JSON")
         return []
     if data is None:
@@ -1178,87 +1256,60 @@ def parse_bun_lock(
     check_lockfile_version(path, data.get("lockfileVersion"), _BUN_LOCK_VERSIONS)
 
     packages = typed_field(path, data, "packages", dict, '"packages"') or {}
-
-    deps: list[Dependency] = []
-    seen: set[tuple[str, str, str]] = set()
-    edges: dict[str, set[str]] = {}
-    name_case: dict[str, str] = {}
-    workspaces = 0
+    workspaces = typed_field(path, data, "workspaces", dict, '"workspaces"') or {}
+    roots = prod_root_names | dev_root_names
+    tree = _InstallTree()
+    entries: list[_Installed] = []
+    read = 0
+    unread: set[str] = set()
     for key, raw in packages.items():
         # First element is the resolved "name@version" id; second is URL or
         # empty; third is the meta dict; fourth is the integrity hash. An
         # entry that is not a registry release has no URL element, so its
-        # meta dict comes second. Only the id must be a string; the meta
-        # dict is read wherever it is.
+        # meta dict comes second. The meta dict is read wherever it is; only
+        # the entry of a workspace member has none.
         if not isinstance(raw, list) or not raw or not isinstance(raw[0], str):
             record_unexpected_type(path, _PACKAGES_ENTRY)
             continue
-        meta = next((item for item in raw[1:] if isinstance(item, dict)), {})
-
-        name, version = _parse_bun_resolved_id(raw[0], fallback_key=key)
+        meta = next((item for item in raw[1:] if isinstance(item, dict)), None)
+        name, version = _split_descriptor(raw[0])
         if not name or not version:
+            unread.add(_UNREAD_ENTRY)
             continue
+        read += 1
 
-        normalized = _key(name)
-        edges.setdefault(normalized, set()).update(
-            _collect_npm_edge_children(path, meta, _PACKAGES_ENTRY)
-        )
-        name_case.setdefault(normalized, name)
-
-        # ``name@workspace:path`` is one of the project's own packages, not a
-        # registry package: its edges stay in the graph, but it is no row.
-        # So is a package installed from a path that the scan reads.
-        origin: str | None
-        spec_path = path_spec(version)
         if version.startswith("workspace:"):
-            origin = None
-        elif spec_path is not None:
+            member = version[len("workspace:") :]
+            meta = typed_field(path, workspaces, member, dict, '"workspaces"') or meta or {}
+        elif meta is None:
+            record_unexpected_type(path, _PACKAGES_ENTRY)
+        origin: str | None
+        spec_path = _locked_path(version)
+        if spec_path is not None:
             origin, version = path_origin(spec_path, path.parent, scan_root), ""
         elif npm_spec_origin(version):
             origin, version = npm_spec_origin(version), ""
         else:
             origin = ""
-        if origin is None:
-            workspaces += 1
-            continue
-        if (normalized, version, origin) in seen:
-            continue
-        seen.add((normalized, version, origin))
+        above, installed = _split_bun_key(key)
+        name = _reported_name(name, [installed], origin, roots)
+        tree.install(key, above, installed, name)
+        edges = _edges(path, meta or {}, _PACKAGES_ENTRY)
+        entries.append(_Installed(key, name, version, origin, edges, 1))
 
-        deps.append(
-            Dependency(
-                name=name,
-                version_constraint=f"=={version}" if version else "",
-                ecosystem=Ecosystem.NPM,
-                group=DependencyGroup.PROD,  # overwritten by reachability in _finalize
-                depth=1,
-                origin=origin,
-            )
-        )
-
-    record_unread_entries(path, len(packages), len(deps) + workspaces)
-    return _finalize(deps, edges, name_case, prod_root_names, dev_root_names, include_dev)
+    _record_unread(path, len(packages), read, unread)
+    graph = _graph_of_tree(path, tree, entries)
+    return graph.dependencies(prod_root_names, dev_root_names, include_dev)
 
 
-def _parse_bun_resolved_id(resolved_id: str, *, fallback_key: str) -> tuple[str, str]:
-    """Parse Bun's ``"name@version"`` resolved id into (name, version).
+def _split_bun_key(key: str) -> tuple[str, str]:
+    """Split a packages-map key into the key of the dependent it is under and its own name.
 
-    For scoped names (``@scope/name@1.2.3``) the split must occur at the
-    second ``@``, not the first; an ``@`` further along belongs to what
-    follows the name (``@scope/name@git+ssh://git@host/…``). Falls back to
-    the packages-map key when the resolved id is empty or malformed.
+    ``@scope/parent/child`` is ``child`` under ``@scope/parent``, and
+    ``parent/@scope/child`` is ``@scope/child`` under ``parent``.
     """
-    text = resolved_id or fallback_key
-    if not text:
-        return "", ""
-    # Scoped: @scope/name@version → split at the @ that follows the name.
-    if text.startswith("@"):
-        name_end = text.find("@", 1)
-        if name_end < 0:
-            return text, ""
-        return text[:name_end], text[name_end + 1 :]
-    # Unscoped: name@version → split at the only @.
-    name, sep, version = text.partition("@")
-    if not sep:
-        return name, ""
-    return name, version
+    above, _, name = key.rpartition("/")
+    scope = above.rpartition("/")[2]
+    if scope.startswith("@"):
+        return above[: -len(scope)].rstrip("/"), f"{scope}/{name}"
+    return above, name

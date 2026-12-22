@@ -696,6 +696,18 @@ class TestPackageLock:
         assert rows == _ROWS_A_B_D
         assert _gaps(diags) == {(lock, _reason('an entry of "packages"'))}
 
+    def test_link_of_the_wrong_type_is_a_gap(self, tmp_path: Path):
+        packages = {
+            "": {"name": "app"},
+            "node_modules/a": {"version": "1.0.0", "dependencies": {"b": "^1.0.0"}},
+            "node_modules/b": {"version": "1.0.0"},
+            "node_modules/d": {"version": "1.0.0", "link": "false"},
+        }
+        lock = _npm_project(tmp_path, "package-lock.json", self._v3(packages))
+        rows, diags = _resolve(tmp_path)
+        assert rows == _ROWS_A_B_D
+        assert _gaps(diags) == {(lock, _reason('an entry of "packages"'))}
+
     def test_entries_without_a_version_are_not_a_gap(self, tmp_path: Path):
         # A workspace link carries no version; an absent field is not one of
         # the wrong type.
@@ -790,6 +802,19 @@ class TestPnpmLock:
             pytest.param("  x@1.0.0: text\n", 'an entry of "packages"', id="package-string"),
             pytest.param("  7: {}\n", 'an entry of "packages"', id="package-key-number"),
             pytest.param("  true: {}\n", 'an entry of "packages"', id="package-key-boolean"),
+            pytest.param(
+                "  x@file:../x: {resolution: text}\n",
+                'an entry of "packages"',
+                id="resolution-string",
+            ),
+            pytest.param(
+                "  x@file:../x: {resolution: {directory: [x]}}\n",
+                'an entry of "packages"',
+                id="resolution-directory-list",
+            ),
+            pytest.param(
+                "  x@file:../x: {version: 1.5}\n", 'an entry of "packages"', id="version-number"
+            ),
         ],
     )
     def test_package_entry_of_the_wrong_type_is_a_gap_and_the_others_are_rows(
@@ -811,6 +836,9 @@ class TestPnpmLock:
             "  x@1.0.0:\n    transitivePeerDependencies: b\n",
             "  x@1.0.0:\n    dependencies:\n      b: [1.0.0]\n",
             "  x@1.0.0:\n    dependencies:\n      b: 1.0\n",
+            # YAML reads these names as a boolean and a number.
+            "  x@1.0.0:\n    dependencies:\n      on: 1.0.0\n",
+            "  x@1.0.0:\n    transitivePeerDependencies:\n      - 1\n",
         ],
         ids=[
             "snapshot-string",
@@ -820,6 +848,8 @@ class TestPnpmLock:
             "transitive-peers-string",
             "dependency-value-list",
             "dependency-value-number",
+            "dependency-name-boolean",
+            "transitive-peer-name-number",
         ],
     )
     def test_snapshot_of_the_wrong_type_is_a_gap_and_the_others_are_rows(self, tmp_path: Path, bad):
@@ -827,6 +857,17 @@ class TestPnpmLock:
         rows, diags = _resolve(tmp_path)
         assert rows == _ROWS_A_B_D
         assert _gaps(diags) == {(lock, _reason('an entry of "snapshots"'))}
+
+    @pytest.mark.parametrize(
+        "importers",
+        ["importers: x\n", "importers:\n  .: x\n", "importers:\n  .:\n    dependencies: [a]\n"],
+        ids=["section-string", "importer-string", "dependencies-list"],
+    )
+    def test_importers_of_the_wrong_type_is_a_gap(self, tmp_path: Path, importers):
+        lock = _npm_project(tmp_path, "pnpm-lock.yaml", _PNPM_HEALTHY + importers)
+        rows, diags = _resolve(tmp_path)
+        assert rows == _ROWS_A_B_D
+        assert _gaps(diags) == {(lock, _reason('"importers"'))}
 
     def test_empty_dependency_value_points_at_its_key_and_is_clean(self, tmp_path: Path):
         content = _PNPM_HEALTHY.replace("      b: 1.0.0\n", "      b:\n")
@@ -866,6 +907,7 @@ class TestYarnBerryLock:
             '"x@npm:^1.0.0": text\n',
             '"x@npm:^1.0.0":\n  version: 1.5\n',
             '"x@npm:^1.0.0":\n  version: 1.0.0\n  dependencies: [b]\n',
+            '"x@npm:^1.0.0":\n  version: 1.0.0\n  dependencies:\n    on: ^1.0.0\n',
             "7:\n  version: 1.0.0\n",
             "true:\n  version: 1.0.0\n",
         ],
@@ -873,6 +915,7 @@ class TestYarnBerryLock:
             "entry-string",
             "version-number",
             "dependencies-list",
+            "dependency-name-boolean",
             "key-number",
             "key-boolean",
         ],
@@ -911,8 +954,16 @@ class TestBunLock:
             {"x": []},
             {"x": [3, "", {}]},
             {"x": ["x@1.0.0", "", {"dependencies": ["b"]}]},
+            {"x": ["x@1.0.0", "", ["b"], "sha512-x"]},
         ],
-        ids=["entry-string", "entry-object", "entry-empty", "id-number", "dependencies-list"],
+        ids=[
+            "entry-string",
+            "entry-object",
+            "entry-empty",
+            "id-number",
+            "dependencies-list",
+            "metadata-list",
+        ],
     )
     def test_entry_of_the_wrong_type_is_a_gap_and_the_others_are_rows(self, tmp_path: Path, bad):
         packages = {

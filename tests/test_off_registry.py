@@ -1930,8 +1930,10 @@ class TestPnpmLockOffRegistry:
             "odd-tarball": ("tarball:something", "0.0.3"),
             "no-commit": ("git+https://git.example.org/team/no-commit.git", ""),
             "dup": ("../dup", ""),
+            "member": ("packages/member", ""),
+            "linked": ("../linked", ""),
         }
-        assert len(data["dependencies"]) == 7
+        assert len(data["dependencies"]) == 9
         assert respx.calls.call_count == 0
 
     @respx.mock
