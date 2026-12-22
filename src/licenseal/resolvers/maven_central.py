@@ -48,6 +48,7 @@ from licenseal.analysis.spdx import (
     and_join_licenses,
     conjoin_licenses,
     declares_unlisted_license,
+    names_family_of,
     normalize_license,
     spdx_from_license_url,
 )
@@ -521,6 +522,10 @@ def resolve_maven_central_license(
         # bundled file and a whole license text declare nothing, and are
         # still answered by the URL.
         #
+        # A name that is only that of a license family (``Eclipse Public
+        # License``) leaves its version open, and a URL of a license of that
+        # family states it.
+        #
         # A ``<name>`` that is a comma- or slash-separated list does not
         # say whether its entries are alternatives. ``normalized_parts``
         # reads each such name as a choice and ``all_apply_parts`` reads it
@@ -532,12 +537,15 @@ def resolve_maven_central_license(
         for name, url in licenses:
             primary = normalize_license(name)
             all_apply = all_apply_reading(name) or primary
+            from_url = spdx_from_license_url(url)
             unlisted = declares_unlisted_license(name)
-            declared = declared or unlisted
-            if primary in ("UNKNOWN", "Proprietary") and not unlisted and url:
-                from_url = spdx_from_license_url(url)
-                if from_url:
-                    primary = all_apply = normalize_license(from_url)
+            if from_url and (
+                names_family_of(name, from_url)
+                or (primary in ("UNKNOWN", "Proprietary") and not unlisted)
+            ):
+                primary = all_apply = normalize_license(from_url)
+            else:
+                declared = declared or unlisted
             normalized_parts.append(primary)
             all_apply_parts.append(all_apply)
         raw = _license_string_from_pom(licenses)

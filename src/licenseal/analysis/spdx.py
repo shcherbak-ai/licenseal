@@ -1059,6 +1059,21 @@ def _family_abbreviation(name: str) -> str:
     return _FAMILY_ABBREVIATIONS.get(name, name)
 
 
+def names_family_of(name: str, license_id: str) -> bool:
+    """True when ``name`` is the bare name of the family ``license_id`` is a version of.
+
+    ``Eclipse Public License`` and ``Eclipse Public License (EPL)`` for
+    ``EPL-1.0``. A name that says anything more, a version included, is not.
+    """
+    match = _NAME_IN_PARENS_RE.match(name)
+    names = [match["name"], match["short"]] if match and not match["rest"].strip() else [name]
+    base = license_id.lower().removesuffix("-only").removesuffix("-or-later")
+    family, _, version = base.rpartition("-")
+    return version in _PUBLISHED_VERSIONS.get(family, []) and all(
+        _family_abbreviation(each) == family for each in names
+    )
+
+
 def _published_versions() -> dict[str, list[str]]:
     """The versions SPDX lists of each license family, lowest first, by abbreviation."""
     versions: dict[str, list[str]] = {}

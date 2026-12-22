@@ -948,6 +948,67 @@ class TestDeclaredProprietaryLicense:
         assert dep["verdict"] == "unknown"
         assert not deps_dev.called
 
+    @pytest.mark.parametrize(
+        ("name", "url", "license_id"),
+        [
+            (
+                "Eclipse Public License",
+                "https://www.eclipse.org/org/documents/epl-v10.html",
+                "EPL-1.0",
+            ),
+            (
+                "The Eclipse Public License (EPL)",
+                "https://www.eclipse.org/org/documents/epl-2.0/",
+                "EPL-2.0",
+            ),
+            ("Apache Public License", _APACHE_URL, "Apache-2.0"),
+            # The version of the URL, not the one assumed of a bare name.
+            (
+                "GNU General Public License",
+                "https://www.gnu.org/licenses/gpl-2.0.html",
+                "GPL-2.0-only",
+            ),
+            ("Mozilla Public License", "https://www.mozilla.org/MPL/1.1/", "MPL-1.1"),
+        ],
+    )
+    @respx.mock
+    def test_pom_name_of_a_family_takes_the_version_its_url_states(
+        self, tmp_path, name, url, license_id
+    ):
+        _maven_project(tmp_path, "MIT")
+        _mock_maven_pom(name, url=url)
+        _, dep = _check(tmp_path)
+        assert (dep["license"], dep["license_raw"]) == (license_id, name)
+
+    @pytest.mark.parametrize(
+        ("name", "url"),
+        [
+            # A license of another family.
+            ("Eclipse Public License", _APACHE_URL),
+            ("Eclipse Public License", "https://www.gnu.org/licenses/gpl-2.0.html"),
+            # A page that names no license.
+            ("Eclipse Public License", "https://example.com/epl-v10.html"),
+            ("Eclipse Public License", ""),
+            # A name that says more than the family.
+            (
+                "Eclipse Public License, academic use only",
+                "https://www.eclipse.org/legal/epl-v10.html",
+            ),
+            (
+                "Eclipse Public License (house terms)",
+                "https://www.eclipse.org/legal/epl-v10.html",
+            ),
+            ("Eclipse Public License 7.0", "https://www.eclipse.org/legal/epl-v10.html"),
+        ],
+    )
+    @respx.mock
+    def test_pom_name_takes_no_version_from_any_other_url(self, tmp_path, name, url):
+        _maven_project(tmp_path, "MIT")
+        _mock_maven_pom(name, url=url)
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["license_raw"]) == ("UNKNOWN", name)
+
     @pytest.mark.parametrize("url", ["", "https://example.com/license.html"])
     @pytest.mark.parametrize(
         ("name", "license_id"),
