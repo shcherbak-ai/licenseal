@@ -71,21 +71,21 @@ src/licenseal/
       lockfiles.py            composer.lock, with the embedded license map the resolver reads before any request
     ruby/
       _code.py                Ruby text → tokens, and the calls in them; no Ruby is ever executed
-      gemfile.py              Gemfile
+      gemfile.py              Gemfile and gems.rb
       gemspec.py              *.gemspec
-      lockfiles.py            Gemfile.lock
+      lockfiles.py            Gemfile.lock and gems.locked
     hex/
       _elixir.py              Elixir text → tokens, and the lists a module builds (`Module`); no Elixir is ever executed
       mix_exs.py              mix.exs
       mix_lock.py             mix.lock (edge-aware)
       _erlang.py              Erlang terms → tokens, and the source tuples shared by the two rebar files (`source_origin`)
-      rebar_config.py         rebar.config
+      rebar_config.py         rebar.config; a rebar.config.script is a gap
       rebar_lock.py           rebar.lock (depth levels, no edges, like Pipfile.lock)
       erlang_mk.py            erlang.mk Makefile, gated on `include erlang.mk`; erlang.mk itself is never parsed
     r/
       _dcf.py                 Debian-control-file (DCF) parser shared by DESCRIPTION and packrat.lock
       description.py          DESCRIPTION
-      _remotes.py             The `Remotes` field of a DESCRIPTION, matched to its dependencies
+      _remotes.py             The `Remotes` field of a DESCRIPTION, matched to its dependencies and the packages of the lockfiles
       renv_lock.py            renv.lock (edge-aware)
       packrat.py              packrat/packrat.lock (edge-aware)
       _lock.py                Edge attribution and hosted-repository origins shared by the two R lockfiles
