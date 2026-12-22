@@ -16,7 +16,7 @@ licenseal reports the whole dependency tree: what the manifests declare and ever
     - A lockfile is read [wherever it is found](discovery.md#lockfiles-are-read-wherever-they-are-found) in the scanned tree.
 2. When no lockfile covers a dependency, licenseal falls back to a **registry walk**: each dependency's per-version metadata is fetched, breadth-first and in parallel (`--max-workers`), down to `--max-depth`.
     - What the walk reports is an estimate: the versions are the ones the registries publish at scan time, not the ones the project installs. Every row it adds is marked as estimated (see [Versions and estimates](version-resolution.md)), and its manifest is a [manifest without a lockfile](check-failures.md#a-manifest-without-a-lockfile).
-    - `--max-depth` (default 50) bounds the registry walks of Python, npm, Rust, PHP, Ruby, and Hex. It does not bound a lockfile's graph, the [deps.dev](../security/license-sources.md) graph of a Maven or Gradle dependency, or the NuGet `.nuspec` walk, which has its own limit of 32 levels. A walk that reaches the cap stops there; a `Warning:` says deeper dependencies may be missing, and it does not fail the check.
+    - `--max-depth` (default 50) bounds the registry walks of Python, npm, Rust, PHP, Ruby, Hex, and R. It does not bound a lockfile's graph, the [deps.dev](../security/license-sources.md) graph of a Maven or Gradle dependency, or the NuGet `.nuspec` walk, which has its own limit of 32 levels. A walk that reaches the cap stops there; a `Warning:` says deeper dependencies may be missing, and it does not fail the check.
 
 ## Direct dependencies only
 

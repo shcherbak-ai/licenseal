@@ -22,9 +22,10 @@ from licenseal.transitive import (
     _dedupe,
     _resolve_java_transitive,
     _resolve_version,
+    _walk_registry,
     resolve_transitive,
 )
-from tests._helpers import _check_json, _java_dep, _resolve
+from tests._helpers import _check_json, _file_diagnostics, _java_dep, _resolve
 
 
 def _seed(name: str, ecosystem: Ecosystem, version: str = "") -> Dependency:
@@ -9024,9 +9025,7 @@ class TestRLockfileFirstPath:
 class TestRIndexClosure:
     """Direct unit tests for the walk over the CRAN index."""
 
-    def test_diamond_and_off_index_node(self):
-        from licenseal.transitive import _r_index_closure
-
+    def test_diamond_and_off_index_node(self, tmp_path):
         # a → b, c ; b → d ; c → d (diamond — d reached twice) ; d → offcran
         # (offcran absent from the index → off-CRAN leaf).
         index = {
@@ -9035,16 +9034,33 @@ class TestRIndexClosure:
             "c": {"Package": "c", "Version": "1.0", "Imports": "d", "License": "MIT"},
             "d": {"Package": "d", "Version": "1.0", "Imports": "offcran", "License": "MIT"},
         }
-        deps = _r_index_closure(
-            [_seed("a", Ecosystem.R)], index, include_dev=True, own_names=frozenset()
-        )
-        by_name = {d.name: d for d in deps}
-        assert set(by_name) == {"a", "b", "c", "d", "offcran"}
-        assert by_name["a"].depth == 0
-        assert by_name["d"].depth == 1  # diamond child, reached via b and c
-        # Off-index node still surfaces (resolves UNKNOWN at the license stage)
-        # with no version.
-        assert by_name["offcran"].version_constraint == ""
+        seed = replace(_seed("a", Ecosystem.R), source="DESCRIPTION")
+        with collect_read_diagnostics() as diags, httpx.Client() as client:
+            deps = _walk_registry(
+                [seed],
+                Ecosystem.R,
+                project_path=tmp_path,
+                max_depth=50,
+                client=client,
+                fetcher=fetch_registry_json,
+                cran_index=index,
+            )
+        assert [(d.name, d.version_constraint, d.depth) for d in deps] == [
+            ("a", "==1.0", 0),
+            ("b", "==1.0", 1),
+            ("c", "==1.0", 1),
+            ("d", "==1.0", 2),
+            # Off the index: reported (UNKNOWN at the license stage) without
+            # a version, and what it requires is not known.
+            ("offcran", "", 3),
+        ]
+        assert [(d.path.name, d.reason) for d in diags] == [
+            (
+                "DESCRIPTION",
+                "the dependencies of offcran could not be read from the registry; "
+                "its transitive dependencies may be missing",
+            )
+        ]
 
 
 @pytest.fixture(scope="module")
@@ -9346,6 +9362,98 @@ class TestCranIndexWalk:
             (d.name, d.version_constraint, d.group, d.depth, d.direct_ancestors)
             for d in _resolve_tree(project, include_dev=include_dev)
         }
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        "files",
+        [
+            {"DESCRIPTION": "Package: app\nImports: shared (>= 1.0)\nSuggests: shared\n"},
+            {
+                "DESCRIPTION": "Package: app\nImports: shared (>= 1.0)\n",
+                "extras/DESCRIPTION": "Package: extras\nSuggests: shared\n",
+            },
+        ],
+        ids=["one-description", "two-descriptions"],
+    )
+    def test_package_of_both_fields_is_production(self, tmp_path, files):
+        for name, text in files.items():
+            _write(tmp_path / name, text)
+        self._index(("shared", "2.0", "below"), ("below", "1.0", ""))
+
+        expected = {
+            ("shared", "==2.0", self.PROD, 0, ()),
+            ("below", "==1.0", self.PROD, 1, ("shared",)),
+        }
+        assert self._rows(tmp_path, include_dev=False) == expected
+        assert self._rows(tmp_path, include_dev=True) == expected
+
+    @respx.mock
+    def test_dev_pin_leaves_the_version_production_reaches(self, tmp_path):
+        _write(tmp_path / "DESCRIPTION", "Package: app\nImports: host\n")
+        _write(tmp_path / "extras" / "DESCRIPTION", "Package: extras\nSuggests: shared (== 1.0)\n")
+        self._index(("host", "1.0", "shared"), ("shared", "2.0", ""))
+
+        production = {
+            ("host", "==1.0", self.PROD, 0, ()),
+            ("shared", "==2.0", self.PROD, 1, ("host",)),
+        }
+        assert self._rows(tmp_path, include_dev=False) == production
+        assert self._rows(tmp_path, include_dev=True) == {
+            *production,
+            ("shared", "==1.0", self.DEV, 0, ()),
+        }
+
+    @respx.mock
+    def test_unreadable_index_and_unlisted_package_are_gaps(self, tmp_path, fake_registry_clock):
+        _write(tmp_path / "DESCRIPTION", "Package: app\nImports: listed\nSuggests: gone\n")
+        index = respx.get("https://cran.r-project.org/src/contrib/PACKAGES")
+        reason = (
+            "the dependencies of {} could not be read from the registry; "
+            "its transitive dependencies may be missing"
+        )
+
+        def gaps(*flags: str) -> set[str]:
+            _, data = _check_json(tmp_path, *flags, "--no-strict", "--no-require-lockfile")
+            assert data["summary"]["gaps"] == bool(_file_diagnostics(data))
+            return {diag["reason"] for diag in _file_diagnostics(data)}
+
+        text = "Package: listed\nVersion: 1.0\nImports: inner\nLicense: MIT\n"
+        index.mock(return_value=httpx.Response(200, text=text))
+        assert gaps("--no-dev") == {reason.format("inner")}
+        assert gaps("--dev") == {reason.format("inner"), reason.format("gone")}
+
+        index.mock(
+            return_value=httpx.Response(
+                200, text=text + "\nPackage: inner\nVersion: 2.0\nLicense: MIT\n"
+            )
+        )
+        assert gaps("--no-dev") == set()
+
+        index.mock(return_value=httpx.Response(503))
+        with collect_read_diagnostics() as diags:
+            assert self._rows(tmp_path, include_dev=False) == {("listed", "", self.PROD, 0, ())}
+        assert reason.format("listed") in {diag.reason for diag in diags}
+
+    @respx.mock
+    def test_own_package_named_by_the_index_is_no_row(self, tmp_path):
+        _write(tmp_path / "DESCRIPTION", "Package: app\nImports: host\n")
+        _write(tmp_path / "pkgs" / "own" / "DESCRIPTION", "Package: Own\nImports: other\n")
+        self._index(("host", "1.0", "own"), ("own", "1.0", "below"), ("other", "1.0", ""))
+
+        assert {row[0] for row in self._rows(tmp_path, include_dev=False)} == {"host", "other"}
+
+    @respx.mock
+    def test_depth_limit_holds(self, tmp_path, capsys):
+        _write(tmp_path / "DESCRIPTION", "Package: app\nImports: a\n")
+        self._index(("a", "1.0", "b"), ("b", "1.0", "c"), ("c", "1.0", ""))
+
+        direct, _ = discover_all_dependencies(tmp_path)
+        with httpx.Client() as client:
+            deps = resolve_transitive(
+                direct, tmp_path, include_dev=False, max_depth=1, client=client
+            )
+        assert [d.name for d in deps] == ["a", "b"]
+        assert "hit max-depth=1" in capsys.readouterr().err
 
 
 class TestOwnPackageNameInTheRegistryWalk:

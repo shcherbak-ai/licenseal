@@ -97,7 +97,6 @@ from licenseal.discovery.python.lockfiles import (
     find_python_lockfiles,
     parse_python_lockfile,
 )
-from licenseal.discovery.r._lock import build_lock_dependencies
 from licenseal.discovery.r.description import (
     collect_dev_direct_names as _collect_r_dev_direct_names,
 )
@@ -547,12 +546,31 @@ def resolve_transitive(
     def _stamp_sources(deps: list[Dependency]) -> list[Dependency]:
         return [_with_declared_source(d, declarations) for d in deps]
 
+    def _scopes(
+        ecosystem: Ecosystem, seeds: list[Dependency]
+    ) -> list[tuple[list[Dependency], dict[str, str | None]]]:
+        """Split ``seeds`` by the ``origins`` that :func:`_walk_registry` is to apply to them."""
+        if ecosystem == Ecosystem.RUST:
+            return cargo.scopes(seeds)
+        if ecosystem != Ecosystem.R:
+            return [(seeds, {})]
+        # An edge of the CRAN index is a name that states no source: the
+        # project's own package of that name, unless a manifest takes the name
+        # from CRAN.
+        own = workspace_r_names(project_path, exclude_paths=exclude_paths)
+        stated = {d.identity for d in direct_deps if d.ecosystem == ecosystem and not d.origin}
+        origins: dict[str, str | None] = dict.fromkeys(own - stated)
+        return [(seeds, origins)]
+
     def _walk(ecosystem: Ecosystem, seeds: list[Dependency]) -> list[Dependency]:
-        """Walk the registry from ``seeds``; those of a Cargo workspace under its own redirects."""
-        scopes = cargo.scopes(seeds) if ecosystem == Ecosystem.RUST else [(seeds, {})]
+        """Walk the registry from ``seeds``."""
+        # CRAN serves one index of all its packages, fetched once.
+        cran_index = (
+            fetch_cran_index(client, fetcher=pom_fetcher) if ecosystem == Ecosystem.R else {}
+        )
         return [
             row
-            for scoped, origins in scopes
+            for scoped, origins in _scopes(ecosystem, seeds)
             for row in _walk_registry(
                 scoped,
                 ecosystem,
@@ -564,6 +582,7 @@ def resolve_transitive(
                 text_fetcher=pom_fetcher,
                 on_wave=on_wave,
                 origins=origins,
+                cran_index=cran_index,
             )
         ]
 
@@ -873,29 +892,44 @@ def resolve_transitive(
         out.extend(_walk_uncovered(Ecosystem.HEX, locked, set(), rowless=_mix_path_dep_is_locked))
         handled.add(Ecosystem.HEX)
 
-    # R / CRAN transitive resolution. renv.lock / packrat.lock (when present)
-    # give the pinned closure; direct deps a lock doesn't cover — and
-    # manifest-only projects with no lock — have their closure walked locally
-    # over the parsed CRAN ``PACKAGES`` index (``cran_index``). Lock discovery is
-    # unconditional (renv.lock / packrat.lock commonly exist WITHOUT a
-    # DESCRIPTION — analysis projects, web apps — so a project can be
-    # R-via-lockfile-only with zero R direct deps from manifests).
+    # R / CRAN transitive resolution. renv.lock / packrat.lock give the pinned
+    # closure. Both commonly exist without a DESCRIPTION (analysis projects,
+    # web apps), so they are read whatever the manifests declare. Without one,
+    # the walk runs over the parsed CRAN ``PACKAGES`` index.
     renv_locks = find_renv_lockfiles(project_path, exclude_paths=exclude_paths)
     packrat_locks = find_packrat_lockfiles(project_path, exclude_paths=exclude_paths)
-    r_direct = [d for d in direct_deps if d.ecosystem == Ecosystem.R]
-    if renv_locks or packrat_locks or r_direct:
-        out.extend(
-            _resolve_r_transitive(
-                direct_r_deps=r_direct,
-                project_path=project_path,
-                exclude_paths=exclude_paths,
-                include_dev=include_dev,
-                client=client,
-                fetcher=pom_fetcher,
-                renv_locks=renv_locks,
-                packrat_locks=packrat_locks,
-            )
+    if renv_locks or packrat_locks:
+        r_workspace = workspace_r_names(project_path, exclude_paths=exclude_paths)
+        r_direct = [d for d in direct_deps if d.ecosystem == Ecosystem.R]
+        direct_r_names = {d.identity for d in r_direct}
+        dev_direct_r_names = _collect_r_dev_direct_names(r_direct)
+        locked = []
+        for parse_r_lock, r_locks in (
+            (parse_renv_lock, renv_locks),
+            (parse_packrat_lock, packrat_locks),
+        ):
+            for r_lock in r_locks:
+                locked.extend(
+                    parse_r_lock(
+                        r_lock,
+                        direct_names=direct_r_names,
+                        dev_direct_names=dev_direct_r_names,
+                        include_dev=include_dev,
+                        scan_root=project_path,
+                    )
+                )
+        # Drop workspace-internal entries (siblings of a multi-package
+        # repository). An entry from CRAN is the published package, whatever
+        # is in the tree.
+        locked = _stamp_sources(
+            [
+                d
+                for d in locked
+                if not is_own_by_name(d.identity, d.origin, r_workspace, labels=True)
+            ]
         )
+        out.extend(locked)
+        out.extend(_walk_uncovered(Ecosystem.R, locked, set()))
         handled.add(Ecosystem.R)
 
     if Ecosystem.GO in ecosystems_present or find_go_lockfiles(
@@ -1186,198 +1220,6 @@ def _record_unlisted_go_requirements(
                 f"and a go.sum row is missing for {len(unlocked)} of them",
                 "commit an up-to-date go.sum to include it",
             )
-
-
-def _resolve_r_transitive(
-    *,
-    direct_r_deps: list[Dependency],
-    project_path: Path,
-    exclude_paths: frozenset[Path],
-    include_dev: bool,
-    client: httpx.Client,
-    fetcher: Fetcher,
-    renv_locks: list[Path],
-    packrat_locks: list[Path],
-) -> list[Dependency]:
-    """Resolve the R dependency graph from lockfiles and/or the CRAN index.
-
-    renv.lock / packrat.lock (when present) give the pinned closure directly via
-    the edge-aware lock parsers. Direct deps a lock doesn't cover — and
-    manifest-only projects with no lock at all — have their closure walked
-    locally over the parsed CRAN ``PACKAGES`` index (``cran_index``), so the
-    only network cost is the single index fetch. Group / depth / ancestor
-    attribution reuses :func:`build_lock_dependencies`.
-    """
-    r_workspace = workspace_r_names(project_path, exclude_paths=exclude_paths)
-    direct_r_names = {d.identity for d in direct_r_deps}
-    dev_direct_r_names = _collect_r_dev_direct_names(direct_r_deps)
-    declarations = _declarations(direct_r_deps)
-
-    def _attach_and_filter(lock_deps: list[Dependency]) -> list[Dependency]:
-        # Drop workspace-internal entries (multi-package R repo siblings), then
-        # stamp manifest sources onto direct entries. An entry from CRAN is the
-        # published package, whatever is in the tree.
-        return [
-            _with_declared_source(d, declarations)
-            for d in lock_deps
-            if not is_own_by_name(d.identity, d.origin, r_workspace, labels=True)
-        ]
-
-    out: list[Dependency] = []
-    for renv_lock in renv_locks:
-        out.extend(
-            _attach_and_filter(
-                parse_renv_lock(
-                    renv_lock,
-                    direct_names=direct_r_names,
-                    dev_direct_names=dev_direct_r_names,
-                    include_dev=include_dev,
-                    scan_root=project_path,
-                )
-            )
-        )
-    for packrat_lock in packrat_locks:
-        out.extend(
-            _attach_and_filter(
-                parse_packrat_lock(
-                    packrat_lock,
-                    direct_names=direct_r_names,
-                    dev_direct_names=dev_direct_r_names,
-                    include_dev=include_dev,
-                    scan_root=project_path,
-                )
-            )
-        )
-
-    # Direct deps no lock covered (manifest-only project, a nested DESCRIPTION
-    # beside a root-only lock, a requirement the locked version does not
-    # meet): walk their closure over the CRAN index.
-    uncovered = [
-        d
-        for d in _uncovered_by(out, direct_r_deps)
-        if (d.origin or d.identity not in r_workspace)
-        and (include_dev or d.group != DependencyGroup.DEV)
-    ]
-    if uncovered:
-        # Manifest-only / lock-uncovered closure walks the CRAN index locally;
-        # fetch + parse it lazily (only when there's something to walk).
-        _record_missing_lockfiles(project_path, uncovered)
-        # A package that one DESCRIPTION takes from CRAN and another from a
-        # remote is two rows. The closure holds one node per package name, so
-        # it takes the CRAN requirement, and the remote declaration is
-        # reported as it is declared.
-        cran_declared = {d.identity for d in uncovered if not d.origin}
-        beside_cran = [d for d in uncovered if d.origin and d.identity in cran_declared]
-        out.extend(beside_cran)
-        uncovered = [d for d in uncovered if not d.origin or d.identity not in cran_declared]
-        cran_index = fetch_cran_index(client, fetcher=fetcher)
-        # A depth-0 row of the closure stands for the uncovered deps it was
-        # seeded from, which can be several declarations of one package.
-        declared = _declarations(uncovered)
-        for row in _r_index_closure(uncovered, cran_index, include_dev, r_workspace):
-            if row.depth == 0:
-                out.extend(_declared_r_rows(row, declared[row.ecosystem, row.identity]))
-            else:
-                out.append(row)
-    return out
-
-
-def _declared_r_rows(row: Dependency, declarations: list[Dependency]) -> list[Dependency]:
-    """The rows the uncovered declarations of one R package come to.
-
-    ``row`` is the package's depth-0 row from the CRAN index closure, at the
-    version the index holds. A declaration that pins a version (``== x``) is
-    a row at that version, which is not an estimate; any other declaration is
-    the index's row. The closure holds one node per package, so a
-    declaration with an origin is that node's row with its own origin.
-    Declarations that come to one version from one origin are one row, with
-    the manifest of the first of them.
-    """
-    rows: dict[tuple[str, str], Dependency] = {}
-    for declaration in declarations:
-        pinned = _extract_r_pinned_version(declaration.version_constraint)
-        declared = (
-            replace(row, version_constraint=f"=={pinned}", version_estimated=False)
-            if pinned
-            else replace(row, origin=declaration.origin)
-        )
-        rows.setdefault(
-            (declared.version_constraint, declared.origin), _stamped(declared, declaration)
-        )
-    return list(rows.values())
-
-
-_r_key = Ecosystem.R.identity
-
-
-def _r_index_closure(
-    direct_deps: list[Dependency],
-    cran_index: CranIndex,
-    include_dev: bool,
-    own_names: frozenset[str],
-) -> list[Dependency]:
-    """Walk the transitive closure of ``direct_deps`` over the CRAN index.
-
-    BFS follows the runtime/build edges (:func:`index_edge_names`) recorded in
-    the index; versions are the index's current versions (R licenses are
-    version-stable), so every row from the index is ``version_estimated``.
-    Direct deps absent from the index (off-CRAN / archived) are still seeded
-    so they surface and resolve to UNKNOWN at the license stage.
-    A direct dep with an origin is not a CRAN package: it keeps its origin,
-    takes no version from the index, has no edges, and is not an estimate.
-    An edge of the index is a name without a source, so one of ``own_names``
-    is the package of the scanned tree: it has no row and is not walked.
-    Attribution reuses :func:`build_lock_dependencies`: direct deps are the
-    roots, the Suggests/Enhances subset the dev roots.
-    """
-    spec_info: dict[str, tuple[str, str, str | None]] = {}
-    edges: dict[str, set[str]] = {}
-    prod_roots = {d.identity for d in direct_deps if d.group == DependencyGroup.PROD}
-    dev_roots = {d.identity for d in direct_deps if d.group == DependencyGroup.DEV}
-
-    def _seed(name: str) -> None:
-        lower = _r_key(name)
-        if lower in spec_info:
-            return
-        record = cran_index.get(lower)
-        orig = record.get("Package", name) if record else name
-        version = record.get("Version", "").strip() if record else ""
-        spec_info[lower] = (orig, version, "")
-
-    for dep in direct_deps:
-        if dep.origin:
-            spec_info.setdefault(dep.identity, (dep.name, "", dep.origin))
-        else:
-            _seed(dep.name)
-
-    frontier = prod_roots | dev_roots
-    seen: set[str] = set(frontier)
-    while frontier:
-        nxt: set[str] = set()
-        for node in frontier:
-            record = None if spec_info[node][2] else cran_index.get(node)
-            children: set[str] = set()
-            if record is not None:
-                for child in index_edge_names(record):
-                    child_lower = _r_key(child)
-                    if child_lower in own_names and child_lower not in spec_info:
-                        continue
-                    _seed(child)
-                    children.add(child_lower)
-                    if child_lower not in seen:
-                        seen.add(child_lower)
-                        nxt.add(child_lower)
-            edges[node] = children
-        frontier = nxt
-
-    closure = build_lock_dependencies(
-        spec_info.values(),
-        edges,
-        direct_names=prod_roots | dev_roots,
-        dev_direct_names=dev_roots,
-        include_dev=include_dev,
-    )
-    return [dep if dep.origin else replace(dep, version_estimated=True) for dep in closure]
 
 
 # A transitive deps fetcher returns ``(nodes, edges, unread)``: ``nodes`` is a
@@ -2388,6 +2230,7 @@ def _walk_registry(
     text_fetcher: Fetcher = fetch_registry_text,
     on_wave: Callable[[int], None] | None = None,
     origins: Mapping[str, str | None] | None = None,
+    cran_index: CranIndex | None = None,
 ) -> list[Dependency]:
     """BFS from `seeds` via per-version dependency metadata.
 
@@ -2396,6 +2239,9 @@ def _walk_registry(
     reaches under such a name is not the registry's: it is a row with that
     origin, and nothing is requested for it. A name mapped to ``None`` is
     the project's own code and is no row.
+
+    ``cran_index`` is what CRAN lists, which an R walk reads in place of
+    requests.
 
     Processes each BFS level in parallel via a ThreadPoolExecutor so multiple
     in-flight registry requests overlap. Wave dedup uses ``(name, spec)`` so
@@ -2474,7 +2320,7 @@ def _walk_registry(
 
     def _walk_one(snapshot: contextvars.Context, dep: Dependency) -> _WalkResult:
         result = snapshot.run(
-            _walk_one_inner, dep, ecosystem, max_depth, client, fetcher, text_fetcher
+            _walk_one_inner, dep, ecosystem, max_depth, client, fetcher, text_fetcher, cran_index
         )
         if not origins:
             return result
@@ -2612,6 +2458,7 @@ def _walk_one_inner(
     client: httpx.Client,
     fetcher: Fetcher,
     text_fetcher: Fetcher = fetch_registry_text,
+    cran_index: CranIndex | None = None,
 ) -> _WalkResult:
     """Resolve one BFS node: pick a version, then fetch its declared deps.
 
@@ -2625,6 +2472,8 @@ def _walk_one_inner(
     """
     if dep.origin:
         return (dep, "", [], True)
+    if ecosystem == Ecosystem.R:
+        return _walk_one_in_cran_index(dep, max_depth, cran_index or {})
     resolved_version = _resolve_version(dep, ecosystem, client, fetcher, text_fetcher)
     if not resolved_version or dep.depth >= max_depth:
         return (dep, resolved_version, [], True)
@@ -2689,6 +2538,31 @@ def _walk_one_inner(
             fetcher=fetcher,
         )
     return (dep, resolved_version, children, complete)
+
+
+def _walk_one_in_cran_index(dep: Dependency, max_depth: int, index: CranIndex) -> _WalkResult:
+    """Resolve one BFS node of an R walk from what CRAN lists.
+
+    A pin is its version, and any other requirement comes to the current
+    version, as the license resolver has it. The index holds what each
+    package requires in its current version, by name only.
+
+    A package that CRAN does not list is incomplete, with or without a
+    version: the project installs it from somewhere, and what it requires is
+    not known.
+    """
+    record = index.get(dep.identity)
+    current = record.get("Version", "").strip() if record else ""
+    version = _extract_r_pinned_version(dep.version_constraint) or current
+    if dep.depth >= max_depth:
+        return (dep, version, [], True)
+    if record is None:
+        return (dep, version, [], False)
+    children = [
+        Dependency(name, "", Ecosystem.R, dep.group, dep.depth + 1)
+        for name in index_edge_names(record)
+    ]
+    return (dep, version, children, True)
 
 
 def _resolve_version(
