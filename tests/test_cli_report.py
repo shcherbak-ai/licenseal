@@ -596,8 +596,8 @@ class TestUntrustedStringsOnStderr:
         exit_code, _, stderr = self._run("init-review-file", "--path", str(tmp_path))
         assert exit_code == 0
         assert (
-            b"Note: 5 flagged dependencies could not be scaffolded (no resolved version, "
-            b"usually a manifest typo / yanked release / registry miss): "
+            b"Note: 5 flagged dependencies could not be scaffolded (no resolved version: the "
+            b"registry has none that the declaration admits, or did not answer): "
             + b", ".join(b"npm:" + shown for shown in sorted(self.HOSTILE.values()))
             + b"."
         ) in stderr.splitlines()

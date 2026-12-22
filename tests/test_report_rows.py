@@ -25,8 +25,8 @@ from tests._helpers import _check_json, _write
 _PROD, _DEV = DependencyGroup.PROD, DependencyGroup.DEV
 
 _NOT_SCAFFOLDED = (
-    "Note: 1 flagged dependency could not be scaffolded (no resolved version, usually a "
-    "manifest typo / yanked release / registry miss): npm:unpublished."
+    "Note: 1 flagged dependency could not be scaffolded (no resolved version: the registry has "
+    "none that the declaration admits, or did not answer): npm:unpublished."
 )
 
 

@@ -207,8 +207,8 @@ class TestLiveScan:
         assert "No reviewable flagged dependencies found." in result.output
         assert _note(1, "npm:pin\\ud800ned") in result.output
         assert (
-            "Note: 1 flagged dependency could not be scaffolded (no resolved version, usually "
-            "a manifest typo / yanked release / registry miss): npm:ran\\udc00ged."
+            "Note: 1 flagged dependency could not be scaffolded (no resolved version: the registry "
+            "has none that the declaration admits, or did not answer): npm:ran\\udc00ged."
         ) in result.output
         assert not (tmp_path / "licenseal.review.toml").exists()
 

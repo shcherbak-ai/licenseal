@@ -416,10 +416,9 @@ def flagged_entries_from_results(
 
     Returns ``(entries, unscaffoldable)`` where ``unscaffoldable`` lists
     ``"<ecosystem>:<name>"`` for flagged deps that lack a resolved version
-    and therefore cannot be keyed in the review file. The CLI surfaces
-    them so the user knows the gap exists — these are usually upstream
-    resolution failures (typo, yanked package, name collision) worth
-    investigating regardless of the review flow.
+    and therefore cannot be keyed in the review file. The CLI names them:
+    the registry has no version that the declaration admits, or did not
+    answer, which no review settles.
 
     An off-registry dependency is keyed on its origin, so it is always an
     entry, with or without a version.

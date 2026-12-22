@@ -1763,7 +1763,10 @@ def install_skill(path: Path, force: bool) -> None:
     click.echo(done)
 
 
-_NO_VERSION_REASON = "no resolved version, usually a manifest typo / yanked release / registry miss"
+# A pinned or locked dependency always has a version, whatever the registry says.
+_NO_VERSION_REASON = (
+    "no resolved version: the registry has none that the declaration admits, or did not answer"
+)
 _UNWRITABLE_REASON = (
     "a name, version, or source that is blank or holds a lone surrogate, which a review file "
     "cannot hold, so no review can be recorded for it"
@@ -1777,8 +1780,8 @@ def _warn_unscaffoldable(unscaffoldable: list[str], unwritable: Sequence[str] = 
 
     ``unscaffoldable``: the review-file format keys overrides by
     ``(ecosystem, name, resolved_version)``, so a flagged dep with no
-    resolved version cannot be reviewed away — usually a sign of a manifest
-    typo, yanked release, or registry-side issue that warrants user attention.
+    resolved version cannot be reviewed away: a mistyped name, a range that
+    no published version satisfies, or a registry that did not answer.
 
     ``unwritable``: a dep whose name, version, or source a review file cannot
     hold. Its stanza was left out so that the rest of the file loads.

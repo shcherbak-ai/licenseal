@@ -293,7 +293,7 @@ Always pass `--from-report "$SCAN_FILE"`: the scaffold then covers exactly the r
 
   The command reports `Appended N review entr(y/ies)` or `No new flagged dependencies to add.` Without `--merge` it aborts with `licenseal.review.toml already exists`: re-run with the flag, and do **not** delete the file, which holds the existing audit trail.
 
-If the command prints a `Note: N flagged dependencies could not be scaffolded (no resolved version, ...) ...` line, give those names to the user: they point to a problem at the source (manifest typo, yanked release, registry miss, a declared version range that no published version satisfies) that no review entry settles. A second `Note:` with the reason `a name, version, or source that is blank or holds a lone surrogate, which a review file cannot hold` names dependencies no review entry can be written for (a manifest or lockfile holds an empty name, or an unpaired `\uD800`–`\uDFFF` escape); they stay flagged, so tell the user to correct that name at its source.
+If the command prints a `Note: N flagged dependencies could not be scaffolded (no resolved version, ...) ...` line, give those names to the user: they point to a problem at the source (a mistyped name, a declared version range that no published version satisfies, a registry that did not answer) that no review entry settles. A second `Note:` with the reason `a name, version, or source that is blank or holds a lone surrogate, which a review file cannot hold` names dependencies no review entry can be written for (a manifest or lockfile holds an empty name, or an unpaired `\uD800`–`\uDFFF` escape); they stay flagged, so tell the user to correct that name at its source.
 
 ### 6. Fill in the review file
 
