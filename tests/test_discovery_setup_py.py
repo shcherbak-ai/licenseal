@@ -1030,6 +1030,7 @@ class TestSetupPyListChangedElsewhere:
             "with h.filled({'to': reqs}):\n    pass",
             "h.fill(reqs if old else None)",
             "h.fill(**{'to': reqs})",
+            "h.fill(dict(to=reqs))",
             "deps = {'all': reqs}\nh.fill(deps)",
             "deps = {'all': reqs}\nh.fill(deps['all'])",
             "def add(to=reqs):\n    to.append('beta')\nadd()",
@@ -1124,6 +1125,42 @@ class TestSetupPyListChangedElsewhere:
         assert [d.name for d in deps] == ["alpha", "beta", "gamma"]
         assert diags == []
         assert detect_project_license_setup_py(tmp_path / "setup.py") == "MIT"
+
+    @pytest.mark.parametrize(
+        "function",
+        [
+            "def main():\n    buildhelper.setup(**options)",
+            # A helper that passes its own arguments on declares nothing.
+            "def run(*command, **more):\n    call(command, **more)\n"
+            "def main():\n    options['install_requires'] += []\n    setup(**options)",
+        ],
+    )
+    def test_function_that_passes_a_dict_of_the_module(self, tmp_path, function):
+        body = f"options = {{'install_requires': ['alpha']}}\n{function}\nmain()\n"
+        (tmp_path / "setup.py").write_text(f"from setuptools import setup\n{body}", "utf-8")
+        with collect_read_diagnostics() as diags:
+            deps = discover_setup_py_dependencies(tmp_path)
+        assert [d.name for d in deps] == ["alpha"]
+        assert diags == []
+
+    @pytest.mark.parametrize(
+        "other",
+        [
+            "setup(install_requires=list(reqs))",
+            "def other():\n    setup(install_requires=list(reqs))\nother()",
+            "options = dict(install_requires=list(reqs))\nrun(**options)",
+        ],
+    )
+    def test_change_in_one_of_several_functions_that_call_setup(self, tmp_path, other):
+        """What one of them does to a list is not known to have been done for the others."""
+        body = f"def main():\n    reqs.append(newer())\n    setup(name='app')\nmain()\n{other}\n"
+        (tmp_path / "setup.py").write_text(
+            f"from setuptools import setup\nreqs = ['alpha']\n{body}", "utf-8"
+        )
+        with collect_read_diagnostics() as diags:
+            deps = discover_setup_py_dependencies(tmp_path)
+        assert [d.name for d in deps] == ["alpha"]
+        assert {d.reason for d in diags} == {_INSTALL_REQUIRES}
 
     def test_list_in_the_table_of_a_support_file(self, tmp_path):
         table = "deps = {'a': 'alpha'}\ndef newer():\n    deps['a'] = 'alpha>=2'\nnewer()\n"

@@ -134,19 +134,24 @@ class _File:
         # Set when a value was too large to mark all that it holds.
         self.lost = False
         self.found: list[_SetupCall] = []
-        self.setup_calls, self.has_setup = _setup_calls(tree)
-        # What the functions that are not followed may do, by the name of a value.
+        self.setup_calls, possible, self.has_setup = _setup_calls(tree)
+        # What functions may do to the value of a name. One that calls setup() is
+        # followed, and is among them only when there are calls outside of it.
         self.changed: dict[str, int] = {}
+        calls = self.setup_calls | possible
+        single = len(_calling_scopes(tree, calls)) < 2
         pending: list[ast.AST] = [tree]
         while pending:
             node = pending.pop()
-            if isinstance(node, _FUNCTIONS | ast.Lambda) and self.setup_calls.isdisjoint(
-                ast.walk(node)
-            ):
-                for name, reach in _reached(node)[0].items():
-                    self.changed[name] = max(reach, self.changed.get(name, _READ))
-            else:
-                pending.extend(ast.iter_child_nodes(node))
+            if isinstance(node, _FUNCTIONS | ast.Lambda):
+                followed = not calls.isdisjoint(ast.walk(node))
+                if not followed or not single:
+                    reached, _ = _reached(node, declares=calls.__contains__ if followed else None)
+                    for name, reach in reached.items():
+                        self.changed[name] = max(reach, self.changed.get(name, _READ))
+                if not followed:
+                    continue
+            pending.extend(ast.iter_child_nodes(node))
 
 
 class _Names(ChainMap[str, object]):
@@ -487,7 +492,9 @@ def _parts(node: ast.AST, reach: int) -> Iterator[tuple[ast.AST, int]]:
         else:
             yield node.func, _WHOLE
         yield from ((arg, passed) for arg in node.args)
-        yield from ((kw.value, passed if kw.arg else min(passed, _HELD)) for kw in node.keywords)
+        for keyword in node.keywords:
+            # ``dict(a=x)`` holds ``x`` itself, and ``dict(**x)`` what ``x`` holds.
+            yield keyword.value, passed and (_WHOLE if keyword.arg else _HELD)
         return
     if isinstance(node, ast.Expr | ast.Delete | ast.Compare | ast.UnaryOp | ast.FormattedValue):
         reach = _READ
@@ -518,7 +525,7 @@ def _reached(
     ``reach`` is what may become of the value of ``code``, and ``declares``
     tells the setup() calls: what they are given is theirs. Without it,
     ``code`` is a function that has none, and the functions inside it count;
-    with it they do not, since each function of a file is gone through once.
+    with it they do not, since they are gone through on their own.
     A call comes with the names of the scopes in ``code`` that it is in.
     """
     changed: dict[str, int] = {}
@@ -532,7 +539,7 @@ def _reached(
                 changed[node.id] = max(how, changed.get(node.id, _READ))
         elif isinstance(node, ast.Call) and declares is not None and declares(node):
             calls.append((node, scopes))
-        elif not isinstance(node, _FUNCTIONS) or declares is None:
+        elif not isinstance(node, _FUNCTIONS) or declares is None or node is code:
             bound = _bound_names(node)
             within = (bound, *scopes) if bound else scopes
             for part, how in reversed([*_parts(node, reach)]):
@@ -601,14 +608,32 @@ def _written_arguments(call: ast.Call) -> Iterator[object]:
             yield keyword.arg
 
 
-def _setup_calls(tree: ast.Module) -> tuple[set[ast.AST], bool]:
+def _calling_scopes(tree: ast.Module, calls: set[ast.AST]) -> set[ast.AST]:
+    """The module and the functions that have one of ``calls``, or another that may declare."""
+    scopes: set[ast.AST] = set()
+    pending: list[tuple[ast.AST, ast.AST]] = [(tree, tree)]
+    while pending:
+        node, scope = pending.pop()
+        # The arguments that a function only passes on are not a project's.
+        passed_on = scope.args.kwarg if isinstance(scope, _FUNCTIONS) else None
+        given = {*_spread_names(node)} - {passed_on.arg if passed_on else ""}
+        if node in calls or given:
+            scopes.add(scope)
+        within = node if isinstance(node, _FUNCTIONS) else scope
+        pending.extend((child, within) for child in ast.iter_child_nodes(node))
+    return scopes
+
+
+def _setup_calls(tree: ast.Module) -> tuple[set[ast.AST], set[ast.AST], bool]:
     """The calls that declare a project, and whether the file has a ``setup`` function to call.
 
     A call declares one when it calls ``setup`` by its bare name, by a name
     an import or an assignment gives it (``from setuptools import setup as
     s``), or as an attribute of a module of setuptools or distutils. So does
     a call of any function that is given dependencies as setup() is. Any
-    other ``setup`` method is another function.
+    other ``setup`` method is another function. The calls of one that is
+    given a dict as its arguments, which can hold dependencies, are returned
+    apart.
     """
     functions = {"setup"}
     modules: set[str] = set()
@@ -656,16 +681,17 @@ def _setup_calls(tree: ast.Module) -> tuple[set[ast.AST], bool]:
                 modules |= assigned
 
     calls: set[ast.AST] = set()
+    possible: set[ast.AST] = set()
     for node in nodes:
         if isinstance(node, ast.Call):
             passed = () if _builds_table(node) else _written_arguments(node)
             if is_setup(node.func) or not _OPTIONS.isdisjoint(passed):
                 calls.add(node)
             elif isinstance(node.func, ast.Attribute) and node.func.attr == "setup":
-                has_setup |= any(kw.arg is None for kw in node.keywords)
+                possible |= {node} if any(kw.arg is None for kw in node.keywords) else set()
         elif isinstance(node, ast.Attribute):
             has_setup |= is_setup(node)
-    return calls, has_setup
+    return calls, possible, has_setup or bool(possible)
 
 
 def _evaluated(path: Path, *, record_failure: bool = False) -> _Names | None:
