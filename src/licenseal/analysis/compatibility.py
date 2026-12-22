@@ -10,6 +10,7 @@ from licenseal.analysis.risk import (
     _split_top_level,
     _strip_outer_parens,
     classify_risk,
+    nests_too_deep,
     split_exception,
     unrecognized_exception,
 )
@@ -86,6 +87,8 @@ def _project_compat_risk(project_spdx: str) -> RiskLevel:
     pair rule knows it, so its row would pass dependencies nothing was
     checked against.
     """
+    if nests_too_deep(project_spdx):
+        return RiskLevel.UNKNOWN
     expr = _strip_outer_parens(project_spdx.strip())
     if expr == "Proprietary" or (
         expr.startswith(_SOURCE_AVAILABLE_PROJECT_PREFIXES)
@@ -347,6 +350,8 @@ def _elect(project_risk: RiskLevel, project_leaf: str, dep_expr: str) -> _Outcom
       known one, and the worst pair conflict stands unless an arm of known
       risk is conflict-free.
     """
+    if nests_too_deep(dep_expr):
+        return _Outcome(RiskLevel.UNKNOWN, None, ["UNKNOWN"])
     expr = dep_expr.strip()
     unwrapped = _strip_outer_parens(expr)
     if unwrapped != expr:
@@ -409,6 +414,8 @@ def _project_pair_leaves(project_spdx: str) -> list[str]:
     Each leaf is returned in its current SPDX spelling, the form the pair
     entries key on.
     """
+    if nests_too_deep(project_spdx):
+        return ["UNKNOWN"]
     expr = _strip_outer_parens(project_spdx.strip())
     for sep in (" OR ", " AND "):
         parts = _split_top_level(expr, sep)

@@ -8,6 +8,7 @@ from licenseal.analysis.risk import (
     _ADDED_PERMISSION_EXCEPTIONS,
     _DEPRECATED_WITH_IDS,
     _LINKING_EXCEPTIONS,
+    _MAX_NESTING_DEPTH,
     DEPRECATED_SPDX_IDS,
     KNOWN_SPDX_IDS,
     classify_risk,
@@ -112,6 +113,24 @@ class TestClassifyRisk:
     )
     def test_classify(self, spdx_id: str, expected: RiskLevel):
         assert classify_risk(spdx_id) == expected
+
+
+class TestDeeplyNestedExpression:
+    """An expression nested deeper than the limit is UNKNOWN to every walk
+    that calls itself once for each level, at any depth."""
+
+    @staticmethod
+    def _nested(levels: int) -> str:
+        return "(GPL-3.0-only AND " * levels + "MIT" + ")" * levels
+
+    def test_expression_at_the_limit_is_read(self):
+        assert classify_risk(self._nested(_MAX_NESTING_DEPTH)) == RiskLevel.STRONG_COPYLEFT
+
+    @pytest.mark.parametrize("levels", [_MAX_NESTING_DEPTH + 1, 50_000])
+    def test_expression_over_the_limit_is_unknown(self, levels):
+        assert classify_risk(self._nested(levels)) == RiskLevel.UNKNOWN
+        assert classify_risk("(" * levels + "MIT" + ")" * levels) == RiskLevel.UNKNOWN
+        assert classify_risk("(" * levels) == RiskLevel.UNKNOWN
 
 
 class TestPatternBasedClassification:

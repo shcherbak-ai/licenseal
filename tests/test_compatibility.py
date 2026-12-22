@@ -14,6 +14,7 @@ from click.testing import CliRunner
 from licenseal.analysis.compatibility import (
     _check_compat,
     _project_compat_risk,
+    _project_pair_leaves,
     analyze,
     check_compatibility,
     is_recognised_project_license,
@@ -3621,3 +3622,24 @@ class TestRecognisedProjectLicense:
         # What judging against it would give: nothing can be decided.
         verdict = check_compatibility(project_license, _make_license_info("MIT")).verdict
         assert verdict == CompatibilityVerdict.UNKNOWN
+
+
+class TestDeeplyNestedLicense:
+    """Every walk over an expression stops at the nesting limit, also for a
+    caller that hands one over without normalizing it."""
+
+    _DEEP = "(GPL-3.0-only AND " * 5000 + "MIT" + ")" * 5000
+
+    def test_dependency_license_is_unknown(self):
+        for declared in (self._DEEP, "(" * 50_000 + "GPL-3.0-only" + ")" * 50_000):
+            result = check_compatibility("MIT", _make_license_info(declared))
+            assert result.verdict == CompatibilityVerdict.UNKNOWN
+            assert result.risk_level == RiskLevel.UNKNOWN
+
+    def test_project_license_is_not_recognised(self):
+        assert is_recognised_project_license(self._DEEP) is False
+        assert _project_compat_risk(self._DEEP) == RiskLevel.UNKNOWN
+        assert _project_pair_leaves(self._DEEP) == ["UNKNOWN"]
+
+    def test_conjunction_of_a_nested_entry_is_unknown(self):
+        assert conjoin_licenses(["(MIT OR " * 60 + "ISC" + ")" * 60, "Zlib"]) == "UNKNOWN"

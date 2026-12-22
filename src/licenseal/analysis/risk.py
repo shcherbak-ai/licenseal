@@ -423,7 +423,7 @@ def classify_risk(spdx_id: str) -> RiskLevel:
     Respects SPDX precedence (AND binds tighter than OR) and parenthesized
     grouping such as ``(MIT OR Apache-2.0) AND Unicode-DFS-2016``.
     """
-    if not spdx_id or spdx_id in ("UNKNOWN", "NOASSERTION"):
+    if not spdx_id or spdx_id in ("UNKNOWN", "NOASSERTION") or nests_too_deep(spdx_id):
         return RiskLevel.UNKNOWN
 
     expr = spdx_id.strip()

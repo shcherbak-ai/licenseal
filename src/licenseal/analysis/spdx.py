@@ -1209,6 +1209,8 @@ def _canonicalize_spdx_operands(expr: str) -> str:
 
 def _canon(expr: str) -> str:
     """Recursive worker for :func:`_canonicalize_spdx_operands`."""
+    if nests_too_deep(expr):
+        return "UNKNOWN"
     expr = _strip_outer_parens(expr.strip())
     or_parts = _split_top_level(expr, " OR ")
     if len(or_parts) > 1:
