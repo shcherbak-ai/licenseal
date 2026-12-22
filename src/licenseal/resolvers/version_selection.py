@@ -12,11 +12,12 @@ registries serve.
 from __future__ import annotations
 
 import functools
+import itertools
 import operator
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion
@@ -834,7 +835,7 @@ def _nuget_matcher(constraint: str) -> _Matcher | None:
 
 # Maven and Gradle.
 
-_MAVEN_TOKEN_RE = re.compile(r"\d+|[a-z]+")
+_MAVEN_TOKEN_RE = re.compile(r"[0-9]+|[a-z]+|[-_+]")
 _MAVEN_NOT_A_VERSION_RE = re.compile(r"[\s$,()\[\]]")
 _MAVEN_RELEASE_RANK = 6
 _MAVEN_QUALIFIER_RANKS = {
@@ -849,57 +850,81 @@ _MAVEN_QUALIFIER_RANKS = {
     "release": _MAVEN_RELEASE_RANK,
     "sp": 7,
 }
+_MAVEN_NEUTRAL_ENDS = frozenset({0, "-", "ga", "final", "release"})
 _MAVEN_SHORT_QUALIFIERS = {"a": "alpha", "b": "beta", "m": "milestone"}
 # Qualifiers Maven orders after a release and publishers use before one.
 _MAVEN_PRERELEASE_WORDS = frozenset({"dev", "pre", "preview", "eap", "ea", "nightly", "canary"})
-# One interval of a range. What its brackets hold is split afterwards.
-_MAVEN_INTERVAL_RE = re.compile(r"([\[(])([^\[\]()]*)([\])])")
+# One interval of a range. What its brackets hold is split afterwards. Gradle
+# also writes an exclusive end with the bracket that points away: ``]1.0,2.0[``.
+_MAVEN_INTERVAL_RE = re.compile(r"([\[(\]])([^\[\]()]*)([\])\[])")
 
+# Numbers and qualifiers, and ``-`` where a sub-version starts.
 _MavenTokens = tuple["int | str", ...]
 
 
+class _MavenVersion(NamedTuple):
+    text: str
+    tokens: _MavenTokens
+
+
 def _maven_tokens(text: str) -> _MavenTokens | None:
-    """Split a Maven version into numbers and lowercased qualifiers."""
+    """Split a Maven version into numbers and lowercased qualifiers.
+
+    A hyphen after a number starts a sub-version, and so does a qualifier
+    wherever it stands: ``1.0.rc1`` is ``1.0-rc1``. A number that follows a
+    qualifier belongs to it, whatever separates the two.
+    """
     text = text.strip().lower()
     if _MAVEN_NOT_A_VERSION_RE.search(text) or _has_oversized_number(text):
         return None
-    found = _MAVEN_TOKEN_RE.findall(text)
     tokens: list[int | str] = []
-    for index, part in enumerate(found):
+    for part in _MAVEN_TOKEN_RE.findall(text):
+        last = tokens[-1] if tokens else "-"
         if part.isdigit():
+            if last in _MAVEN_SHORT_QUALIFIERS:
+                # ``a1`` / ``b2`` / ``m3`` abbreviate alpha / beta / milestone.
+                tokens[-1] = _MAVEN_SHORT_QUALIFIERS[str(last)]
             tokens.append(int(part))
-        elif found[index + 1 : index + 2] and found[index + 1].isdigit():
-            # ``a1`` / ``b2`` / ``m3`` abbreviate alpha / beta / milestone.
-            tokens.append(_MAVEN_SHORT_QUALIFIERS.get(part, part))
-        else:
-            tokens.append(part)
+        elif part.isalpha():
+            tokens.extend([part] if last == "-" else ["-", part])
+        elif isinstance(last, int):
+            tokens.append("-")
     return tuple(tokens) or None
 
 
 def _maven_canonical(tokens: _MavenTokens) -> _MavenTokens:
-    """Drop what ends a version without changing it: ``1.0.0`` and ``1.0-ga`` are ``1``."""
-    end = len(tokens)
-    while end and _maven_item(tokens[end - 1], None) in ((1, 0, ""), (0, _MAVEN_RELEASE_RANK, "")):
-        end -= 1
-    return tokens[:end]
+    """Drop what ends a version, or a part of it before ``-``, without changing it.
+
+    ``1.0.0`` and ``1.0-ga`` are ``1``, and ``1.0.0-rc1`` is ``1-rc1``.
+    """
+    kept: list[int | str] = []
+    for item in (*tokens, "-"):
+        while item == "-" and kept and kept[-1] in _MAVEN_NEUTRAL_ENDS:
+            kept.pop()
+        kept.append(item)
+    return tuple(kept[:-1])
 
 
 def _maven_item(item: int | str | None, other: int | str | None) -> tuple[int, int, str]:
-    """Sort key of one token; a missing token is zero beside a number, a release otherwise."""
+    """Sort key of one token: a qualifier, then a sub-version, then a number.
+
+    A missing token is what ends a version without changing it: zero beside a
+    number, a release beside a qualifier, and an empty sub-version beside one.
+    """
     if item is None:
-        return (1, 0, "") if isinstance(other, int) else (0, _MAVEN_RELEASE_RANK, "")
+        item = 0 if isinstance(other, int) else "-" if other == "-" else "release"
     if isinstance(item, int):
-        return (1, item, "")
+        return (2, item, "")
+    if item == "-":
+        return (1, 0, "")
     rank = _MAVEN_QUALIFIER_RANKS.get(item)
     # An unknown qualifier sorts after every known one, alphabetically.
     return (0, 8, item) if rank is None else (0, rank, "")
 
 
-def _maven_cmp(left: _MavenTokens, right: _MavenTokens) -> int:
-    """Order two Maven versions: token by token, a number above any qualifier."""
-    for index in range(max(len(left), len(right))):
-        a = left[index] if index < len(left) else None
-        b = right[index] if index < len(right) else None
+def _maven_cmp(left: _MavenVersion, right: _MavenVersion) -> int:
+    """Order two Maven versions token by token."""
+    for a, b in itertools.zip_longest(left.tokens, right.tokens):
         key_a, key_b = _maven_item(a, b), _maven_item(b, a)
         if key_a != key_b:
             return -1 if key_a < key_b else 1
@@ -911,13 +936,10 @@ _maven_key = functools.cmp_to_key(_maven_cmp)
 
 def _maven_version(text: str) -> Any | None:
     tokens = _maven_tokens(text)
-    return None if tokens is None else _maven_key(_maven_canonical(tokens))
-
-
-def _maven_has_prefix(tokens: _MavenTokens, prefix: _MavenTokens) -> bool:
-    """Whether a version starts with ``prefix``; segments it leaves out are zero."""
-    return all(
-        (tokens[index] if index < len(tokens) else 0) == part for index, part in enumerate(prefix)
+    return (
+        None
+        if tokens is None
+        else _maven_key(_MavenVersion(text.strip(), _maven_canonical(tokens)))
     )
 
 
@@ -928,7 +950,7 @@ def _maven_is_prerelease(version: Any) -> bool:
             _MAVEN_QUALIFIER_RANKS.get(token, _MAVEN_RELEASE_RANK) < _MAVEN_RELEASE_RANK
             or token in _MAVEN_PRERELEASE_WORDS
         )
-        for token in version.obj
+        for token in version.obj.tokens
     )
 
 
@@ -994,17 +1016,23 @@ def _maven_intervals(spec: str) -> list[tuple[str, list[str], str]] | None:
 def _maven_matcher(constraint: str) -> _Matcher | None:
     """Maven ranges and Gradle's dynamic forms; a bare version is a minimum."""
     spec = constraint.strip()
-    if spec in ("+", "latest.release", "latest.integration"):
+    if spec.startswith("latest."):
         return lambda _version: True
+    strict, marker, _preferred = spec.partition("!!")
     if spec.startswith("=="):
         spec = f"[{spec[2:].strip()}]"
-    elif spec.endswith("!!"):
-        # Gradle's shorthand for a strict version.
-        spec = f"[{spec[:-2].strip()}]"
-    if spec.endswith(".+"):
-        prefix = _maven_tokens(spec[:-2])
-        return None if prefix is None else (lambda version: _maven_has_prefix(version.obj, prefix))
-    if spec[0] not in "[(":
+    elif marker:
+        # Gradle's shorthand for a strict version or range. What may follow is
+        # the version it prefers there, which does not narrow the range.
+        spec = strict if strict.endswith(("]", ")", "[", "+")) else f"[{strict.strip()}]"
+    if spec.endswith("+"):
+        # Gradle's prefix version, matched as text: ``1.+`` holds 1.10 and
+        # ``1.1+`` holds both 1.1 and 1.10.
+        prefix = spec[:-1]
+        if prefix and _maven_tokens(prefix) is None:
+            return None
+        return lambda version: version.obj.text.startswith(prefix)
+    if spec[0] not in "[(]":
         # Conflict resolution may raise a declared version, never lower it.
         minimum = _maven_version(spec)
         return None if minimum is None else _compare(">=", minimum)
