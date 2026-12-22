@@ -33,7 +33,7 @@ from pathlib import Path
 
 from licenseal.discovery._origin import UNRECORDED, is_own_by_name
 from licenseal.discovery._read import decode_text, record_unread_declaration
-from licenseal.discovery._tokens import UNENDED, UNPAIRED, Code, Range
+from licenseal.discovery._tokens import UNENDED, UNPAIRED, Code, Kind, Range
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.hex._erlang import (
     read_atom,
@@ -133,13 +133,14 @@ class _RebarConfigReader:
                 arguments += source[2:3]
             elif code.text(argument[0]) == "{":
                 origin = source_origin(code, *argument, self.config_dir, self.scan_root)
+                computed = computed or any(code.kind(at) is Kind.NAME for at in range(*argument))
                 break
             elif written := read_text(code, *argument):
                 version = version or written
             elif code.text(argument[0]) != "[":
                 # ``[raw]`` holds options that say nothing of the source.
                 computed = True
-        if not package or (computed and origin == ""):
+        if not package or (computed and origin in ("", UNRECORDED)):
             self.unread.append("a dependency with an argument that is not a literal")
             origin = UNRECORDED
         if origin is None:

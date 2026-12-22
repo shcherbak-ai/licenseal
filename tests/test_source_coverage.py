@@ -867,6 +867,98 @@ class TestLockfileAndManifestDisagree:
         assert _registry_requests() == []
 
 
+# Manifests that declare ``shared`` with a source that cannot be read.
+_UNREAD_SOURCES = {
+    "gemfile": [
+        _GEMFILE.format(argument)
+        for argument in ("version", "version || '1.0.0'", "*requirements", "**options")
+    ]
+    + [_GEMFILE.format(f'"~> 1.0", {source}') for source in ("options", "git: url", "path: DIR")],
+    "mix": [
+        _MIX_EXS.replace("{{:shared, {0}}}", entry)
+        for entry in (
+            "{:shared, Version.latest()}",
+            '{:shared, "~> 1.0", options()}',
+            "{:shared, git: url}",
+        )
+    ],
+    "rebar": [
+        f"{{deps, [{{shared, {value}}}]}}.\n"
+        for value in ("?VERSION", "{git, ?URL}", "{path, Dir}")
+    ],
+    "renv": [f"{_DESCRIPTION}Remotes: odd::shared\n"],
+    "packrat": [f"{_DESCRIPTION}Remotes: odd::shared\n"],
+    "poetry": [_POETRY.format("{git = 3}")],
+    "cargo": [_CARGO_TOML.format("{ git = 3 }")],
+}
+
+
+@pytest.mark.parametrize(
+    ("layout", "manifest"),
+    [(layout, text) for layout, texts in _UNREAD_SOURCES.items() for text in texts],
+)
+class TestSourceThatTheManifestCouldNotRead:
+    """A source that was not read is none: the lockfile's word on the package stands."""
+
+    @respx.mock
+    def test_registry_row_is_looked_up(self, tmp_path, layout, manifest):
+        fmt = _FORMATS[layout]
+        _write(tmp_path / fmt.manifest, manifest)
+        _write(tmp_path / fmt.lockfile, fmt.registry_lock)
+        _mock_registries()
+
+        result, data = _check_json(tmp_path, "--no-strict")
+
+        assert result.exit_code == 1
+        assert _rows(data) == [
+            (fmt.name, "", "1.0.0", data["dependencies"][0]["license"], fmt.manifest)
+        ]
+        assert data["summary"]["violations"] == 1
+        # What was not read of the manifest stays on record, and only that.
+        reasons = [diag["reason"] for diag in data["diagnostics"]]
+        assert not {_MISSING, _UNRECORDED} & set(reasons)
+        assert len(reasons) == (fmt.ecosystem != "r")
+
+    @respx.mock
+    def test_repository_row_keeps_its_repository(self, tmp_path, layout, manifest):
+        fmt = _FORMATS[layout]
+        _write(tmp_path / fmt.manifest, manifest)
+        _write(tmp_path / fmt.lockfile, fmt.sourced_lock)
+        _mock_registries()
+
+        _, data = _check_json(tmp_path)
+
+        version = data["dependencies"][0]["resolved_version"]
+        assert _rows(data) == [(fmt.name, fmt.locked, version, "UNKNOWN", fmt.manifest)]
+        assert not {_MISSING, _UNRECORDED} & {diag["reason"] for diag in data["diagnostics"]}
+        assert _registry_requests() == []
+
+    @respx.mock
+    def test_without_a_lockfile_the_source_is_unrecorded(self, tmp_path, layout, manifest):
+        fmt = _FORMATS[layout]
+        _write(tmp_path / fmt.manifest, manifest)
+        _mock_registries()
+
+        _, data = _check_json(tmp_path)
+
+        assert _rows(data) == [(fmt.name, UNRECORDED, "", "UNKNOWN", fmt.manifest)]
+        assert _registry_requests() == []
+
+    @respx.mock
+    def test_beside_a_declared_repository_both_are_rows(self, tmp_path, layout, manifest):
+        # The one that was not read can be the registry package of the lockfile.
+        fmt = _FORMATS[layout]
+        _project(tmp_path, fmt, manifest, fmt.registry_lock, fmt.sourced("team", "v9"))
+        _mock_registries()
+
+        _, data = _check_json(tmp_path)
+
+        assert [(row[1], row[2], row[4]) for row in _rows(data)] == [
+            ("", "1.0.0", f"a/{fmt.manifest}"),
+            (fmt.declared("team", "v9"), "", f"b/{fmt.manifest}"),
+        ]
+
+
 class TestSourcesThatAreNotRepositories:
     @respx.mock
     def test_path_is_compared_from_the_directory_of_each_file(self, tmp_path):

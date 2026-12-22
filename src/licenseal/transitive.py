@@ -372,7 +372,8 @@ def _covers(row: Dependency, declared: Dependency, declarations: list[Dependency
       lockfile of one project says nothing of what another one ships.
     * A registry row and a registry declaration are compared by version
       (:func:`_meets`). A registry row is never a declaration's with an
-      origin.
+      origin, unless that origin is one the manifest could not read: such a
+      declaration can be a registry one.
     * A row with an origin and a declaration with an origin are compared by
       source (:func:`_same_source`): one repository, URL, or path, whatever
       commit or hash each names.
@@ -383,8 +384,10 @@ def _covers(row: Dependency, declared: Dependency, declarations: list[Dependency
     """
     if not _serves(row, declared):
         return False
-    if declared.origin:
-        return _same_source(row, declared, declarations) if row.origin else False
+    if row.origin and declared.origin:
+        return _same_source(row, declared, declarations)
+    if declared.origin not in ("", UNRECORDED):
+        return False
     if row.origin and any(
         d.origin and _serves(row, d) and _same_source(row, d, declarations) is not False
         for d in declarations
@@ -435,7 +438,8 @@ def _with_declared_origins(
 
     Such a row is the registry package after all, beside the declared one:
 
-    * when a manifest also requires the package from the registry;
+    * when a manifest also requires the package from the registry, or names a
+      source that could not be read: that says nothing against the lockfile;
     * when a lockfile has a row with an origin for the package. It then tells
       the two apart: another package requires the registry's;
     * when the row is production's and only dev dependencies declare the
@@ -455,7 +459,7 @@ def _with_declared_origins(
         if row.depth or row.origin or any(_serves(other, row) for other in located.get(key, ())):
             return row.origin
         declared = [d for d in declarations.get(key, ()) if _serves(row, d)]
-        if any(not d.origin for d in declared):
+        if any(d.origin in ("", UNRECORDED) for d in declared):
             return ""
         return next((d.origin for d in declared if d.group == row.group), "")
 

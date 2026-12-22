@@ -1268,7 +1268,13 @@ class TestRebarConfigTerms:
         ]
         assert gaps == set()
 
-    @pytest.mark.parametrize("entry", ["{a, Vsn}", "{a, {pkg}}", "{a, {pkg, Name}}"])
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            *("{a, Vsn}", "{a, {pkg}}", "{a, {pkg, Name}}"),
+            *("{a, {git, ?URL}}", '{a, ".*", {git, Url, {tag, "v1"}}}', "{a, {path, Dir}}"),
+        ],
+    )
     def test_argument_that_is_not_a_literal(self, tmp_path, entry):
         rows, gaps = self._read(tmp_path, f"{{deps, [{entry}]}}.\n")
         assert (rows, gaps) == ([("a", "", "prod", UNRECORDED)], {_gap(_NOT_AN_ARGUMENT)})

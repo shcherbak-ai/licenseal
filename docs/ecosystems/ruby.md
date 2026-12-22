@@ -27,7 +27,7 @@ A gemspec dependency on a gem whose gemspec is in the project is the project's o
 These are reported as [off-registry dependencies](../concepts/off-registry.md):
 
 - `GIT`, `PATH`, and `PLUGIN SOURCE` specs in `Gemfile.lock`;
-- a `Gemfile` gem declared with a `git` / `github` / `gist` / `bitbucket` / `gitlab` / `path` option or block, or with a `git_source` the `Gemfile` defines. A gem whose options are in a variable counts as one, with an unrecorded source.
+- a `Gemfile` gem declared with a `git` / `github` / `gist` / `bitbucket` / `gitlab` / `path` option or block, or with a `git_source` the `Gemfile` defines. A gem whose options are in a variable counts as one, with an unrecorded source, unless `Gemfile.lock` records where it comes from.
 
 ## See also
 
