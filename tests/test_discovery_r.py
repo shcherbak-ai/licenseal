@@ -72,6 +72,16 @@ class TestParseDcf:
         # the record, then end the loop with current empty).
         assert parse_dcf("\n\nPackage: x\n\n") == [{"Package": "x"}]
 
+    def test_comment_line_is_not_part_of_the_field_around_it(self):
+        text = "# License: GPL-3\nImports:\n    cli,\n# see: the notes\n    rlang\n"
+        assert parse_dcf(text) == [{"Imports": "cli, rlang"}]
+
+    def test_value_of_very_many_lines(self):
+        # Copying the value for every line of it did not come to an end.
+        count = 300_000
+        (record,) = parse_dcf("Imports:\n" + "    a,\n" * count)
+        assert record["Imports"].count("a,") == count
+
 
 class TestParsePackageList:
     def test_name_and_constraint(self):

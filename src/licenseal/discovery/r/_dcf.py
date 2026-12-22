@@ -15,31 +15,31 @@ def parse_dcf(text: str) -> list[dict[str, str]]:
     Continuation lines (leading whitespace) are appended to the current field's
     value separated by a single space. Blank lines separate records. Field names
     are kept verbatim (case-sensitive, as R writes them). A line that is neither
-    a continuation nor a ``Field: value`` pair is skipped.
+    a continuation nor a ``Field: value`` pair is skipped, and so is a comment,
+    a line that starts with ``#``.
     """
-    records: list[dict[str, str]] = []
-    current: dict[str, str] = {}
-    last_field: str | None = None
+    # The lines of the value of each field. They are joined at the end: a
+    # value that grows line by line is copied for each of its lines.
+    records: list[dict[str, list[str]]] = [{}]
+    lines: list[str] | None = None
     for raw_line in text.splitlines():
-        if not raw_line.strip():
-            if current:
-                records.append(current)
-                current = {}
-                last_field = None
-            continue
-        if raw_line[0] in (" ", "\t"):
-            if last_field is not None:
-                current[last_field] = f"{current[last_field]} {raw_line.strip()}".strip()
-            continue
-        field, sep, value = raw_line.partition(":")
-        if not sep:
-            continue
-        field = field.strip()
-        current[field] = value.strip()
-        last_field = field
-    if current:
-        records.append(current)
-    return records
+        stripped = raw_line.strip()
+        if not stripped:
+            if records[-1]:
+                records.append({})
+                lines = None
+        elif raw_line[0] in (" ", "\t"):
+            if lines is not None:
+                lines.append(stripped)
+        elif raw_line[0] != "#":
+            field, sep, value = raw_line.partition(":")
+            if sep:
+                lines = records[-1][field.strip()] = [value.strip()]
+    return [
+        {field: " ".join(filter(None, value)) for field, value in record.items()}
+        for record in records
+        if record
+    ]
 
 
 def parse_package_list(value: str) -> list[tuple[str, str]]:
