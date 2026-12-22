@@ -669,6 +669,57 @@ class TestRegistryWalkPerEcosystem:
         assert rows == {"Exact": ("==1.0.0", False), "Child": ("==1.5.0", True)}
         assert missing == []
 
+    @pytest.mark.parametrize("first", ["a", "z"])
+    @pytest.mark.parametrize(
+        ("without_format", "with_format", "row"),
+        [
+            (
+                {
+                    "pom.xml": "<project><groupId>com.example</groupId><artifactId>app</artifactId>"
+                    "<version>1.0.0</version><dependencies><dependency>"
+                    "<groupId>com.example</groupId><artifactId>lib</artifactId>"
+                    "<version>1.0.0</version></dependency></dependencies></project>"
+                },
+                {
+                    "build.gradle": "dependencies {\n"
+                    "  testImplementation 'com.example:lib:1.0.0'\n}\n"
+                },
+                "com.example:lib",
+            ),
+            (
+                {"packages.config": '<packages><package id="Exact" version="1.0.0" /></packages>'},
+                {
+                    "App.csproj": '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
+                    '<PackageReference Include="Exact" Version="1.0.0" /></ItemGroup></Project>'
+                },
+                "Exact",
+            ),
+            (
+                {
+                    "Makefile": "PROJECT = app\nDEPS = exact\n"
+                    "dep_exact = hex 2.0.0\ninclude erlang.mk\n"
+                },
+                {"rebar.config": '{deps, [{exact, "2.0.0"}]}.\n'},
+                "exact",
+            ),
+        ],
+    )
+    @respx.mock
+    def test_declared_beside_a_manifest_with_no_lockfile_to_ask_for(
+        self, tmp_path: Path, without_format: dict, with_format: dict, row: str, first: str
+    ):
+        # Both declare one version, which is one row. The other one's own
+        # lockfile is missing all the same.
+        for directory, files in ((first, without_format), ("m", with_format)):
+            for name, content in files.items():
+                _write(tmp_path / directory / name, content)
+        self._mock_maven_graph()
+        self._mock_nuspecs()
+        self._mock_hex()
+        rows, missing = _scan(tmp_path)
+        assert row in rows
+        assert missing == [f"m/{name}" for name in with_format]
+
     @respx.mock
     def test_paket_dependencies_without_paket_lock(self, tmp_path: Path):
         (tmp_path / "paket.dependencies").write_text(

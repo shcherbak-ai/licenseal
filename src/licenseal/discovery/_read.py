@@ -347,6 +347,11 @@ def decode_lockfile_text(path: Path) -> str | None:
     return text
 
 
+# Manifests of tools that have no lockfile format licenseal reads. A project
+# that uses one cannot supply a lockfile, so none is asked of it.
+MANIFESTS_WITHOUT_LOCKFILE_FORMAT = frozenset({"pom.xml", "packages.config", "Makefile"})
+
+
 def record_missing_lockfile(manifest: Path, *, off_registry: bool = False) -> None:
     """Record that ``manifest`` declares dependencies no lockfile covers.
 

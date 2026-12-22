@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from licenseal.analysis.compatibility import is_recognised_project_license
 from licenseal.analysis.spdx import normalize_license, normalize_r_license
+from licenseal.discovery._read import MANIFESTS_WITHOUT_LOCKFILE_FORMAT
 from licenseal.discovery._walk import (
     scan_scope,
     shared_walk_cache,
@@ -203,7 +204,8 @@ def discover_all_dependencies(
     manifests declare with different version constraints is in
     ``deduped_deps`` once per constraint; two declarations with the same
     constraint are one entry that carries the extras of both and is PROD
-    when either is. ``local_filter_counts``
+    when either is, unless only one of their manifests can have a lockfile.
+    ``local_filter_counts``
     is keyed by ecosystem name (``"python"``, ``"npm"``, ``"rust"``, ``"go"``,
     ``"java"``) and holds the number of deps removed from each ecosystem
     because their name matched a workspace-local package. Ecosystems that
@@ -369,14 +371,24 @@ def _discover_all_dependencies(
     # not the registry package of the same name and takes no version from a
     # registry: its origin is part of the key, and its constraint is not.
     # A version that a pom.xml leaves to its parents is not known before the
-    # next stage reads them, and can be another one for each module.
-    index_by_key: dict[tuple[str, str, str, str, str], int] = {}
+    # next stage reads them, and can be another one for each module. A manifest
+    # that no lockfile can be asked of does not stand for one that lacks its
+    # lockfile: that is reported of each manifest, and the rows are merged then.
+    index_by_key: dict[tuple[str, str, str, str, str, bool], int] = {}
     unique: list[Dependency] = []
     for dep in deps:
         constraint = "" if dep.origin else dep.version_constraint.strip()
         left_open = dep.source.endswith("pom.xml") and (not constraint or "${" in constraint)
         module = dep.source if left_open and not dep.origin else ""
-        key = (dep.ecosystem.value, dep.registry_identity, constraint, dep.origin, module)
+        no_lockfile = PurePosixPath(dep.source).name in MANIFESTS_WITHOUT_LOCKFILE_FORMAT
+        key = (
+            dep.ecosystem.value,
+            dep.registry_identity,
+            constraint,
+            dep.origin,
+            module,
+            no_lockfile,
+        )
         existing_index = index_by_key.get(key)
         if existing_index is None:
             index_by_key[key] = len(unique)

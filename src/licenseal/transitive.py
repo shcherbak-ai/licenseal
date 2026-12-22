@@ -43,6 +43,7 @@ from licenseal._concurrency import map_with_context
 from licenseal._graph import compute_direct_ancestors, production_nodes
 from licenseal.discovery._origin import UNRECORDED, is_own_by_name, is_remote, same_source
 from licenseal.discovery._read import (
+    MANIFESTS_WITHOUT_LOCKFILE_FORMAT,
     decode_text,
     partly_read_files,
     record_missing_lockfile,
@@ -252,11 +253,6 @@ def flag_version_estimate(dep: Dependency) -> Dependency:
     return replace(dep, version_estimated=True)
 
 
-# Manifests of tools that have no lockfile format licenseal reads. A project
-# that uses one cannot supply a lockfile, so none is asked of it.
-_MANIFESTS_WITHOUT_LOCKFILE_FORMAT = frozenset({"pom.xml", "packages.config", "Makefile"})
-
-
 def _record_missing_lockfiles(project_path: Path, deps: list[Dependency]) -> None:
     """Record each manifest that declares one of ``deps`` as lacking a lockfile.
 
@@ -272,7 +268,7 @@ def _record_missing_lockfiles(project_path: Path, deps: list[Dependency]) -> Non
     for off_registry in (False, True):
         for source in sorted({d.source for d in deps if bool(d.origin) is off_registry}):
             manifest = _manifest_path(project_path, source)
-            if manifest is not None and manifest.name not in _MANIFESTS_WITHOUT_LOCKFILE_FORMAT:
+            if manifest is not None and manifest.name not in MANIFESTS_WITHOUT_LOCKFILE_FORMAT:
                 record_missing_lockfile(manifest, off_registry=off_registry)
 
 
@@ -1708,13 +1704,13 @@ def resolve_declared_versions(
     reactor = _read_reactor(project_path, exclude_paths)
     in_poms = _one_of_each(_pom_dependencies(project_path, reactor, client, pom_fetcher))
     return [
-        *(d for d in direct_deps if project_path / d.source not in reactor.poms),
         *(
             d
             for d in in_poms
             if (include_dev or d.group != DependencyGroup.DEV)
             and (d.origin or not reactor.find(d.name, d.version_constraint))
         ),
+        *(d for d in direct_deps if project_path / d.source not in reactor.poms),
     ]
 
 
