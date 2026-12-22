@@ -1,5 +1,5 @@
 """Pre-commit check: new releases stay out of the lockfiles for a week, and no
-locked version has an advisory at osv.dev.
+locked or pinned version has an advisory at osv.dev.
 
 A release enters the lockfiles only ``COOLDOWN_DAYS`` after its upload, when a
 compromised one has been found and removed. uv takes the cutoff from
@@ -15,11 +15,15 @@ check warns of it while the cooldown would hold the release out, and then fails
 until it is removed.
 
 It asks osv.dev for the advisories of each version of ``uv.lock``,
-``package-lock.json`` and ``.github/docs-constraints.txt``. A known
-vulnerability or a report of a malicious package fails the check, but for the
-advisories of ``ACCEPTED_ADVISORIES``, with their reasons. A report of a
-malicious package (``MAL-``) is never accepted, and an accepted advisory of no
-locked version fails the check.
+``package-lock.json`` and ``.github/docs-constraints.txt``, and of what the
+project pins outside a lockfile: the uv of the workflows (``UV_VERSION``) and
+of the stress image, and the ``uv_build`` of that uv, which builds the wheel. A
+known vulnerability or a report of a malicious package fails the check, but for
+the advisories of ``ACCEPTED_ADVISORIES``, with their reasons. A report of a
+malicious package (``MAL-``) is never accepted, and an accepted advisory of
+none of these versions fails the check. An advisory that osv.dev does not hold
+for a version of a PyPI or npm package, such as one recorded for a source
+repository alone or not reviewed yet, is not found here.
 
 It runs at each commit, as an advisory can come out between two commits. CI
 skips it (``SKIP``), where its result would depend on the day rather than on
@@ -41,13 +45,16 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+
 ROOT = Path(__file__).resolve().parent.parent
 
 # How many days a release stays out of the lockfiles after its upload:
 # `[tool.uv] exclude-newer` of pyproject.toml and `min-release-age` of .npmrc.
 COOLDOWN_DAYS = 7
 
-# The advisories of locked versions that the check accepts, by their IDs at
+# The advisories of checked versions that the check accepts, by their IDs at
 # osv.dev, with the reasons: a vulnerability that no version the ranges admit
 # fixes. A report of a malicious package (MAL-) is never accepted.
 ACCEPTED_ADVISORIES: dict[str, str] = {
@@ -63,6 +70,10 @@ OSV_QUERY_BATCH = "https://api.osv.dev/v1/querybatch"
 # A pin of the documentation site's tools: `name==version`, with the environment
 # marker that uv writes where the pinned version depends on the Python version.
 _PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;]+)(?:\s*;.*)?")
+
+# The uv of a workflow that installs it, and of the stress image.
+_WORKFLOW_UV = re.compile(r'^  UV_VERSION: "(\d+\.\d+\.\d+)"$', re.MULTILINE)
+_IMAGE_UV = re.compile(r"^FROM ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)-", re.MULTILINE)
 
 
 class _CheckError(Exception):
@@ -151,12 +162,45 @@ def _cooldown(pyproject: dict, lock: dict, now: datetime.datetime) -> tuple[list
     return findings, warnings
 
 
-def _locked_packages(lock: dict) -> list[tuple[str, str, str]]:
-    """The ``(ecosystem, name, version)`` of each locked version: the registry
-    packages of ``uv.lock``, the packages of ``package-lock.json``, and the
-    pins of the documentation site's tools in ``.github/docs-constraints.txt``.
+def _pinned_uv(pyproject: dict) -> set[tuple[str, str]]:
+    """The ``(name, version)`` of each uv that the project pins, in the
+    workflows and in the stress image, and of the build backend.
+
+    uv builds the wheel with the ``uv_build`` that it holds, of its own version,
+    where ``[build-system] requires`` admits that version. Where not, it takes
+    another at the build, which nothing names.
     """
-    python = {
+    pins = {}
+    for path in sorted((ROOT / ".github" / "workflows").iterdir()):
+        text = path.read_text(encoding="utf-8")
+        if "astral-sh/setup-uv@" in text:
+            pins[path] = _WORKFLOW_UV.findall(text)
+    image = ROOT / "scripts" / "stress" / "Dockerfile"
+    pins[image] = _IMAGE_UV.findall(image.read_text(encoding="utf-8"))
+    for path, found in pins.items():
+        if not found:
+            raise _CheckError(f"{path.relative_to(ROOT).as_posix()}: cannot read its uv version.")
+    versions = {version for found in pins.values() for version in found}
+    requires = [Requirement(text) for text in pyproject["build-system"]["requires"]]
+    if [canonicalize_name(requirement.name) for requirement in requires] != ["uv-build"]:
+        raise _CheckError("pyproject.toml: [build-system] requires: the check knows uv_build only.")
+    for version in sorted(versions):
+        if version not in requires[0].specifier:
+            raise _CheckError(
+                f"pyproject.toml: [build-system] requires {requires[0]}: admit {version}, the "
+                "version of a pinned uv, which would otherwise pick another uv_build at the "
+                "build, one that nothing checks."
+            )
+    return {(name, version) for name in ("uv", "uv-build") for version in versions}
+
+
+def _checked_packages(pyproject: dict, lock: dict) -> list[tuple[str, str, str]]:
+    """The ``(ecosystem, name, version)`` of each locked or pinned version: the
+    registry packages of ``uv.lock``, the packages of ``package-lock.json``, the
+    pins of the documentation site's tools in ``.github/docs-constraints.txt``,
+    and uv with its build backend.
+    """
+    python = _pinned_uv(pyproject) | {
         (package["name"], package["version"])
         for package in lock["package"]
         if "registry" in package.get("source", {})
@@ -182,11 +226,11 @@ def _locked_packages(lock: dict) -> list[tuple[str, str, str]]:
 
 
 def _advisories(packages: list[tuple[str, str, str]]) -> tuple[list[str], set[str]]:
-    """Ask osv.dev for the advisories of the locked versions: known
-    vulnerabilities, and reports of malicious packages.
+    """Ask osv.dev for the advisories of the versions: known vulnerabilities,
+    and reports of malicious packages.
 
-    Returns each locked version with advisories that ``ACCEPTED_ADVISORIES``
-    does not accept, and the IDs of all the advisories found.
+    Returns each version with advisories that ``ACCEPTED_ADVISORIES`` does not
+    accept, and the IDs of all the advisories found.
     """
     queries = [
         {"package": {"ecosystem": ecosystem, "name": name}, "version": version}
@@ -205,7 +249,7 @@ def _advisories(packages: list[tuple[str, str, str]]) -> tuple[list[str], set[st
             f"Cannot ask osv.dev for advisories: {e}. Offline: SKIP=advisories git commit"
         ) from None
     if len(results) != len(packages):
-        raise _CheckError("osv.dev did not answer for each locked version.")
+        raise _CheckError("osv.dev did not answer for each version.")
     found = []
     seen: set[str] = set()
     for (ecosystem, name, version), result in zip(packages, results, strict=True):
@@ -231,7 +275,7 @@ def main() -> int:
         cooldown_findings, warnings = _cooldown(
             pyproject, lock, datetime.datetime.now(datetime.UTC)
         )
-        advisories, seen = _advisories(_locked_packages(lock))
+        advisories, seen = _advisories(_checked_packages(pyproject, lock))
     except _CheckError as e:
         print(e)
         return 1
@@ -243,8 +287,8 @@ def main() -> int:
         f"The cooldown: a release enters the lockfiles {COOLDOWN_DAYS} days after its upload": (
             cooldown_findings
         ),
-        "Advisories of locked versions (osv.dev)": advisories,
-        "ACCEPTED_ADVISORIES: advisories of no locked version, to remove": sorted(
+        "Advisories of locked and pinned versions (osv.dev)": advisories,
+        "ACCEPTED_ADVISORIES: advisories of no locked or pinned version, to remove": sorted(
             ACCEPTED_ADVISORIES.keys() - seen
         ),
     }
@@ -265,8 +309,9 @@ def main() -> int:
     if any(findings.values()):
         return 1
     print(
-        f"New releases stay out of the lockfiles for {COOLDOWN_DAYS} days, and no locked "
-        "version has an advisory" + (", but for those accepted." if ACCEPTED_ADVISORIES else ".")
+        f"New releases stay out of the lockfiles for {COOLDOWN_DAYS} days, and no locked or "
+        "pinned version has an advisory"
+        + (", but for those accepted." if ACCEPTED_ADVISORIES else ".")
     )
     return 0
 

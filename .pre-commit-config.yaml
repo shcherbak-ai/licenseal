@@ -87,13 +87,14 @@ repos:
         entry: uv lock --check
         language: system
         pass_filenames: false
-      # New releases stay out of the lockfiles for a week, and no locked
-      # version has an advisory at osv.dev, but for its ACCEPTED_ADVISORIES.
+      # New releases stay out of the lockfiles for a week, and neither a locked
+      # version nor the pinned uv has an advisory at osv.dev, but for its
+      # ACCEPTED_ADVISORIES.
       # At each commit, as an advisory comes out without a change to a file.
       # CI skips it (SKIP), where its result would depend on the day, not on
       # the commit. Verbose, for its warnings, which do not fail it.
       - id: advisories
-        name: release cooldown, and no advisories of locked versions
+        name: release cooldown, and no advisories of locked and pinned versions
         entry: uv run python scripts/check_advisories.py
         language: system
         pass_filenames: false

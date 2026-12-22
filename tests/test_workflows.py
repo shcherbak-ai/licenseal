@@ -95,3 +95,15 @@ def test_a_job_names_the_jobs_and_outputs_it_reads(name: str):
         for needed, output in re.findall(r"\bneeds\.([\w-]+)\.outputs\.([\w-]+)", str(job)):
             assert needed in needs
             assert output in jobs[needed]["outputs"]
+
+
+def test_every_workflow_installs_the_one_version_of_uv():
+    # The version of UV_VERSION is the one whose advisories
+    # scripts/check_advisories.py asks for, so no step names another.
+    uses = [
+        (workflow["env"]["UV_VERSION"], step["with"]["version"])
+        for workflow in _WORKFLOWS.values()
+        for step in _steps(workflow)
+        if "setup-uv@" in step.get("uses", "")
+    ]
+    assert uses == [(uses[0][0], "${{ env.UV_VERSION }}")] * len(uses)
