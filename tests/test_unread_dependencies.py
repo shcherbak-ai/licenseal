@@ -478,6 +478,28 @@ class TestNuspecWalk:
         assert gaps == [("App.csproj", _unread("Deep 2.0.0"))]
         assert not deeper.called
 
+    @pytest.mark.parametrize("listed", [("Link1", "Shared"), ("Shared", "Link1")])
+    @respx.mock
+    def test_depth_is_the_shortest_path_whatever_the_listing_order(
+        self, tmp_path: Path, monkeypatch, listed: tuple[str, str]
+    ):
+        # Root -> Shared -> Leaf, and Root -> Link1 -> Link2 -> Shared: at the
+        # end of the chain Shared is at the limit, below the root it is not.
+        monkeypatch.setattr(nuget, "_NUSPEC_WALK_MAX_DEPTH", 3)
+
+        def entry(name: str) -> str:
+            return f'<dependency id="{name}" version="1.0.0" />'
+
+        self._project(tmp_path)
+        self._nuspec("Root", "1.0.0", "".join(entry(name) for name in listed))
+        self._nuspec("Link1", "1.0.0", entry("Link2"))
+        self._nuspec("Link2", "1.0.0", entry("Shared"))
+        self._nuspec("Shared", "1.0.0", entry("Leaf"))
+        self._nuspec("Leaf", "1.0.0")
+        rows, gaps = _scan(tmp_path)
+        assert rows == dict.fromkeys(("Root", "Link1", "Link2", "Shared", "Leaf"), "==1.0.0")
+        assert gaps == []
+
     @respx.mock
     def test_package_of_the_project_itself_is_not_recorded(self, tmp_path: Path):
         # A sibling project is not published, so its nuspec is never served;

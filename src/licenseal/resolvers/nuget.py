@@ -47,6 +47,7 @@ the on-disk ``.csproj``, is untrusted input.
 from __future__ import annotations
 
 import json
+from collections import deque
 from typing import cast
 from xml.etree.ElementTree import Element  # nosec B405
 
@@ -443,10 +444,10 @@ def resolve_nuget_license(
     return _resolve_via_deps_dev(dep, pinned, client, json_fetcher)
 
 
-# Cap on recursion depth for the nuspec walker. .NET dep graphs rarely
-# go this deep in practice; the cap is defensive against cycles that
-# slipped past the visited-set (shouldn't happen, but cheap to enforce).
-# A package at the cap is reported, and its own dependencies as unread.
+# How many levels below the root the nuspec walker reads. .NET dep graphs
+# rarely go this deep in practice; the cap bounds what a registry response can
+# make a scan request. A package at the cap is reported, and its own
+# dependencies as unread.
 _NUSPEC_WALK_MAX_DEPTH = 32
 
 
@@ -457,7 +458,7 @@ def fetch_nuget_dependencies(
     *,
     fetcher: Fetcher = fetch_registry_text,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str, str, str]], list[tuple[str, str]]]:
-    """Walk a NuGet dep subgraph by recursively reading ``.nuspec`` files.
+    """Walk a NuGet dep subgraph breadth-first by reading ``.nuspec`` files.
 
     Replaces the previous deps.dev ``GetDependencies`` call: deps.dev's
     docs and probing both confirm the endpoint is only available for
@@ -477,8 +478,10 @@ def fetch_nuget_dependencies(
     ``unread`` lists the packages of the subgraph, the root included, whose
     own dependencies could not be read: the ``.nuspec`` could not be
     fetched or parsed in full, the package has no version to fetch one for,
-    or it sits at :data:`_NUSPEC_WALK_MAX_DEPTH`. The rest of the subgraph
-    is still returned: an unread package trims its own branch only.
+    or its shortest path from the root is :data:`_NUSPEC_WALK_MAX_DEPTH`
+    long. The rest of the subgraph is still returned: an unread package trims
+    its own branch only. A package is visited once, at that shortest path, so
+    the order a ``.nuspec`` lists its dependencies in changes nothing.
 
     No conflict resolution: when a transitive appears under multiple
     requested versions through different paths, ALL are emitted. The
@@ -486,15 +489,19 @@ def fetch_nuget_dependencies(
     the licenseal posture (lockfile-equivalent enumeration, not
     runtime resolution).
     """
-    visited: set[tuple[str, str]] = set()
+    # The SELF root is no node, but its key is visited: a package can depend on
+    # itself through others.
+    visited: set[tuple[str, str]] = {(_key(name), version)}
     nodes: list[tuple[str, str]] = []
     edges: list[tuple[str, str, str, str]] = []
     unread: list[tuple[str, str]] = []
 
-    def _walk(parent_name: str, parent_version: str, depth: int) -> None:
+    queue = deque([(name, version, 0)])
+    while queue:
+        parent_name, parent_version, depth = queue.popleft()
         if not parent_version or depth >= _NUSPEC_WALK_MAX_DEPTH:
             unread.append((parent_name, parent_version))
-            return
+            continue
         text = _fetch_nuspec(parent_name, parent_version, client, fetcher)
         children, complete = _dependencies_from_nuspec(text) if text else ([], False)
         if not complete:
@@ -505,15 +512,8 @@ def fetch_nuget_dependencies(
             child_version = _resolve_version(child_name, declared, client, fetcher) or ""
             edges.append((parent_name, parent_version, child_name, child_version))
             key = (_key(child_name), child_version)
-            if key in visited:
-                continue
-            visited.add(key)
-            nodes.append((child_name, child_version))
-            _walk(child_name, child_version, depth + 1)
-
-    # The SELF root itself isn't emitted as a node (caller already has
-    # the direct dep), but its key is marked visited so a self-cycle
-    # (rare but legal) doesn't recurse forever.
-    visited.add((_key(name), version))
-    _walk(name, version, 0)
+            if key not in visited:
+                visited.add(key)
+                nodes.append((child_name, child_version))
+                queue.append((child_name, child_version, depth + 1))
     return (nodes, edges, unread)
