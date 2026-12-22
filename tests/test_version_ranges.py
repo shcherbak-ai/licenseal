@@ -1101,7 +1101,8 @@ class TestNugetRange:
         assert (parsed.minimum, parsed.exact, parsed.floating) == (minimum, exact, floating)
 
     @pytest.mark.parametrize(
-        "constraint", ["", "(1.0)", "(,)", "[x]", "[1.0,x]", "$(Version)", "1.0.0*", "^1.0"]
+        "constraint",
+        ["", "(1.0)", "(,)", "[x]", "[1.0,x]", "[1.0,1.5,2.0]", "$(Version)", "1.0.0*", "^1.0"],
     )
     def test_not_a_range(self, constraint):
         assert parse_nuget_range(constraint) is None
