@@ -21,7 +21,7 @@ What licenseal reads in a Python project. The rules that hold for every ecosyste
 
 These count as dev dependencies:
 
-- an extra, a dependency group, or a Poetry group named `dev`, `test`, `tests`, `testing`, `lint`, `ci`, or `docs`, and a dependency group one of those includes;
+- an extra, a dependency group, a Poetry group, or a Pipenv package category named `dev`, `test`, `tests`, `testing`, `lint`, `ci`, or `docs`, and a dependency group one of those includes;
 - a requirements file whose name has one of those words set off by `-` or `_` (`requirements-dev.txt`);
 - `Pipfile` `dev-packages`.
 

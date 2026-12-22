@@ -1668,3 +1668,56 @@ class TestPoetryDictVersion:
                 True,
             )
         ]
+
+
+def _write_tree(root: Path, files: dict[str, str]) -> None:
+    for name, content in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(content), encoding="utf-8", newline="\n")
+
+
+def _scan(root: Path, files: dict[str, str]) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """``(name, constraint or origin, group)`` of each dependency of a tree, and the gaps."""
+    _write_tree(root, files)
+    with collect_read_diagnostics() as diags:
+        deps, _ = discover_all_dependencies(root)
+    return (
+        sorted((d.name, d.origin or d.version_constraint, d.group.value) for d in deps),
+        [d.reason for d in diags if d.is_gap],
+    )
+
+
+class TestPipfileCategories:
+    def test_every_other_table_is_a_category(self, tmp_path):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "Pipfile": """\
+                    [[source]]
+                    name = "pypi"
+                    url = "https://pypi.org/simple"
+                    [requires]
+                    python_version = "3.12"
+                    [scripts]
+                    serve = "python -m app"
+                    [pipenv]
+                    allow_prereleases = true
+                    [packages]
+                    alpha = "*"
+                    [dev-packages]
+                    pytest = "*"
+                    [worker]
+                    beta = "==1.0"
+                    [Docs]
+                    sphinx = { git = "https://example.org/sphinx" }
+                    """
+            },
+        )
+        assert rows == [
+            ("alpha", "", "prod"),
+            ("beta", "==1.0", "prod"),
+            ("pytest", "", "dev"),
+            ("sphinx", "git+https://example.org/sphinx", "dev"),
+        ]
+        assert gaps == []

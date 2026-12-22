@@ -6,6 +6,7 @@ import textwrap
 
 import pytest
 
+from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery.python.lockfiles import (
     find_python_lockfiles,
     parse_pipfile_lock,
@@ -1486,3 +1487,35 @@ class TestParsePipfileLock:
         assert by_name["pytest"].depth == 0
         assert by_name["iniconfig"].depth == 1
         assert by_name["iniconfig"].group == DependencyGroup.DEV
+
+    def test_package_categories(self, tmp_path):
+        path = self._write(
+            tmp_path,
+            """\
+            {
+                "_meta": {"pipfile-spec": 6},
+                "default": {"click": {"version": "==8.3.3"}},
+                "develop": {"pytest": {"version": "==8.0.0"}},
+                "worker": {"celery": {"version": "==5.0"}, "click": {"version": "==8.3.3"}},
+                "Docs": {"sphinx": {"git": "https://example.org/sphinx", "ref": "abc"}},
+                "broken": 1,
+                "partly": {"bad": 1, "good": {"version": "==1.0"}}
+            }
+            """,
+        )
+        with collect_read_diagnostics() as diags:
+            deps = parse_pipfile_lock(path, {"celery"}, {"sphinx"}, include_dev=True)
+        assert [(d.name, d.origin, d.group.value, d.depth) for d in deps] == [
+            ("click", "", "prod", 1),
+            ("pytest", "", "dev", 1),
+            ("celery", "", "prod", 0),
+            ("click", "", "prod", 1),
+            ("sphinx", "git+https://example.org/sphinx@abc", "dev", 0),
+            ("good", "", "prod", 1),
+        ]
+        assert [d.reason for d in diags if d.is_gap] == [
+            "a package category has an unexpected type; ignored",
+            "an entry of a package category has an unexpected type; ignored",
+        ]
+        without_dev = parse_pipfile_lock(path, set(), set(), include_dev=False)
+        assert {d.name for d in without_dev} == {"click", "celery", "good"}

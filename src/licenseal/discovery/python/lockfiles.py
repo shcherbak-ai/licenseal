@@ -27,8 +27,9 @@ field a build plugin fills in) is reported like any other.
 
 Pipfile.lock has no per-package dependency graph (each entry only carries
 ``version`` / ``hashes`` / ``markers``), so its attribution falls back to
-the section the entry lives in: ``default`` is PROD, ``develop`` is DEV.
-Without edges, transitive ancestors stay empty for that format.
+the section the entry lives in: ``default`` is PROD, ``develop`` is DEV, and
+a package category is one or the other by its name. Without edges,
+transitive ancestors stay empty for that format.
 
 A package a lockfile takes from a git repository, a direct URL, or a path
 that the scan does not read is not a PyPI release. Its row carries an
@@ -562,6 +563,9 @@ def parse_poetry_lock(
     return out
 
 
+_PIPFILE_LOCK_GROUPS = {"default": DependencyGroup.PROD, "develop": DependencyGroup.DEV}
+
+
 def parse_pipfile_lock(
     path: Path,
     prod_root_names: set[str],
@@ -571,9 +575,10 @@ def parse_pipfile_lock(
 ) -> list[Dependency]:
     """Parse a ``Pipfile.lock`` (Pipenv) into a flat dep list.
 
-    Pipfile.lock is JSON with two top-level sections — ``default`` (PROD)
-    and ``develop`` (DEV). Each entry's ``version`` field is already in
-    PEP 440 specifier form (``"==2.31.0"``) — used as-is.
+    Pipfile.lock is JSON with a top-level section for each list of the
+    Pipfile — ``default`` (PROD), ``develop`` (DEV), and one with the name of
+    each package category — beside ``_meta``. Each entry's ``version`` field
+    is already in PEP 440 specifier form (``"==2.31.0"``) — used as-is.
 
     Unlike uv.lock / poetry.lock, Pipfile.lock entries don't list their
     own dependencies, so there's no edge graph to BFS over. Group comes
@@ -598,14 +603,15 @@ def parse_pipfile_lock(
 
     out: list[Dependency] = []
     total = read = 0
-    # Both sections are read whatever ``include_dev`` is, so a malformed
+    # Every section is read whatever ``include_dev`` is, so a malformed
     # ``develop`` section is on record in either mode; only its rows are gated.
-    for section, group in (
-        ("default", DependencyGroup.PROD),
-        ("develop", DependencyGroup.DEV),
-    ):
-        entry_of = f'an entry of "{section}"'
-        entries = typed_field(path, data, section, dict, f'"{section}"') or {}
+    for section in data:
+        if section == "_meta":
+            continue
+        group = _PIPFILE_LOCK_GROUPS.get(section, group_for(section))
+        table = f'"{section}"' if section in _PIPFILE_LOCK_GROUPS else "a package category"
+        entry_of = f"an entry of {table}"
+        entries = typed_field(path, data, section, dict, table) or {}
         total += len(entries)
         for name, raw in entries.items():
             if not isinstance(raw, dict):

@@ -182,7 +182,7 @@ A direct dependency must resolve to one version in both modes: the registry walk
 - Production takes precedence on every path: a `dev` direct dep that a `prod` direct dep reaches is `prod`.
 - `--dev` only adds rows; it must never turn a row that `--no-dev` reports as `prod` into `dev`.
 - In the registry walks attribution is per resolved version, not per name.
-- `Pipfile.lock` carries no per-package edges, so group is attributed by section (`default` → PROD, `develop` → DEV) and `direct_ancestors` stays empty.
+- `Pipfile.lock` carries no per-package edges, so group is attributed by section (`default` → PROD, `develop` → DEV, a package category by its name) and `direct_ancestors` stays empty.
 
 **Lockfiles.**
 
