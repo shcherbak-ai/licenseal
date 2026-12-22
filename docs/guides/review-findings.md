@@ -62,7 +62,7 @@ The same error appears when the scan leaves the dependency out: a dev dependency
 
 ## A dependency with no version
 
-A flagged registry dependency with no resolved version gets no entry, since there is no version to key one on; a stderr `Note:` names it. The usual cause is a typo in the manifest, a yanked release, or a version the registry does not have. Correct the declaration so that the version resolves: see [Which version is reported](../concepts/version-resolution.md#which-version-is-reported).
+A flagged registry dependency with no resolved version gets no entry, since there is no version to key one on; a stderr `Note:` names it. The usual cause is a typo in the manifest, or a range that no published version satisfies. Correct the declaration so that the version resolves: see [Which version is reported](../concepts/version-resolution.md#which-version-is-reported).
 
 ## An off-registry dependency
 
