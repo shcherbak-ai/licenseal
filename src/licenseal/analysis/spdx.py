@@ -7,13 +7,18 @@ from collections.abc import Iterable
 from string import ascii_lowercase, ascii_uppercase
 from urllib.parse import urlsplit
 
-from licenseal.analysis.risk import DEPRECATED_SPDX_IDS, KNOWN_SPDX_IDS, nests_too_deep
+from licenseal.analysis.risk import (
+    DEPRECATED_SPDX_IDS,
+    KNOWN_SPDX_IDS,
+    classify_risk,
+    nests_too_deep,
+)
+from licenseal.models import RiskLevel
 
 # Longest license string that is normalized; a longer one is UNKNOWN and
 # goes to manual review. A registry field is bounded only by the
-# response-size cap, and two steps below take quadratic time on a hostile
-# string: `_SLASH_OR_RE` on a slash plus a long whitespace run, and peeling
-# deeply nested redundant parens. Identifiers, aliases, classifiers and
+# response-size cap, and peeling deeply nested redundant parens takes
+# quadratic time on a hostile string. Identifiers, aliases, classifiers and
 # SPDX expressions are far shorter than this.
 _MAX_LICENSE_LENGTH = 1000
 
@@ -33,10 +38,14 @@ _INNER_PAREN_SPACE_RE = re.compile(r"(?<=\()\s+|\s+(?=\))")
 # string: the SPDX ID character set, with the optional ``+`` suffix.
 _OPERAND_TOKEN_RE = re.compile(r"^[A-Za-z0-9.-]+\+?$")
 
-# Cargo's pre-SPDX convention used `/` as a synonym for `OR` in license fields,
-# producing strings like `MIT/Apache-2.0`. Many older crates still publish this
-# form. Translate it to the SPDX equivalent before further processing.
-_SLASH_OR_RE = re.compile(r"\s*/\s*")
+# The comma between a license name and its version: ``GPL, version 2``,
+# ``GNU General Public License, v2``, ``LGPL, 2.1``. It is part of the name and
+# separates no license. A bare number counts only when nothing follows it, and
+# after a version the comma does separate (``GPL 2, 3``).
+_VERSION_COMMA_RE = re.compile(
+    r"(?<!\d),\s*(?=(?:version|ver|v)\.?\s*\d|\d+(?:\.\d+)*\+?\s*(?:[,/)]|$))",
+    re.IGNORECASE,
+)
 
 # Publisher conventions that point at a bundled license file rather than
 # declaring a license identifier:
@@ -61,6 +70,9 @@ _LICENSE_FILENAME_RE = re.compile(
     r"^(?:licen[cs]e|copying)(?:\.\w+)?$",
     re.IGNORECASE,
 )
+# A string that is a pointer to one file and nothing else. Its slashes are
+# those of a path.
+_FILE_PATH_POINTER_RE = re.compile(r"^see\s+(?:licen[cs]e\s+in\s+)?\S+$", re.IGNORECASE)
 
 # SPDX `LicenseRef-*` is the namespace for project-defined custom license
 # references — by definition opaque to a generic classifier, so route to
@@ -867,14 +879,30 @@ _LISTED_IDS_BY_LOWERCASE: dict[str, str] = {
     )
 }
 
-# A license abbreviation and a version, the way package metadata writes them
-# next to each other: ``GPL-3``, ``GPL-v3``, ``EPL v1``, ``LGPL version 2.1``,
-# ``GNU AGPL 3``. ``name`` holds no digit, so it ends where the version starts.
-_ABBREVIATION_AND_VERSION_RE = re.compile(
+# The name of a license family and a version, the way package metadata writes
+# them next to each other: ``GPL-3``, ``GPL-v3``, ``EPL v1``, ``LGPL version
+# 2.1``, ``GNU AGPL 3``, ``GNU General Public License v. 2``. ``name`` holds no
+# digit, so it ends where the version starts.
+_FAMILY_AND_VERSION_RE = re.compile(
     r"^(?P<name>[a-z][a-z\s._-]*)(?P<version>\d+(?:\.\d+)*)(?P<suffix>\+|-only|-or-later)?$",
     re.IGNORECASE,
 )
 _VERSION_WORDS = ("version", "ver", "v")
+# The abbreviation each license family is listed under, by the family's name.
+_FAMILY_ABBREVIATIONS: dict[str, str] = {
+    "affero general public license": "agpl",
+    "apache license": "apache",
+    "apache software license": "apache",
+    "common development and distribution license": "cddl",
+    "eclipse public license": "epl",
+    "european union public licence": "eupl",
+    "european union public license": "eupl",
+    "general public license": "gpl",
+    "lesser general public license": "lgpl",
+    "library general public license": "lgpl",
+    "mozilla public license": "mpl",
+    "open software license": "osl",
+}
 
 
 def _listed_license_id(text: str) -> str:
@@ -894,14 +922,15 @@ def is_listed_license(license_id: str) -> bool:
     return license_id == "LicenseRef-Public-Domain" or bool(_listed_license_id(license_id))
 
 
-def _abbreviated_license(text: str) -> str:
-    """The listed SPDX ID an abbreviation with a version stands for, or ``""``.
+def _family_with_version(text: str) -> str:
+    """The listed SPDX ID a license family's name with a version stands for, or ``""``.
 
-    ``GPL-3`` is ``GPL-3.0-only`` and ``CDDL-1`` ``CDDL-1.0``. Accepted only
-    when the result is a listed ID, so no version is made up: ``GPL-4`` and
-    ``MPL-3`` stand for nothing.
+    ``GPL-3`` is ``GPL-3.0-only``, ``CDDL-1`` ``CDDL-1.0`` and ``GNU General
+    Public License v. 2`` ``GPL-2.0-only``. Accepted only when the result is a
+    listed ID, so no version is made up: ``GPL-4`` and ``MPL-3`` stand for
+    nothing.
     """
-    match = _ABBREVIATION_AND_VERSION_RE.match(text)
+    match = _FAMILY_AND_VERSION_RE.match(text)
     if not match:
         return ""
     separators = " \t\r\n._-"
@@ -910,25 +939,40 @@ def _abbreviated_license(text: str) -> str:
         if name.endswith(word):
             name = name.removesuffix(word).rstrip(separators)
             break
-    name = name.removeprefix("gnu").lstrip(separators)
+    name = name.removeprefix("the ").removeprefix("gnu").strip(separators)
+    name = _FAMILY_ABBREVIATIONS.get(" ".join(name.split()), name)
     version = match["version"]
     if "." not in version:
         version += ".0"
     return _listed_license_id(f"{name}-{version}{match['suffix'] or ''}")
 
 
+def _join_version(text: str) -> str:
+    """``text`` without the commas that stand between a license name and its version."""
+    return _VERSION_COMMA_RE.sub(" ", text)
+
+
+_ALIASES_WITHOUT_VERSION_COMMA: dict[str, str] = {
+    _join_version(alias): license_id for alias, license_id in _NORMALIZATION_MAP.items()
+}
+
+
 def _named_license(text: str) -> str:
     """The license ``text`` is a name of, or ``""``.
 
     The one place a license name is looked up, for a whole declared string
-    and for each operand of an expression alike: the alias table, a listed
-    SPDX ID in any case, and an abbreviation with a version. A name of a dual
-    license gives an expression, and a placeholder gives ``UNKNOWN``.
+    and for each operand of an expression alike: the URL of a license, the
+    alias table, a listed SPDX ID in any case, and a family's name with a
+    version. A name of a dual license gives an expression, and a placeholder
+    gives ``UNKNOWN``.
     """
+    if _looks_like_url(text):
+        return spdx_from_license_url(text)
     key = text.lower()
-    if key in _NORMALIZATION_MAP:
-        return _NORMALIZATION_MAP[key]
-    return _listed_license_id(text) or _abbreviated_license(text)
+    alias = _NORMALIZATION_MAP.get(key) or _ALIASES_WITHOUT_VERSION_COMMA.get(
+        _join_version(key), ""
+    )
+    return alias or _listed_license_id(text) or _family_with_version(_join_version(text))
 
 
 def _url_host_is(host: str, domain: str) -> bool:
@@ -1418,15 +1462,48 @@ def _normalize_part(raw: str) -> str:
     return _canonicalize_spdx_operands(_normalize_license_inner(raw, part=True))
 
 
-def _is_license_list(text: str) -> bool:
-    """True when commas and slashes in ``text`` can separate a license list.
+def _license_list(text: str) -> tuple[str, list[str]]:
+    """Separator and normalized entries of a comma- or slash-separated license list.
 
-    Not when a connector is present too (``MIT/Apache-2.0 and
-    GPL-3.0-only``: the separator's precedence against the connector is
-    anyone's guess), and not in a URL, whose slashes are path separators.
+    An entry that is not a recognized license is ``UNKNOWN``. ``("", [])``
+    when the commas and slashes of ``text`` separate no licenses: in a URL or
+    in the path of a bundled file they are part of it, and beside a connector
+    (``MIT/Apache-2.0 and GPL-3.0-only``) the separator's precedence against
+    the connector is anyone's guess.
+
+    A comma list inside a slash list (``MIT/GPL-3.0-only, ISC``) has no
+    reading either. Its separator is ``""``, and its entries only tell which
+    licenses it names.
     """
     lowered = text.lower()
-    return "://" not in text and " or " not in lowered and " and " not in lowered
+    if "://" in text or " or " in lowered or " and " in lowered:
+        return "", []
+    if _FILE_PATH_POINTER_RE.match(text):
+        return "", []
+    if "/" in text:
+        parts = [part.strip() for part in text.split("/")]
+        entries = [_normalize_part(part) for part in parts]
+        for part, entry in zip(parts, entries, strict=True):
+            if "," in part and entry in ("UNKNOWN", "Proprietary"):
+                _, inner = _license_list(part)
+                if entry == "UNKNOWN" or any(map(_names_license, inner)):
+                    return "", [*entries, *inner]
+        return "/", entries
+    if "," in text:
+        # Drop recognized non-license descriptor tokens (e.g. "dependency
+        # licenses") so a comma list of real SPDX IDs isn't lost to the
+        # all-or-nothing guard of the caller just because the publisher
+        # tacked on a bundled-deps note. Unrecognized tokens are NOT dropped
+        # (see _LICENSE_NOISE_RE) — they still block the compound.
+        parts = [part.strip() for part in text.split(",")]
+        entries = [_normalize_part(part) for part in parts if not _LICENSE_NOISE_RE.match(part)]
+        return ",", entries
+    return "", []
+
+
+def _names_license(entry: str) -> bool:
+    """True when a normalized list entry is a license, not a name nobody knows."""
+    return is_listed_license(entry) or classify_risk(entry) != RiskLevel.UNKNOWN
 
 
 def _normalize_license_inner(
@@ -1469,89 +1546,52 @@ def _normalize_license_inner(
     if stripped in _CLASSIFIER_MAP:
         return _CLASSIFIER_MAP[stripped]
 
-    # The lookup of the whole string runs BEFORE slash-as-OR translation so
-    # license names containing a literal slash (``"University of
-    # Illinois/NCSA Open Source License"``) can match alias entries before the
-    # slash is rewritten as ``OR``. Cargo's legacy `MIT/Apache-2.0` form still
-    # works because it doesn't have an entry in the alias map and falls
-    # through to the slash branch below.
+    # The lookup of the whole string runs before it is split into a list, so
+    # that a license name with a slash or a comma in it (``"University of
+    # Illinois/NCSA Open Source License"``, ``"Apache License, Version 2.0"``)
+    # is one license.
     named = _named_license(stripped)
     if named:
         return named
 
-    # The value as declared, and the lists read from it: the slash translation
-    # below rewrites ``stripped``, and ``found`` is only there when asked for.
     declared = stripped
-    lists = found if found is not None else []
+    stripped = _join_version(stripped)
+    if part and "/" in stripped:
+        return "UNKNOWN"
 
-    # Translate Cargo's legacy slash-as-OR form before SPDX recognition.
-    # Compound expressions like `MIT/Apache-2.0` are unwrapped here and
-    # fall through to the compound classifier — no alias entry combines
-    # licenses with OR/AND, so we don't re-lookup the translated form.
-    # Each part is itself normalized — important for prose names
-    # like ``"Eclipse Public License v2.0 / Eclipse Distribution License
-    # v1.0"`` where the slash-OR alone doesn't produce SPDX IDs.
-    if "/" in stripped:
-        if part:
-            return "UNKNOWN"
-        if " OR " not in stripped and " AND " not in stripped:
-            if _is_license_list(stripped):
-                parts = [p.strip() for p in stripped.split("/")]
-                normalized_parts = [_normalize_part(p) for p in parts]
-                # An unrecognized entry with a comma in it is a list inside
-                # this one, which has no reading at all.
-                nested = any(
-                    "," in p and n == "UNKNOWN"
-                    for p, n in zip(parts, normalized_parts, strict=True)
-                )
-                if not nested:
-                    lists.append(("/", normalized_parts))
-                if all(p != "UNKNOWN" for p in normalized_parts):
-                    return " OR ".join(normalized_parts)
-            stripped = _SLASH_OR_RE.sub(" OR ", stripped)
+    # Comma- and slash-separated lists: ``"MIT/Apache-2.0"`` in older Cargo
+    # manifests, ``"BSD, Public Domain"`` in PyPI metadata. Read as an ``OR``
+    # only when every entry is a license by itself.
+    separator, entries = ("", []) if part else _license_list(stripped)
+    names_license = any(_names_license(entry) for entry in entries)
 
     # File-pointer / filename-mistake strings name a bundled file, not a
     # license. `LicenseRef-*` is not handled here: it is mapped per leaf
     # once the expression is parsed (`_canonical_leaf`), so a leading
     # reference cannot stand in for the operands that follow it.
-    if _SEE_FILE_RE.match(stripped):
-        return "Proprietary"
-    if _LICENSE_FILENAME_RE.match(stripped):
-        return "Proprietary"
-
+    #
     # Free-form proprietary signals (`\bproprietary\b`, EULA, "License
     # Agreement", etc.) use `search`, so we suppress them inside SPDX
     # compound expressions — otherwise `"MIT OR LicenseRef-NVIDIA-Proprietary"`
     # would lose its MIT branch.
-    if (
-        " OR " not in stripped
-        and " AND " not in stripped
-        and " WITH " not in stripped
-        and _PROPRIETARY_SIGNAL_RE.search(stripped)
-    ):
+    #
+    # Neither reads the whole string when it is a list that names a license
+    # beside the pointer or the signal: that license still binds.
+    in_expression = any(operator in stripped for operator in (" OR ", " AND ", " WITH "))
+    proprietary = not names_license and (
+        is_license_file_pointer(stripped)
+        or (not in_expression and _PROPRIETARY_SIGNAL_RE.search(stripped))
+    )
+    if proprietary:
         return "Proprietary"
+    if separator and entries:
+        if found is not None:
+            found.append((separator, entries))
+        if "UNKNOWN" not in entries:
+            return " OR ".join(entries)
 
-    # Comma-separated multi-license: PyPI publishers commonly express dual
-    # licensing informally as `"BSD, Public Domain"` or
-    # `"MIT, Apache-2.0"`. Treat as an OR compound only when every part
-    # independently normalizes to a known license — that avoids splitting
-    # license names that contain a legitimate comma (`"Apache License,
-    # Version 2.0"` is already caught by the direct lookup above).
-    if "," in stripped:
-        if part:
-            return "UNKNOWN"
-        if _is_license_list(stripped):
-            parts = [p.strip() for p in stripped.split(",")]
-            # Drop recognized non-license descriptor tokens (e.g. "dependency
-            # licenses") so a comma list of real SPDX IDs isn't lost to the
-            # all-or-nothing guard below just because the publisher tacked on
-            # a bundled-deps note. Unrecognized tokens are NOT dropped (see
-            # _LICENSE_NOISE_RE) — they still block the compound.
-            parts = [p for p in parts if not _LICENSE_NOISE_RE.match(p)]
-            normalized_parts = [_normalize_part(p) for p in parts]
-            lists.append((",", normalized_parts))
-            if parts and all(p != "UNKNOWN" for p in normalized_parts):
-                return " OR ".join(normalized_parts)
+    if part and "," in stripped:
+        return "UNKNOWN"
 
     # Informal " -or- " separator: the publisher states the choice. Seen in
     # PyPI publisher prose like ``"MIT -or- Apache License 2.0"``.
@@ -1578,14 +1618,7 @@ def _normalize_license_inner(
     # string any rule above finds a license in keeps that reading. Not read
     # inside an expression, nor in a list that names a license beside it:
     # that license still binds (`unresolved_list_readings`).
-    if (
-        not part
-        and " OR " not in declared
-        and " AND " not in declared
-        and " WITH " not in declared
-        and not any(entry != "UNKNOWN" for _, entries in lists for entry in entries)
-        and declares_proprietary(declared)
-    ):
+    if not (part or in_expression or names_license) and declares_proprietary(declared):
         return "Proprietary"
 
     return "UNKNOWN"
@@ -1819,6 +1852,13 @@ def _looks_like_spdx(value: str) -> bool:
       a leaf and closes directly after one, and every ``(`` has its ``)``.
       A group left open hides the operators inside it from the classifier
       the same way (``MIT OR (GPL-3.0-only`` would read as compatible).
+    * **A list is no operand** — in a string without an operator, a comma or
+      a slash separates licenses (``MIT/GPL-3.0-only,ISC``) and it is no ID.
+      Beside an ``OR``, which of the two binds tighter is a guess, and as a
+      guess it would offer a choice (``GPL-3.0-only/MIT OR ISC``). Beside
+      ``AND`` alone it stays an operand that names no license, and the
+      others bind. The slashes of a URL separate nothing, and a lone URL is
+      no ID either.
     * **``WITH`` follows one license** — never a group of several
       (``(GPL-3.0-only AND MIT) WITH Classpath-exception-2.0``): SPDX defines
       an exception for a single license, and which one of the group it is
@@ -1829,7 +1869,8 @@ def _looks_like_spdx(value: str) -> bool:
     parts = value.split()
     if not parts:
         return False
-    prev_was_leaf = closes_group = False
+    prev_was_leaf = closes_group = holds_list = False
+    operators: set[str] = set()
     depth = 0
     for tok in parts:
         # Grouping parens are set aside before testing the token, so `(MIT`
@@ -1841,6 +1882,7 @@ def _looks_like_spdx(value: str) -> bool:
             if not prev_was_leaf or bare != tok or (bare == "WITH" and closes_group):
                 return False
             prev_was_leaf = False
+            operators.add(bare)
             continue
         if not _is_license_token(bare):
             return False
@@ -1848,6 +1890,8 @@ def _looks_like_spdx(value: str) -> bool:
             # Two ID leaves with no operator between them ⇒ prose. A paren
             # inside a token groups nothing.
             return False
+        if ("/" in bare or "," in bare) and "://" not in bare:
+            holds_list = True
         depth += opens - closes
         if depth < 0:
             return False
@@ -1856,6 +1900,10 @@ def _looks_like_spdx(value: str) -> bool:
         # operator in it.
         closes_group = closes > opens
     # The last token has to be a leaf: an operator there is dangling.
+    if holds_list and "OR" in operators:
+        return False
+    if not operators and ("/" in value or "," in value):
+        return False
     return prev_was_leaf and depth == 0
 
 

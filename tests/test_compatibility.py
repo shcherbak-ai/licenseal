@@ -1126,6 +1126,13 @@ class TestListWithAnUnrecognizedEntry:
         [
             ("GPL-3.0-only, acme internal license", [], 1, "incompatible", "strong-copyleft"),
             (
+                "AGPL-3.0-only, Acme EULA, house terms",
+                ["--no-strict"],
+                1,
+                "incompatible",
+                "network-copyleft",
+            ),
+            (
                 "GPL-3.0-only, acme internal license",
                 ["--no-strict"],
                 1,
@@ -1339,6 +1346,7 @@ class TestPairLevelOverrides:
             ("GPL-2.0-only", "AGPL-3", "AGPL-3.0-only"),
             ("GPL-2.0-only", "EPL-1", "EPL-1.0"),
             ("GPL-3.0-only", "GPL-2", "GPL-2.0-only"),
+            ("GPL-3.0-only", "GPL, version 2", "GPL-2.0-only"),
             ("GPL-3.0-only", "CDDL-1", "CDDL-1.0"),
             ("GPL-3.0-only", "MIT AND GPL-2", "GPL-2.0-only AND MIT"),
         ],
@@ -3199,17 +3207,33 @@ class TestOrVerdictIsThatOfItsBestChoice:
 
 
 class TestListSeparatorInsideAnExpression:
-    """A slash-joined operand in an SPDX expression names no license: the
-    permissive IDs inside it are never elected."""
+    """A slash- or comma-joined operand in an SPDX expression names no
+    license: the permissive IDs inside it are never elected."""
 
     @pytest.mark.parametrize(
-        "raw", ["MIT/Apache-2.0 AND GPL-3.0-only", "MIT/Apache-2.0 OR GPL-3.0-only"]
+        "raw", ["MIT/Apache-2.0 AND GPL-3.0-only", "MIT,Apache-2.0 AND GPL-3.0-only"]
     )
     def test_operand_with_a_separator_does_not_clear_the_expression(self, raw):
         li = _make_license_info(normalize_license(raw), name="dep")
         assert li.all_apply_license_id == ""
         # The copyleft operand is the only one that resolves.
         assert check_compatibility("MIT", li).verdict == CompatibilityVerdict.INCOMPATIBLE
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "MIT/Apache-2.0 OR GPL-3.0-only",
+            "GPL-3.0-only/MIT OR ISC",
+            "GPL-3.0-only,MIT OR ISC",
+            "MIT/GPL-3.0-only,ISC",
+            "MIT,GPL-3.0-only/ISC",
+        ],
+    )
+    def test_list_with_no_reading_is_neither_a_choice_nor_a_violation(self, raw):
+        li = _make_license_info(normalize_license(raw), name="dep")
+        li.license_raw = raw
+        for project in ("MIT", "GPL-2.0-only"):
+            assert check_compatibility(project, li).verdict == CompatibilityVerdict.UNKNOWN
 
     def test_operand_with_a_separator_binds_in_a_conjunction(self):
         li = _make_license_info(normalize_license("MIT/Apache-2.0 AND GPL-3.0-only"), name="dep")

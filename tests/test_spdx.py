@@ -328,15 +328,96 @@ class TestProseAndNoiseGaps:
         assert normalize_license("MIT, acme internal license") == "UNKNOWN"
 
 
-class TestSlashOrFallback:
-    def test_slash_substituted_when_a_part_is_unknown(self):
-        # "MIT / foobar" splits to ["MIT", "foobar"]. The lowercase "foobar"
-        # doesn't look SPDX-shaped and normalizes to UNKNOWN, so the fast-
-        # path `all(p != UNKNOWN)` fails and the slash is rewritten to
-        # " OR " before continuing through the normalizer. The substituted
-        # form still doesn't resolve to a known license, so the final
-        # answer is UNKNOWN — the substitution branch is what's exercised.
-        assert normalize_license("MIT / foobar") == "UNKNOWN"
+class TestListThatCannotBeRead:
+    """A string whose separators split it into something other than licenses
+    is UNKNOWN: it is never read as a choice, nor as one license ID."""
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "MIT / foobar",
+            "MIT/GPL-3.0-only/UNKNOWN",
+            # A list inside a list, whatever the spacing.
+            "MIT/GPL-3.0-only,ISC",
+            "MIT,GPL-3.0-only/ISC",
+            "MIT/GPL-3.0-only, ISC",
+            "MIT, GPL-3.0-only/ISC",
+            "MIT/(GPL-3.0-only/ISC)",
+            "(MIT/GPL-3.0-only)/ISC",
+            "MIT, (GPL-3.0-only, ISC)",
+            # A list beside a choice: which of them binds tighter is a guess.
+            "GPL-3.0-only/MIT OR ISC",
+            "GPL-3.0-only,MIT OR ISC",
+            "GPL-3.0-only, MIT OR ISC",
+            "ISC OR MIT/GPL-3.0-only",
+        ],
+    )
+    def test_it_is_unknown(self, raw):
+        assert normalize_license(raw) == "UNKNOWN"
+        assert license_list_items(raw) == ()
+        assert all_apply_reading(raw) == ""
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            ("SEE LICENSE IN docs/MIT", "Proprietary"),
+            ("see docs/MIT", "Proprietary"),
+            ("SEE LICENSE IN docs/terms.txt", "Proprietary"),
+        ],
+    )
+    def test_path_of_a_bundled_file_is_no_list(self, raw, expected):
+        # ``MIT`` is the name of a file here, not a license.
+        assert normalize_license(raw) == expected
+        assert license_list_items(raw) == ()
+
+
+class TestVersionAfterAComma:
+    """The comma between a license name and its version separates nothing."""
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            ("GPL, version 2", "GPL-2.0-only"),
+            ("GPL, v2", "GPL-2.0-only"),
+            ("GPL, v. 2", "GPL-2.0-only"),
+            ("GPL, 2", "GPL-2.0-only"),
+            ("GPL,2.0", "GPL-2.0-only"),
+            ("GPL, 2.0+", "GPL-2.0-or-later"),
+            ("LGPL, version 2.1", "LGPL-2.1-only"),
+            ("GNU LGPL, version 2.1", "LGPL-2.1-only"),
+            ("GNU General Public License, version 2", "GPL-2.0-only"),
+            ("GNU General Public License, v2", "GPL-2.0-only"),
+            ("The GNU General Public License, v. 3", "GPL-3.0-only"),
+            ("GNU Library General Public License, version 2", "LGPL-2.0-only"),
+            ("GNU Affero General Public License, Version 3.0", "AGPL-3.0-only"),
+            ("Mozilla Public License, v. 1.1", "MPL-1.1"),
+            ("Eclipse Public License, Version 1.0", "EPL-1.0"),
+            ("European Union Public Licence, 1.2", "EUPL-1.2"),
+            ("Apache License, 2.0", "Apache-2.0"),
+            # A name whose own version comma stands beside another comma.
+            (
+                "GNU General Public License, version 2, with the Classpath Exception",
+                "GPL-2.0-with-classpath-exception",
+            ),
+            # Inside a list and an expression.
+            ("Apache License, Version 2.0, MIT", "Apache-2.0 OR MIT"),
+            ("GPL, version 2, MIT", "GPL-2.0-only OR MIT"),
+            ("GPL, 2.0 / MIT", "GPL-2.0-only OR MIT"),
+            ("MPL, 1.1, GPL, 2.0, LGPL, 2.1", "GPL-2.0-only OR LGPL-2.1-only OR MPL-1.1"),
+            ("GPL, version 2 AND MIT", "GPL-2.0-only AND MIT"),
+            # A version no license of that name has.
+            ("GPL, version 4", "UNKNOWN"),
+            ("Acme House License, version 2", "UNKNOWN"),
+        ],
+    )
+    def test_version_belongs_to_the_name_before_it(self, raw, expected):
+        assert normalize_license(raw) == expected
+
+    def test_comma_after_a_version_still_separates(self):
+        assert license_list_items("GPL 2, MIT") == ("GPL-2.0-only", "MIT")
+        # What follows is no license, so the string stays a list with an
+        # operand that did not resolve.
+        assert license_list_items("GPL 2, 3") == ("3", "GPL-2.0-only")
 
 
 class TestPublisherAliasGapsClosedByBench:
@@ -1761,10 +1842,10 @@ class TestLicenseLists:
         "raw, expected",
         [
             ("MIT/Apache-2.0 AND GPL-3.0-only", "GPL-3.0-only AND MIT/Apache-2.0"),
-            ("MIT/Apache-2.0 OR GPL-3.0-only", "GPL-3.0-only OR MIT/Apache-2.0"),
+            ("MIT,Apache-2.0 AND GPL-3.0-only", "GPL-3.0-only AND MIT,Apache-2.0"),
         ],
     )
-    def test_separator_inside_an_spdx_expression_is_not_split(self, raw, expected):
+    def test_separator_beside_and_is_not_split(self, raw, expected):
         # The operators stand as written; the operand with the separator is
         # one token that names no license.
         assert normalize_license(raw) == expected
@@ -1781,7 +1862,6 @@ class TestLicenseLists:
             "FTP://Example.com/MIT",
             "git+https://Example.com/MIT",
             "MIT (https://Example.com/licenses/MIT)",
-            "see https://Example.com/licenses/MIT",
         ],
     )
     def test_url_is_never_a_license_list(self, raw):
@@ -1794,7 +1874,23 @@ class TestLicenseLists:
         assert normalize_license("HTTP://opensource.org/licenses/MIT") == "MIT"
 
     def test_file_pointer_to_a_url_keeps_its_routing(self):
-        assert normalize_license("SEE LICENSE IN https://example.com/license.txt") == "Proprietary"
+        for raw in (
+            "SEE LICENSE IN https://example.com/license.txt",
+            "see https://Example.com/licenses/MIT",
+        ):
+            assert normalize_license(raw) == "Proprietary"
+            assert license_list_items(raw) == ()
+
+    @pytest.mark.parametrize("operator", ["AND", "OR", "and", "or"])
+    def test_url_as_an_operand(self, operator):
+        gpl = "https://www.gnu.org/licenses/gpl-3.0.html"
+        expected = f"GPL-3.0-only {operator.upper()} MIT"
+        assert normalize_license(f"MIT {operator} {gpl}") == expected
+
+    def test_unrecognized_url_as_an_operand_names_no_license(self):
+        assert normalize_license("MIT OR https://example.com/Foo") == (
+            "https://example.com/Foo OR MIT"
+        )
 
     @pytest.mark.parametrize(
         "raw, is_list",
@@ -1910,15 +2006,64 @@ class TestUnresolvedListReadings:
         assert unresolved_list_readings(raw) == ("", "")
 
     def test_string_a_later_rule_resolves_is_not_such_a_list(self):
-        # Its comma splits off an unrecognized piece, but the string as a
-        # whole is a choice the publisher spelled out, or a declaration.
+        # The string as a whole is a choice the publisher spelled out, or it
+        # names no license beside the wording that says proprietary.
         for raw, normalized in (
             ("Apache License, Version 2.0 -or- MIT", "Apache-2.0 OR MIT"),
-            ("GPL-3.0-only, proprietary license for commercial use", "Proprietary"),
+            ("Acme, Inc. Software License Agreement", "Proprietary"),
+            ("Acme, commercial license", "Proprietary"),
+            ("SEE LICENSE IN LICENSE.txt, house terms", "Proprietary"),
         ):
             assert normalize_license(raw) == normalized
             assert unresolved_list_readings(raw) == ("", "")
             assert license_list_items(raw) == ()
+
+    @pytest.mark.parametrize(
+        "raw, choice, all_apply",
+        [
+            (
+                "AGPL-3.0-only, Proprietary",
+                "AGPL-3.0-only OR Proprietary",
+                "AGPL-3.0-only AND Proprietary",
+            ),
+            (
+                "GPL-3.0-only, proprietary license for commercial use",
+                "GPL-3.0-only OR Proprietary",
+                "GPL-3.0-only AND Proprietary",
+            ),
+            ("MIT, Acme EULA", "MIT OR Proprietary", "MIT AND Proprietary"),
+            (
+                "SEE LICENSE IN LICENSE.txt, GPL-3.0-only",
+                "GPL-3.0-only OR Proprietary",
+                "GPL-3.0-only AND Proprietary",
+            ),
+            (
+                "GPL-3.0-only / Acme Software License, Inc.",
+                "GPL-3.0-only OR Proprietary",
+                "GPL-3.0-only AND Proprietary",
+            ),
+            # A license whose risk class is unknown is still a license.
+            ("SSPL-1.0, Proprietary", "Proprietary OR SSPL-1.0", "Proprietary AND SSPL-1.0"),
+        ],
+    )
+    def test_wording_that_says_proprietary_is_one_entry(self, raw, choice, all_apply):
+        assert normalize_license(raw) == choice
+        assert all_apply_reading(raw) == all_apply
+
+    @pytest.mark.parametrize(
+        "raw", ["GPL-3.0-only, Acme EULA, house terms", "GPL-3.0-only, see LICENSE, house terms"]
+    )
+    def test_wording_that_says_proprietary_beside_an_unrecognized_entry(self, raw):
+        assert normalize_license(raw) == "UNKNOWN"
+        choice, all_apply = unresolved_list_readings(raw)
+        assert choice == "GPL-3.0-only OR Proprietary OR UNKNOWN"
+        assert all_apply == "GPL-3.0-only AND Proprietary AND UNKNOWN"
+
+    def test_proprietary_wording_in_a_list_inside_a_list_does_not_hide_a_license(self):
+        for raw in ("MIT / GPL-3.0-only, proprietary terms", "GPL-3.0-only, Acme EULA / MIT"):
+            assert normalize_license(raw) == "UNKNOWN"
+            assert license_list_items(raw) == ()
+            assert unresolved_list_readings(raw) == ("", "")
 
 
 class TestLicenseFilePointer:
