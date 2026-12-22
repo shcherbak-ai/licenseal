@@ -4,9 +4,10 @@ A POM can leave a dependency's version to its parent chain: to a
 ``<dependencyManagement>`` entry of a parent, to a BOM a parent imports, or to
 a ``${property}`` a parent defines. A scan reports the version the chain
 supplies, and reads that version's license, whether or not it then walks the
-dependency's own graph. ``--no-transitive`` requests the parent and BOM POMs
-it needs for that and nothing more: no dependency graph, and no row beyond the
-direct dependencies.
+dependency's own graph. What a parent declares in ``<dependencies>`` is a
+dependency of the project as well. ``--no-transitive`` requests the parent and
+BOM POMs it needs for that and nothing more: no dependency graph, and no row
+beyond the direct dependencies.
 
 Every scan reads a tree from disk against mocked registries. A request to an
 endpoint a test does not mock fails the test.
@@ -20,7 +21,6 @@ import httpx
 import pytest
 import respx
 
-from licenseal import transitive
 from licenseal.discovery import discover_all_dependencies
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 from licenseal.transitive import resolve_declared_versions
@@ -292,13 +292,11 @@ class TestDirectOnlyScanRequestsNoGraph:
         ]
 
     @respx.mock
-    def test_project_without_a_managed_version_requests_no_parent(self, tmp_path: Path):
-        # Every version is stated, so the parent chain is not read at all:
-        # the parent's POM is not served here.
+    def test_project_without_a_parent_requests_no_pom_but_the_artifact_s(self, tmp_path: Path):
         _write(
             tmp_path / "pom.xml",
             _pom(
-                _parent_block("platform", "org.platform") + _coordinates("app"),
+                _coordinates("app"),
                 f"<dependencies>{_dependency('stated', '2.0.0')}</dependencies>",
             ),
         )
@@ -306,6 +304,9 @@ class TestDirectOnlyScanRequestsNoGraph:
         assert _rows(_scan(tmp_path, "--no-transitive")) == {
             "com.example:stated": ("2.0.0", "ISC", [])
         }
+        assert [url for url in _requested() if "versionbatch" not in url] == [
+            f"{_CENTRAL}/com/example/stated/2.0.0/stated-2.0.0.pom"
+        ]
 
 
 class TestResolveDeclaredVersions:
@@ -314,7 +315,7 @@ class TestResolveDeclaredVersions:
     @staticmethod
     def _resolve(tmp_path: Path, deps: list[Dependency]) -> list[Dependency]:
         with httpx.Client() as client:
-            return resolve_declared_versions(deps, tmp_path, client=client)
+            return resolve_declared_versions(deps, tmp_path, include_dev=True, client=client)
 
     @respx.mock
     def test_only_pom_dependencies_without_a_stated_version_change(self, tmp_path: Path):
@@ -330,16 +331,11 @@ class TestResolveDeclaredVersions:
         direct, _ = discover_all_dependencies(tmp_path)
 
         resolved = self._resolve(tmp_path, direct)
-        assert [(d.name, d.version_constraint) for d in resolved] == [
-            (d.name, "5.0.0" if d.name == "com.example:lib" else d.version_constraint)
-            for d in direct
-        ]
-        # Same dependencies, in the same order, and nothing was requested.
-        assert sorted(d.name for d in resolved) == [
-            "com.example:bare",
-            "com.example:lib",
-            "com.example:stated",
-            "requests",
+        assert sorted((d.name, d.version_constraint) for d in resolved) == [
+            ("com.example:bare", ""),
+            ("com.example:lib", "5.0.0"),
+            ("com.example:stated", "2.0.0"),
+            ("requests", ""),
         ]
         assert _requested() == []
 
@@ -397,14 +393,16 @@ class TestResolveDeclaredVersions:
         direct, _ = discover_all_dependencies(tmp_path, exclude_paths=excluded)
         with httpx.Client() as client:
             resolved = resolve_declared_versions(
-                direct, tmp_path, client=client, exclude_paths=excluded
+                direct, tmp_path, include_dev=True, client=client, exclude_paths=excluded
             )
         assert [(d.name, d.version_constraint) for d in resolved] == [("com.example:lib", "")]
 
         # Control: with the directory in the scan, the parent supplies the version.
         with_parent, _ = discover_all_dependencies(tmp_path)
         with httpx.Client() as client:
-            resolved = resolve_declared_versions(with_parent, tmp_path, client=client)
+            resolved = resolve_declared_versions(
+                with_parent, tmp_path, include_dev=True, client=client
+            )
         assert [(d.name, d.version_constraint) for d in resolved] == [("com.example:lib", "5.0.0")]
 
 
@@ -421,7 +419,7 @@ class TestImportedBoms:
     def _versions(self, tmp_path: Path) -> list[str]:
         direct, _ = discover_all_dependencies(tmp_path)
         with httpx.Client() as client:
-            resolved = resolve_declared_versions(direct, tmp_path, client=client)
+            resolved = resolve_declared_versions(direct, tmp_path, include_dev=True, client=client)
         return [dep.version_constraint for dep in resolved]
 
     @respx.mock
@@ -438,15 +436,10 @@ class TestImportedBoms:
             "com/example", "bom", "1.0.0", _pom(_coordinates("bom"), _managed(*[_bom("bom")] * 50))
         )
         assert self._versions(tmp_path) == [""]
-        assert route.call_count <= 5
+        assert route.call_count == 1
 
     @respx.mock
-    def test_local_bom_that_imports_itself(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        read: list[Path] = []
-        read_local_pom = transitive._read_local_pom
-        monkeypatch.setattr(
-            transitive, "_read_local_pom", lambda path: read.append(path) or read_local_pom(path)
-        )
+    def test_local_bom_that_imports_itself(self, tmp_path: Path):
         _write(
             tmp_path / "pom.xml",
             _pom(
@@ -456,7 +449,7 @@ class TestImportedBoms:
             ),
         )
         assert self._versions(tmp_path) == [""]
-        assert len(read) == 2
+        assert _requested() == []
 
     @respx.mock
     def test_bom_reached_again_with_more_levels_left(self, tmp_path: Path):
@@ -500,3 +493,402 @@ class TestImportedBoms:
         )
         assert self._versions(tmp_path) == [version]
         assert respx.calls.call_count == 0
+
+
+_PLATFORM = ("org/platform", "platform", "1.0.0")
+
+
+def _app(tmp_path: Path, body: str) -> None:
+    """A project whose parent is the published ``org.platform:platform``."""
+    _write(
+        tmp_path / "pom.xml",
+        _pom(_parent_block("platform", "org.platform") + "<artifactId>app</artifactId>", body),
+    )
+
+
+def _serve_platform(body: str) -> respx.Route:
+    return _serve_pom(*_PLATFORM, _pom(_coordinates("platform", "org.platform"), body))
+
+
+def _depends(*entries: str) -> str:
+    return f"<dependencies>{''.join(entries)}</dependencies>"
+
+
+def _property(name: str, value: str) -> str:
+    return f"<properties><{name}>{value}</{name}></properties>"
+
+
+def _serve(*coordinates: str, license_id: str = "MIT") -> None:
+    """Serve each ``artifact@version``, without dependencies of its own."""
+    for coordinate in coordinates:
+        artifact, version = coordinate.split("@")
+        _serve_artifact(artifact, version, license_id)
+        _serve_graph(artifact, version)
+
+
+def _found(report: dict) -> list[tuple[str, str, str, str]]:
+    return sorted(
+        (
+            dep["name"].removeprefix("com.example:"),
+            dep["resolved_version"],
+            dep["group"],
+            dep["source"],
+        )
+        for dep in report["dependencies"]
+    )
+
+
+def _gap_reasons(report: dict) -> list[tuple[str, str]]:
+    return sorted((gap["path"], gap["reason"]) for gap in report["diagnostics"])
+
+
+class TestPropertyOfTheProject:
+    """Maven inherits first and expands afterwards, so the project's own value counts."""
+
+    @_MODES
+    @respx.mock
+    def test_in_what_an_in_tree_parent_manages(self, tmp_path: Path, mode: str):
+        _write(
+            tmp_path / "pom.xml",
+            _pom(
+                _coordinates("parent"),
+                _property("lib.version", "1.0.0")
+                + _managed(_dependency("lib", "${lib.version}"))
+                + _depends(_dependency("tool", "${lib.version}")),
+            ),
+        )
+        for name, own in (("own", _property("lib.version", "2.0.0")), ("plain", "")):
+            _write(
+                tmp_path / name / "pom.xml",
+                _pom(
+                    _parent_block() + f"<artifactId>{name}</artifactId>",
+                    own + _depends(_dependency("lib")),
+                ),
+            )
+        _serve("lib@1.0.0", "lib@2.0.0", "tool@1.0.0", "tool@2.0.0")
+        # The same goes for a dependency that the module inherits.
+        assert _found(_scan(tmp_path, mode)) == [
+            ("lib", "1.0.0", "prod", "plain/pom.xml"),
+            ("lib", "2.0.0", "prod", "own/pom.xml"),
+            ("tool", "1.0.0", "prod", "pom.xml"),
+            ("tool", "2.0.0", "prod", "own/pom.xml"),
+        ]
+
+    @_MODES
+    @pytest.mark.parametrize("through", ["parent", "grandparent", "bom"])
+    @respx.mock
+    def test_in_what_a_published_parent_manages(self, tmp_path: Path, mode: str, through: str):
+        _app(tmp_path, _property("lib.version", "2.0.0") + _depends(_dependency("lib")))
+        managed = _managed(_dependency("lib", "${lib.version}"))
+        if through == "bom":
+            managed = _managed(_bom("bom", "${lib.version}"))
+            for version, manages in (("1.0.0", "1.0.0"), ("2.0.0", "2.0.0")):
+                _serve_pom(
+                    "com/example",
+                    "bom",
+                    version,
+                    _pom(_coordinates("bom"), _managed(_dependency("lib", manages))),
+                )
+        platform = _property("lib.version", "1.0.0") + managed
+        if through == "grandparent":
+            _serve_pom(
+                "org/platform",
+                "base",
+                "1.0.0",
+                _pom(_coordinates("base", "org.platform"), platform),
+            )
+            platform = _parent_block("base", "org.platform")
+        _serve_platform(platform)
+        _serve("lib@1.0.0")
+        _serve("lib@2.0.0", license_id="ISC")
+        assert _rows(_scan(tmp_path, mode)) == {"com.example:lib": ("2.0.0", "ISC", [])}
+
+    @respx.mock
+    def test_version_of_the_project_in_what_a_parent_manages(self, tmp_path: Path):
+        # ``${project.version}`` too is the project's, not the parent's.
+        _write(
+            tmp_path / "pom.xml",
+            _pom(
+                _parent_block("platform", "org.platform")
+                + "<artifactId>app</artifactId><version>2.0.0</version>",
+                _depends(_dependency("lib")),
+            ),
+        )
+        _serve_platform(_managed(_dependency("lib", "${project.version}")))
+        _serve("lib@2.0.0")
+        assert _found(_scan(tmp_path, "--transitive")) == [("lib", "2.0.0", "prod", "pom.xml")]
+
+    @respx.mock
+    def test_is_not_seen_by_an_imported_bom(self, tmp_path: Path):
+        # An import takes the finished entries of the BOM.
+        _write(
+            tmp_path / "pom.xml",
+            _pom(
+                _coordinates("app"),
+                _property("lib.version", "2.0.0")
+                + _managed(_bom("bom"))
+                + _depends(_dependency("lib")),
+            ),
+        )
+        _serve_pom(
+            "com/example",
+            "bom",
+            "1.0.0",
+            _pom(
+                _coordinates("bom"),
+                _property("lib.version", "1.0.0") + _managed(_dependency("lib", "${lib.version}")),
+            ),
+        )
+        _serve("lib@1.0.0")
+        _serve("lib@2.0.0", license_id="ISC")
+        assert _rows(_scan(tmp_path, "--transitive")) == {"com.example:lib": ("1.0.0", "MIT", [])}
+
+
+class TestManagedEntriesInMavensOrder:
+    @_MODES
+    @respx.mock
+    def test_entry_of_the_parent_before_an_import_of_the_project(self, tmp_path: Path, mode: str):
+        _app(tmp_path, _managed(_bom("bom")) + _depends(_dependency("lib"), _dependency("other")))
+        _serve_platform(_managed(_dependency("lib", "2.0.0")))
+        _serve_pom(
+            "com/example",
+            "bom",
+            "1.0.0",
+            _pom(
+                _coordinates("bom"),
+                _managed(_dependency("lib", "1.0.0"), _dependency("other", "1.0.0")),
+            ),
+        )
+        _serve("lib@1.0.0", "lib@2.0.0", "other@1.0.0")
+        assert _found(_scan(tmp_path, mode)) == [
+            ("lib", "2.0.0", "prod", "pom.xml"),
+            ("other", "1.0.0", "prod", "pom.xml"),
+        ]
+
+    @respx.mock
+    def test_entry_of_a_profile_with_an_unknown_version_is_passed_over(self, tmp_path: Path):
+        managed = _managed(_dependency("lib", "${unknown}"))
+        _app(
+            tmp_path,
+            f"<profiles><profile>{managed}</profile></profiles>" + _depends(_dependency("lib")),
+        )
+        _serve_platform(_managed(_dependency("lib", "2.0.0")))
+        _serve("lib@2.0.0")
+        assert _found(_scan(tmp_path, "--transitive")) == [("lib", "2.0.0", "prod", "pom.xml")]
+
+    @respx.mock
+    def test_first_import_decides(self, tmp_path: Path):
+        # The project's own import comes before its parent's, and the first
+        # of two before the second. A BOM has the entries of its own parent.
+        _app(
+            tmp_path,
+            _managed(_bom("first"), _bom("second")) + _depends(_dependency("lib")),
+        )
+        _serve_platform(_managed(_bom("third")))
+        _serve_pom(
+            "com/example",
+            "first",
+            "1.0.0",
+            _pom(_parent_block("base") + "<artifactId>first</artifactId>"),
+        )
+        for artifact, version in (("base", "1.0.0"), ("second", "2.0.0"), ("third", "3.0.0")):
+            _serve_pom(
+                "com/example",
+                artifact,
+                "1.0.0",
+                _pom(_coordinates(artifact), _managed(_dependency("lib", version))),
+            )
+        _serve("lib@1.0.0")
+        assert _found(_scan(tmp_path, "--transitive")) == [("lib", "1.0.0", "prod", "pom.xml")]
+
+    @respx.mock
+    def test_bom_that_is_not_served_is_a_gap(self, tmp_path: Path):
+        # It is the first to be asked, so the second one's version is a guess.
+        _app(tmp_path, _managed(_bom("missing"), _bom("bom")) + _depends(_dependency("lib")))
+        _serve_platform("")
+        _serve_pom(
+            "com/example",
+            "bom",
+            "1.0.0",
+            _pom(_coordinates("bom"), _managed(_dependency("lib", "1.0.0"))),
+        )
+        respx.get(url__regex=r".*/missing-1\.0\.0\.pom").mock(return_value=httpx.Response(404))
+        _serve("lib@1.0.0")
+        report = _scan(tmp_path, "--transitive")
+        assert _found(report) == [("lib", "1.0.0", "prod", "pom.xml")]
+        ((path, reason),) = _gap_reasons(report)
+        assert (path, "com.example:missing:1.0.0" in reason) == ("pom.xml", True)
+
+
+class TestInheritedDependencies:
+    """What a parent declares in ``<dependencies>`` is a dependency of the project."""
+
+    @_MODES
+    @respx.mock
+    def test_of_a_published_parent(self, tmp_path: Path, mode: str):
+        # The project declares nothing itself.
+        _app(tmp_path, _property("lib.version", "2.0.0"))
+        _serve_platform(
+            _property("lib.version", "1.0.0")
+            + _managed(_dependency("checked", "3.0.0", scope="test"))
+            + _depends(_dependency("lib", "${lib.version}"), _dependency("checked"))
+        )
+        _serve("lib@2.0.0", "checked@3.0.0")
+        lib = ("lib", "2.0.0", "prod", "pom.xml")
+        assert _found(_scan(tmp_path, mode)) == [lib]
+        assert _found(_scan(tmp_path, mode, "--dev")) == [
+            ("checked", "3.0.0", "dev", "pom.xml"),
+            lib,
+        ]
+
+    @respx.mock
+    def test_nearer_declaration_replaces_it(self, tmp_path: Path):
+        # One for another file of the artifact does not, and neither does one
+        # that applies only while its profile is active.
+        in_profile = _depends(_dependency("extra", "2.0.0"))
+        profile = f"<profiles><profile>{in_profile}</profile></profiles>"
+        tests_jar = _dependency("jar", "2.0.0").replace("</d", "<type>test-jar</type></d")
+        _app(tmp_path, _depends(_dependency("lib", "2.0.0"), tests_jar) + profile)
+        _serve_platform(
+            _depends(
+                _dependency("lib", "1.0.0"),
+                _dependency("jar", "1.0.0"),
+                _dependency("extra", "1.0.0"),
+            )
+        )
+        rows = ("extra@1.0.0", "extra@2.0.0", "jar@1.0.0", "jar@2.0.0", "lib@2.0.0")
+        _serve(*rows)
+        found = _found(_scan(tmp_path, "--transitive"))
+        assert tuple(f"{name}@{version}" for name, version, *_ in found) == rows
+
+    @_MODES
+    @respx.mock
+    def test_of_a_parent_that_is_not_served_are_a_gap(self, tmp_path: Path, mode: str):
+        # The module inherits through the root, where the parent is named.
+        _app(tmp_path, _depends(_dependency("lib", "1.0.0")))
+        _write(
+            tmp_path / "module" / "pom.xml",
+            _pom(_parent_block("app", "org.platform") + "<artifactId>module</artifactId>"),
+        )
+        respx.get(url__regex=r".*/platform-1\.0\.0\.pom").mock(return_value=httpx.Response(404))
+        _serve("lib@1.0.0")
+        report = _scan(tmp_path, mode)
+        assert _found(report) == [("lib", "1.0.0", "prod", "pom.xml")]
+        assert _gap_reasons(report) == [
+            (
+                "pom.xml",
+                "holds a reference to the parent POM org.platform:platform:1.0.0, which is not "
+                "read; dependencies may be missing or incomplete",
+            )
+        ]
+        result, _ = _check_json(tmp_path, mode)
+        assert result.exit_code == 1
+
+    @_MODES
+    @respx.mock
+    def test_on_a_module_of_the_project_are_no_rows(self, tmp_path: Path, mode: str):
+        # No BOM is read for its version.
+        _reactor(
+            tmp_path,
+            root_body=_managed(_bom("bom")) + _depends(_dependency("core")),
+            module_dependencies="",
+        )
+        _write(tmp_path / "core" / "pom.xml", _pom(_coordinates("core")))
+        assert _found(_scan(tmp_path, mode)) == []
+        assert _requested() == []
+
+    @respx.mock
+    def test_that_cannot_be_named_are_a_gap(self, tmp_path: Path):
+        _app(tmp_path, "")
+        _serve_platform(_depends(_dependency("lib_${unknown}", "1.0.0")))
+        report = _scan(tmp_path, "--transitive")
+        assert _found(report) == []
+        assert [path for path, _ in _gap_reasons(report)] == ["pom.xml"]
+
+    @respx.mock
+    def test_of_a_parent_beyond_the_depth_limit_are_a_gap(self, tmp_path: Path):
+        # Each POM is the parent of the one in the directory below it.
+        directory = tmp_path
+        for level in range(8):
+            _write(
+                directory / "pom.xml",
+                _pom(
+                    (_parent_block(f"m{level - 1}") if level else "") + _coordinates(f"m{level}"),
+                    "" if level else _depends(_dependency("lib", "1.0.0")),
+                ),
+            )
+            directory /= "sub"
+        _serve("lib@1.0.0")
+        report = _scan(tmp_path, "--transitive")
+        assert _found(report) == [("lib", "1.0.0", "prod", "pom.xml")]
+        assert [path for path, _ in _gap_reasons(report)] == [
+            "/".join(["sub"] * level + ["pom.xml"]) for level in (6, 7)
+        ]
+
+    @respx.mock
+    def test_parent_of_a_test_fixture_is_the_pom_above_it(self, tmp_path: Path):
+        # The fixture is no module of the project, whose POM has the same name.
+        _write(tmp_path / "pom.xml", _pom(_coordinates("parent")))
+        fixture = tmp_path / "src" / "it" / "sample"
+        _write(
+            fixture / "pom.xml",
+            _pom(_coordinates("parent"), _managed(_dependency("lib", "1.0.0"))),
+        )
+        _write(
+            fixture / "app" / "pom.xml",
+            _pom(_parent_block() + "<artifactId>app</artifactId>", _depends(_dependency("lib"))),
+        )
+        _serve("lib@1.0.0")
+        report = _scan(tmp_path, "--transitive")
+        assert _found(report) == [("lib", "1.0.0", "prod", "src/it/sample/app/pom.xml")]
+        assert _gap_reasons(report) == []
+
+
+class TestModulesWithDifferentParents:
+    @_MODES
+    @respx.mock
+    def test_each_declaration_goes_through_its_own_chain(self, tmp_path: Path, mode: str):
+        for name, version in (("one", "1.0.0"), ("two", "2.0.0")):
+            _write(
+                tmp_path / name / "pom.xml",
+                _pom(
+                    _parent_block(f"base-{name}", "org.platform")
+                    + f"<artifactId>{name}</artifactId>",
+                    _depends(_dependency("lib"), _dependency("tool", "${tool.version}")),
+                ),
+            )
+            _serve_pom(
+                "org/platform",
+                f"base-{name}",
+                "1.0.0",
+                _pom(
+                    _coordinates(f"base-{name}", "org.platform"),
+                    _property("tool.version", version) + _managed(_dependency("lib", version)),
+                ),
+            )
+        _serve("lib@1.0.0", "lib@2.0.0", "tool@1.0.0", "tool@2.0.0")
+        assert _found(_scan(tmp_path, mode)) == [
+            ("lib", "1.0.0", "prod", "one/pom.xml"),
+            ("lib", "2.0.0", "prod", "two/pom.xml"),
+            ("tool", "1.0.0", "prod", "one/pom.xml"),
+            ("tool", "2.0.0", "prod", "two/pom.xml"),
+        ]
+
+    def test_discovery_keeps_both(self, tmp_path: Path):
+        for name in ("one", "two"):
+            _write(
+                tmp_path / name / "pom.xml",
+                _pom(
+                    _parent_block(f"base-{name}") + f"<artifactId>{name}</artifactId>",
+                    _depends(_dependency("lib"), _dependency("stated", "1.0.0")),
+                ),
+            )
+        # A Gradle build settles its versions in another way again.
+        _write(tmp_path / "build.gradle", "dependencies { api 'com.example:lib' }\n")
+        direct, _ = discover_all_dependencies(tmp_path)
+        assert [(d.name, d.source) for d in direct] == [
+            ("com.example:lib", "one/pom.xml"),
+            ("com.example:stated", "one/pom.xml"),
+            ("com.example:lib", "two/pom.xml"),
+            ("com.example:lib", "build.gradle"),
+        ]

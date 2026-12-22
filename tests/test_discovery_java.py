@@ -18,13 +18,13 @@ from licenseal.discovery.java.gradle_lockfile import (
     parse_gradle_lockfile,
 )
 from licenseal.discovery.java.pom_xml import (
-    _discover_workspace_local_pom_paths,
     _expand_properties,
     _findall,
     _findtext,
     _is_test_fixture_pom,
     _parse_pom,
     _project_properties,
+    _read_reactor,
     _scope_to_group,
     _strip_ns,
     detect_project_license_pom_xml,
@@ -238,7 +238,7 @@ class TestParsePom:
         assert pom.dependencies[0].group_id == "g1"
         assert pom.dependencies[1].scope == "test"
 
-    def test_dependency_missing_groupid_skipped(self):
+    def test_dependency_missing_groupid_is_kept(self):
         pom = _parse_pom(
             "<project>"
             "<dependencies>"
@@ -248,7 +248,7 @@ class TestParsePom:
             "</dependencies>"
             "</project>"
         )
-        assert pom.dependencies == []
+        assert [(dep.group_id, dep.artifact_id) for dep in pom.dependencies] == [("", "orphan")]
 
     def test_import_scope_flagged(self):
         pom = _parse_pom(
@@ -358,19 +358,20 @@ class TestProjectProperties:
             "groupId": "g",
         }
 
-    def test_user_properties_override_defaults(self):
-        # If user defines a property named "project.version", their value
-        # overrides the default (matches Maven behavior).
+    def test_user_property_with_the_name_of_a_coordinate(self):
+        # Maven looks a name with a prefix up in the model first, and one
+        # without among the properties first.
         pom = _parse_pom(
             "<project>"
             "<version>1.0</version>"
             "<properties>"
             "<project.version>custom</project.version>"
+            "<version>custom</version>"
             "</properties>"
             "</project>"
         )
         props = _project_properties(pom)
-        assert props["project.version"] == "custom"
+        assert (props["project.version"], props["version"]) == ("1.0", "custom")
 
 
 class TestExpandProperties:
@@ -1236,6 +1237,9 @@ class TestPomInheritance:
         [
             "<groupId>${unknown}</groupId><artifactId>lib</artifactId><version>1</version>",
             "<groupId>org.example</groupId><artifactId>lib_${unknown}</artifactId>",
+            "<groupId>org.example</groupId><version>1</version>",
+            "<artifactId>lib</artifactId><version>1</version>",
+            "",
         ],
     )
     def test_coordinate_that_cannot_be_expanded_is_a_gap(self, tmp_path, coordinates):
@@ -1252,8 +1256,8 @@ class TestPomInheritance:
         }
         root = "<groupId>g</groupId><artifactId>m0_1</artifactId>"
         self._scan(tmp_path, f"{root}<properties><binary>1</binary></properties>", "", **chain)
-        found = _discover_workspace_local_pom_paths(tmp_path)
-        assert set(found) == {f"g:m{level}_1" for level in range(5)}
+        found = _read_reactor(tmp_path, frozenset()).paths
+        assert set(found) == {f"g:m{level}_1" for level in range(6)}
 
     def test_version_too_long_to_be_one_is_a_gap_beside_the_row(self, tmp_path):
         rows, _, gaps = self._scan(
@@ -1360,7 +1364,7 @@ class TestDiscoverWorkspaceLocalArtifacts:
             "<groupId>g</groupId><artifactId>sub</artifactId><version>1</version>"
             "</project>",
         )
-        local = set(_discover_workspace_local_pom_paths(tmp_path))
+        local = set(_read_reactor(tmp_path, frozenset()).paths)
         assert local == {"g:root", "g:sub"}
 
     def test_skips_pom_without_groupid_or_artifactid(self, tmp_path):
@@ -1368,7 +1372,7 @@ class TestDiscoverWorkspaceLocalArtifacts:
             tmp_path / "pom.xml",
             "<project></project>",  # incomplete
         )
-        local = set(_discover_workspace_local_pom_paths(tmp_path))
+        local = set(_read_reactor(tmp_path, frozenset()).paths)
         assert local == set()
 
     def test_unreadable_pom_skipped(self, tmp_path, monkeypatch):
@@ -1381,7 +1385,7 @@ class TestDiscoverWorkspaceLocalArtifacts:
             raise OSError("simulated")
 
         monkeypatch.setattr(Path, "open", failing_open)
-        local = set(_discover_workspace_local_pom_paths(tmp_path))
+        local = set(_read_reactor(tmp_path, frozenset()).paths)
         assert local == set()
 
 
@@ -1409,7 +1413,7 @@ class TestDiscoverWorkspaceLocalPomPathsTestFixtureFilter:
             "<project><groupId>g</groupId><artifactId>real</artifactId>"
             "<version>1</version></project>",
         )
-        result = _discover_workspace_local_pom_paths(tmp_path)
+        result = _read_reactor(tmp_path, frozenset()).paths
         assert "g:real" in result
         assert "src" not in result["g:real"].parts  # the real one, not the fixture
 
@@ -1421,7 +1425,7 @@ class TestDiscoverWorkspaceLocalPomPathsTestFixtureFilter:
             root / "pom.xml",
             "<project><groupId>g</groupId><artifactId>real</artifactId></project>",
         )
-        assert _discover_workspace_local_pom_paths(root) == {"g:real": root / "pom.xml"}
+        assert _read_reactor(root, frozenset()).paths == {"g:real": root / "pom.xml"}
 
     def test_src_it_fixture_excluded(self, tmp_path):
         # Maven Invoker plugin convention: ``src/it/<test-name>/pom.xml``.
@@ -1437,7 +1441,7 @@ class TestDiscoverWorkspaceLocalPomPathsTestFixtureFilter:
             "<project><groupId>g</groupId><artifactId>fictional</artifactId>"
             "<version>1</version></project>",
         )
-        result = _discover_workspace_local_pom_paths(tmp_path)
+        result = _read_reactor(tmp_path, frozenset()).paths
         assert "g:real" in result
         assert "g:fictional" not in result
 

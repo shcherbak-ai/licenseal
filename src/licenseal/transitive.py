@@ -30,9 +30,10 @@ from __future__ import annotations
 
 import contextvars
 import posixpath
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 import click
@@ -43,10 +44,9 @@ from licenseal._graph import compute_direct_ancestors
 from licenseal.discovery._origin import UNRECORDED, is_own_by_name, is_remote, same_source
 from licenseal.discovery._read import (
     decode_text,
-    read_xml_bytes,
     record_missing_lockfile,
-    record_parse_failure,
     record_unlisted_dependencies,
+    record_unread_declaration,
     record_unread_dependencies,
 )
 from licenseal.discovery._walk import walk_project_files, with_scan_scope
@@ -82,14 +82,13 @@ from licenseal.discovery.java.gradle_lockfile import (
     parse_gradle_lockfile,
 )
 from licenseal.discovery.java.pom_xml import (
-    _discover_workspace_local_pom_paths,  # noqa: PLC2701
     _expand_properties,  # noqa: PLC2701
-    _parse_pom,  # noqa: PLC2701
+    _leave_unrecorded,  # noqa: PLC2701
+    _ManagedKey,  # noqa: PLC2701
     _PomData,  # noqa: PLC2701
-    _project_properties,  # noqa: PLC2701
+    _PomModel,  # noqa: PLC2701
     _Reactor,  # noqa: PLC2701
     _read_reactor,  # noqa: PLC2701
-    discover_pom_xml_dependencies,
 )
 from licenseal.discovery.npm.lockfiles import find_npm_lockfiles, parse_npm_lockfile
 from licenseal.discovery.php.lockfiles import (
@@ -793,28 +792,25 @@ def resolve_transitive(
         out.extend(_walk_uncovered(Ecosystem.RUST, [*compared, *rowless], unlocated))
         handled.add(Ecosystem.RUST)
 
-    if Ecosystem.JAVA in ecosystems_present or find_gradle_lockfiles(
-        project_path, exclude_paths=exclude_paths
-    ):
-        # Java transitive resolution: lockfile-first (Gradle), else
-        # deps.dev ``:dependencies`` walk per direct dep. Maven has no
-        # native lockfile, so most Maven projects take the deps.dev
-        # path; mixed Maven+Gradle monorepos take both (Gradle lockfile
-        # covers Gradle-resolved deps; Maven directs go through deps.dev).
-        direct_java_deps = [d for d in direct_deps if d.ecosystem == Ecosystem.JAVA]
-        out.extend(
-            _resolve_java_transitive(
-                direct_java_deps=direct_java_deps,
-                project_path=project_path,
-                exclude_paths=exclude_paths,
-                include_dev=include_dev,
-                client=client,
-                max_workers=max_workers,
-                fetcher=fetcher,
-                pom_fetcher=pom_fetcher,
-            )
+    # Java transitive resolution: lockfile-first (Gradle), else deps.dev
+    # ``:dependencies`` walk per direct dep. Maven has no native lockfile, so
+    # most Maven projects take the deps.dev path; mixed Maven+Gradle monorepos
+    # take both (Gradle lockfile covers Gradle-resolved deps; Maven directs go
+    # through deps.dev). It needs no direct dep to begin with: a ``pom.xml``
+    # can inherit all it depends on from a published parent.
+    out.extend(
+        _resolve_java_transitive(
+            direct_java_deps=[d for d in direct_deps if d.ecosystem == Ecosystem.JAVA],
+            project_path=project_path,
+            exclude_paths=exclude_paths,
+            include_dev=include_dev,
+            client=client,
+            max_workers=max_workers,
+            fetcher=fetcher,
+            pom_fetcher=pom_fetcher,
         )
-        handled.add(Ecosystem.JAVA)
+    )
+    handled.add(Ecosystem.JAVA)
 
     if (
         Ecosystem.DOTNET in ecosystems_present
@@ -1524,436 +1520,152 @@ def _resolve_dotnet_transitive(
     return out
 
 
-def _accumulate_parent_properties(
-    pom: _PomData,
-    workspace_local_poms: dict[str, Path],
-    client: httpx.Client,
-    fetcher: Fetcher,
-    max_depth: int = _MAX_PARENT_DEPTH,
-) -> dict[str, str]:
-    """Walk ``pom``'s parent chain and return the merged user-defined
-    property dict (closer-to-leaf wins on conflicts).
-
-    Maven's actual property-resolution semantics: when a POM references
-    ``${foo}``, the value is looked up in the POM's own ``<properties>``
-    first, then walks the parent chain. This helper computes that merged
-    set in one pass so subsequent DM searches at ``pom`` can resolve
-    references that reach into ancestor-defined properties (the
-    canonical case: Maven's CI-friendly versioning where ``${revision}``
-    and ``${changelist}`` are defined in the reactor root but used
-    throughout submodules).
-
-    Workspace-local parents (the reactor-multi-module pattern) are read
-    from disk; external parents go through the shared ``_fetch_pom`` (which
-    routes through Maven Central + the fallback public registries).
-    Stops on the first parent that isn't reachable. The walk caps at
-    :data:`_MAX_PARENT_DEPTH` to bound network cost on pathological POMs.
-
-    Returns only user-defined properties. The ``project.*`` slots are
-    computed per-level by :func:`_project_properties` (they depend on
-    the level's own metadata, not on inherited values).
-    """
-    accumulated: dict[str, str] = dict(pom.properties)
-    current = pom
-    for _ in range(max_depth):
-        if not (current.parent_group_id and current.parent_artifact_id):
-            break
-        parent_coord = f"{current.parent_group_id}:{current.parent_artifact_id}"
-        if "${" in parent_coord:
-            break
-        parent_pom: _PomData | None
-        if parent_coord in workspace_local_poms:
-            parent_pom = _read_local_pom(workspace_local_poms[parent_coord])
-        elif current.parent_version:
-            # Expand the parent version against what we've accumulated so
-            # far (child + closer ancestors). Skips if still unresolved.
-            pv = _expand_properties(current.parent_version, accumulated)
-            if "${" in pv:
-                break
-            parent_pom = _fetch_pom(
-                current.parent_group_id,
-                current.parent_artifact_id,
-                pv,
-                client,
-                fetcher,
-            )
-        else:
-            break
-        if parent_pom is None:
-            break
-        # Parent's properties fill gaps — closer (already in `accumulated`) wins.
-        for k, v in parent_pom.properties.items():
-            accumulated.setdefault(k, v)
-        current = parent_pom
-    return accumulated
-
-
-def _search_dm_for_coord(
-    pom: _PomData,
-    coord: str,
-    inherited_props: dict[str, str] | None = None,
-) -> tuple[str, bool]:
-    """Search a POM's ``<dependencyManagement>`` for a managed version.
-
-    Returns ``(version, found_bom_import)`` — when ``found_bom_import``
-    is True, the caller can follow the BOM imports (separately surfaced
-    so the caller controls whether to incur the extra network round-trip).
-    The ``version`` is empty when no direct (non-import) DM entry matches
-    the coord, or when the matched entry's version is itself an
-    unresolved ``${…}`` property.
-
-    ``inherited_props`` carries properties from ``pom``'s parent chain
-    (see :func:`_accumulate_parent_properties`), used when a DM entry's
-    version references a property defined upstream.
-
-    First-match wins on duplicate coords within a single DM block. Maven
-    itself uses last-match within a block; the deviation is benign for
-    license scanning (the same coord declared twice in one DM block is
-    a publisher error and yields the same license either way) and the
-    rest of the resolver is built on first-match semantics.
-    """
-    props = _project_properties(pom, inherited_props=inherited_props)
-    has_bom = False
-    for managed in pom.managed_dependencies:
-        mg = _expand_properties(managed.group_id, props)
-        ma = _expand_properties(managed.artifact_id, props)
-        if not (mg and ma):
-            continue
-        if managed.is_import:
-            has_bom = True
-            continue
-        if f"{mg}:{ma}" != coord:
-            continue
-        mv = _expand_properties(managed.version, props)
-        if mv and "${" not in mv:
-            return (mv, has_bom)
-    return ("", has_bom)
-
-
-def _iter_bom_imports(
-    pom: _PomData,
-    inherited_props: dict[str, str] | None = None,
-) -> Iterator[tuple[str, str, str]]:
-    """Yield each ``(group, artifact, version)`` BOM-import in ``pom``.
-
-    Filters out import entries whose coordinates won't resolve (empty
-    fields or an unresolved ``${…}``). The caller is expected to
-    fetch each BOM POM and search ITS ``<dependencyManagement>`` for
-    managed versions. BOMs-of-BOMs are followed recursively up to
-    :data:`_MAX_BOM_DEPTH` to bound network traffic; most ecosystem
-    BOMs either flatten or only nest one level.
-
-    ``inherited_props`` carries properties from ``pom``'s parent chain
-    so that BOM-import versions like ``${project.version}`` (which
-    expands to a parent-defined ``${revision}``) resolve correctly.
-    """
-    props = _project_properties(pom, inherited_props=inherited_props)
-    for managed in pom.managed_dependencies:
-        if not managed.is_import:
-            continue
-        bg = _expand_properties(managed.group_id, props)
-        ba = _expand_properties(managed.artifact_id, props)
-        bv = _expand_properties(managed.version, props)
-        if bg and ba and bv and "${" not in bg + ba + bv:
-            yield (bg, ba, bv)
-
-
-def _read_local_pom(pom_path: Path) -> _PomData | None:
-    """Parse an in-tree pom.xml; return ``None`` on read / parse failure."""
-    data = read_xml_bytes(pom_path)
-    if data is None:
-        return None
-    pom = _parse_pom(data)
-    if pom is None:
-        record_parse_failure(pom_path, "XML")
-        return None
-    return pom
-
-
 # Cap on BOM-import chain depth. Real-world chains rarely exceed 2
 # (a project-BOM that imports an upstream-BOM). Higher cap than this
 # is mostly defensive against pathological / circular constructions.
 _MAX_BOM_DEPTH = 5
 
 
-def _search_bom_chain(
-    pom: _PomData,
-    coord: str,
-    workspace_local_poms: dict[str, Path],
-    client: httpx.Client,
-    fetcher: Fetcher,
-    depth_remaining: int,
-    searched: dict[str, int],
-    inherited_props: dict[str, str] | None = None,
-) -> str:
-    """Search ``pom``'s DM (and its full BOM-import chain) for ``coord``.
+class _PomReader:
+    """Reads the parents and the BOMs of the scanned POMs, each once.
 
-    BOMs that themselves import other BOMs are followed recursively,
-    capped at :data:`_MAX_BOM_DEPTH` levels deep. Workspace-local BOMs
-    (a project that publishes its own BOM module alongside the consumer
-    POMs in the same reactor) are read from disk rather than fetched.
-
-    Returns the first managed version found in the chain (Maven's
-    actual lookup order: local-first, then BOMs left-to-right), or
-    ``""`` when exhausted.
-
-    ``inherited_props`` is the property dict for ``pom`` carrying values
-    from ``pom``'s parent chain. When the search recurses into a BOM,
-    the BOM gets its OWN inherited_props computed via
-    :func:`_accumulate_parent_properties` — BOMs do not inherit from
-    their importer's context (per Maven's import-scope semantics).
-
-    ``searched`` holds the BOMs that this lookup has been through without a
-    result, each with the depth that was left below it. One is searched
-    again only when more is left this time: BOMs that import one another
-    several times would otherwise be read once per path between them.
+    Either is a POM of the scanned tree when one has its coordinate, and is
+    otherwise fetched from Maven Central or one of the fallback registries.
+    A repository that a POM names is never asked.
     """
-    version, has_bom = _search_dm_for_coord(pom, coord, inherited_props=inherited_props)
-    if version:
-        return version
-    if not has_bom or depth_remaining <= 0:
-        return ""
-    for bg, ba, bv in _iter_bom_imports(pom, inherited_props=inherited_props):
-        bom_coord = f"{bg}:{ba}"
-        bom_key = bom_coord if bom_coord in workspace_local_poms else f"{bom_coord}:{bv}"
-        if searched.get(bom_key, 0) >= depth_remaining:
-            continue
-        searched[bom_key] = depth_remaining
-        if bom_coord in workspace_local_poms:
-            bom_pom = _read_local_pom(workspace_local_poms[bom_coord])
-        else:
-            bom_pom = _fetch_pom(bg, ba, bv, client, fetcher)
-        if bom_pom is None:
-            continue
-        # The recursed-into BOM has its own parent chain — compute its
-        # inherited properties from scratch (BOMs imported via
-        # <scope>import</scope> do not inherit the importer's context;
-        # they get their own ancestor properties).
-        bom_inherited = _accumulate_parent_properties(
-            bom_pom,
-            workspace_local_poms,
-            client,
-            fetcher,
-        )
-        nested = _search_bom_chain(
-            bom_pom,
-            coord,
-            workspace_local_poms,
-            client,
-            fetcher,
-            depth_remaining - 1,
-            searched,
-            inherited_props=bom_inherited,
-        )
-        if nested:
-            return nested
-    return ""
+
+    def __init__(self, reactor: _Reactor, client: httpx.Client, fetcher: Fetcher) -> None:
+        self._reactor = reactor
+        self._client = client
+        self._fetcher = fetcher
+        self._fetched: dict[tuple[str, str, str], _PomData | None] = {}
+        self._boms: dict[int, _PomModel] = {}
+
+    def _read(self, group_id: str, artifact_id: str, version: str) -> _PomData | None:
+        path = self._reactor.paths.get(f"{group_id}:{artifact_id}")
+        if path is not None:
+            return self._reactor.poms[path]
+        coordinate = (group_id, artifact_id, version)
+        if not all(coordinate) or "${" in "".join(coordinate):
+            return None
+        if coordinate not in self._fetched:
+            self._fetched[coordinate] = _fetch_pom(*coordinate, self._client, self._fetcher)
+        return self._fetched[coordinate]
+
+    def model(self, pom: _PomData) -> _PomModel:
+        """``pom`` merged with its parents, as far up as they can be read."""
+        model = _PomModel([pom])
+        while model.unread_parent and len(model.levels) <= _MAX_PARENT_DEPTH:
+            child = model.levels[-1]
+            parent = self._reactor.parent(child)
+            if parent is None:
+                named = (child.parent_group_id, child.parent_artifact_id, child.parent_version)
+                parent = self._read(*(_expand_properties(part, model.properties) for part in named))
+            if parent is None:
+                break
+            model = _PomModel([*model.levels, parent])
+        return model
+
+    def imported_version(
+        self,
+        model: _PomModel,
+        manifest: Path,
+        key: _ManagedKey,
+        depth: int = _MAX_BOM_DEPTH,
+        searched: dict[int, int] | None = None,
+    ) -> str | None:
+        """The version that the BOMs of ``model`` manage for an artifact, None when none does.
+
+        The first BOM with an entry for it decides. A BOM is a model of its
+        own: it has parents and imports, and takes no property from the POM
+        that imports it. An empty version is an entry whose version is not
+        known.
+
+        ``searched`` holds the BOMs that this lookup has been through without
+        a result, each with the depth that was left below it. One is searched
+        again only when more is left this time: BOMs that import one another
+        several times would otherwise be read once per path between them.
+
+        A BOM that cannot be read may manage the artifact, so it is a gap on
+        the POM of the tree that imports it, or else on ``manifest``.
+        """
+        if f"{key[0]}:{key[1]}" in self._reactor.paths:
+            return None  # A module of the project is no row.
+        if searched is None:
+            searched = {}
+        for level, coordinate in model.imports if depth else ():
+            pom = self._read(*coordinate)
+            if pom is None:
+                record_unread_declaration(
+                    level.path or manifest, f"an import of the BOM {':'.join(coordinate)}"
+                )
+                continue
+            if searched.get(id(pom), 0) >= depth:
+                continue
+            searched[id(pom)] = depth
+            if id(pom) not in self._boms:
+                self._boms[id(pom)] = self.model(pom)
+            bom = self._boms[id(pom)]
+            version = bom.managed_versions.get(key)
+            if version is None:
+                version = self.imported_version(bom, manifest, key, depth - 1, searched)
+            if version is not None:
+                return version
+        return None
 
 
-def _resolve_property_in_version(
-    version_constraint: str,
-    source_pom_path: Path,
-    workspace_local_poms: dict[str, Path],
-    client: httpx.Client,
-    fetcher: Fetcher,
-) -> str:
-    """Expand a literal ``${prop}`` version token via the parent property chain.
+def _pom_dependencies(
+    project_path: Path, reactor: _Reactor, client: httpx.Client, fetcher: Fetcher
+) -> list[Dependency]:
+    """What each ``pom.xml`` of the tree depends on, as Maven builds its model.
 
-    Discovery expands ``${…}`` against the local POM's own ``<properties>``
-    only — if the property is defined upstream (a parent's ``<properties>``
-    block, or the reactor root's ``${revision}`` slot), discovery leaves
-    the literal in place. This helper walks the parent chain, accumulates
-    the merged property dict (closer-to-leaf wins, per Maven semantics),
-    and re-expands the token. Returns the resolved string, or ``""`` when
-    the property still can't be resolved after the full walk.
+    Discovery reads the parents in the tree only, and what a POM writes
+    itself. Here each POM has the declarations it inherits as well, whether
+    the parent is in the tree or on a registry, with the POM as their
+    ``source``: a module that sets a property of its parent can get another
+    version than the module beside it. Of two declarations of one file of an
+    artifact the nearer one counts, unless a profile makes it: the other one
+    applies in the builds without the profile.
 
-    Companion to :func:`_resolve_managed_version`: the latter handles the
-    versionless-dep case (BOM-managed version), this one handles the
-    property-token case (shared-version-property / CI-friendly pattern).
-    Both paths route through the same workspace-local + Maven Central
-    fetchers and benefit from the registry cache.
+    What a parent that cannot be read declares is not known. That is a gap on
+    the POM that names it, or on the one that inherits from it through a
+    published POM.
     """
-    pom = _read_local_pom(source_pom_path)
-    if pom is None:
-        return ""
-    inherited = _accumulate_parent_properties(
-        pom,
-        workspace_local_poms,
-        client,
-        fetcher,
-    )
-    # Layer ``project.*`` slots onto the merged ancestor properties so
-    # ``${project.version}`` / ``${project.groupId}`` resolve correctly.
-    props = _project_properties(pom, inherited_props=inherited)
-    expanded = _expand_properties(version_constraint, props)
-    if "${" in expanded or not expanded:
-        return ""
-    return expanded
+    reader = _PomReader(reactor, client, fetcher)
+    out: list[Dependency] = []
+    for path, pom in reactor.poms.items():
+        model = reader.model(pom)
+        source = path.relative_to(project_path).as_posix()
+        record_unread = partial(record_unread_declaration, path)
+        # What comes through a parent in the tree is recorded on that one.
+        through_tree = any(level.path for level in model.levels[1:2])
+        if model.unread_parent and (not through_tree or len(model.levels) > _MAX_PARENT_DEPTH):
+            record_unread(f"a reference to the parent POM {model.unread_parent}")
+        nearer: set[tuple[str, tuple[str, str]]] = set()
+        for level in model.levels:
+            stated: set[tuple[str, tuple[str, str]]] = set()
+            for declared, dep in model.dependencies(
+                level,
+                source,
+                _leave_unrecorded if through_tree and level is not pom else record_unread,
+                partial(reader.imported_version, model, path),
+            ):
+                if (dep.name, declared.file) in nearer:
+                    continue
+                if not declared.from_profile:
+                    stated.add((dep.name, declared.file))
+                if dep.name not in reactor.paths or dep.origin:
+                    out.append(dep)
+            nearer |= stated
+    return out
 
 
-def _resolve_managed_version(
-    coord: str,
-    source_pom_path: Path,
-    workspace_local_poms: dict[str, Path],
-    client: httpx.Client,
-    fetcher: Fetcher,
-) -> str:
-    """Find ``coord``'s managed version by walking the parent + BOM chain.
-
-    Maven's resolution model for a child POM's versionless
-    ``<dependency>`` searches:
-
-    1. The local POM's ``<dependencyManagement>`` (already done by
-       :func:`discover_pom_xml_dependencies`).
-    2. Each BOM imported by the local POM (``<scope>import</scope>``
-       entries in DM).
-    3. The parent POM's DM (and its BOMs).
-    4. Each ancestor's DM (and their BOMs), recursively.
-
-    ``coord`` is the ``"groupId:artifactId"`` we're hunting. Returns the
-    first matching version found (Maven's actual semantics), or ``""``
-    when the chain is exhausted. Cap at :data:`_MAX_PARENT_DEPTH`
-    parents; BOM imports are followed one level deep at v1.
-
-    ``workspace_local_poms`` maps in-tree ``groupId:artifactId`` to the
-    on-disk ``pom.xml`` path. When the parent chain steps into a
-    workspace-local coord (reactor multi-module pattern: submodule's
-    parent IS the reactor root, which isn't published to a registry),
-    we read that pom from disk instead of trying the network. This is
-    the common case for multi-module reactors where the root carries
-    the full ``<dependencyManagement>`` and submodules omit versions.
-
-    All Maven Central POM fetches route through the shared registry
-    cache, so a parent shared by N sibling deps is fetched exactly
-    once per scan.
-    """
-    current = _read_local_pom(source_pom_path)
-    if current is None:
-        return ""
-
-    # Walk current + parents, searching each level's DM (and that level's
-    # full BOM-import chain, recursively) for the coord. First hit wins.
-    #
-    # At each level, ``inherited_props`` is computed by walking that
-    # level's OWN parent chain (Maven's "closer-wins" property semantics:
-    # when DM at level L references ``${foo}``, the value comes from L's
-    # own properties first, then L's parent's, etc.). The per-level walk
-    # is cheap because the registry cache dedupes POM fetches across
-    # iterations and the workspace-local read is just a file open.
-    searched: dict[str, int] = {}
-    for _ in range(_MAX_PARENT_DEPTH + 1):
-        inherited = _accumulate_parent_properties(
-            current,
-            workspace_local_poms,
-            client,
-            fetcher,
-        )
-        version = _search_bom_chain(
-            current,
-            coord,
-            workspace_local_poms,
-            client,
-            fetcher,
-            _MAX_BOM_DEPTH,
-            searched,
-            inherited_props=inherited,
-        )
-        if version:
-            return version
-
-        # Step to parent. If the parent is a workspace-local artifact
-        # (the reactor-root pattern), read it from disk rather than
-        # going to Maven Central where it isn't published.
-        if not (current.parent_group_id and current.parent_artifact_id):
-            return ""
-
-        parent_coord = f"{current.parent_group_id}:{current.parent_artifact_id}"
-        if parent_coord in workspace_local_poms:
-            parent_pom = _read_local_pom(workspace_local_poms[parent_coord])
-            if parent_pom is None:
-                return ""
-            current = parent_pom
-            continue
-
-        # Workspace-local lookup didn't match → try Maven Central
-        # (with the fallback registries inside ``_fetch_pom``).
-        if not current.parent_version:
-            return ""
-        # Expand the parent version against current's accumulated
-        # ancestor properties so a ``<parent><version>${revision}</version>``
-        # expression can resolve when ``${revision}`` is defined in a
-        # higher ancestor (the CI-friendly versioning pattern).
-        parent_version = _expand_properties(current.parent_version, inherited)
-        if "${" in parent_coord + parent_version:
-            return ""
-        parent_pom = _fetch_pom(
-            current.parent_group_id,
-            current.parent_artifact_id,
-            parent_version,
-            client,
-            fetcher,
-        )
-        if parent_pom is None:
-            return ""
-        current = parent_pom
-
-    return ""
-
-
-def _leaves_version_to_parent_chain(dep: Dependency) -> bool:
-    """Whether ``dep`` is a ``pom.xml`` dependency whose own POM states no version for it.
-
-    Either the declaration has no ``<version>``, or its version still holds
-    a ``${…}`` token after discovery expanded the POM's own properties. A
-    dependency with an origin is a local file, with no version to look up.
-    """
-    return (
-        not dep.origin
-        and dep.source.rsplit("/", 1)[-1] == "pom.xml"
-        and (not dep.version_constraint or "${" in dep.version_constraint)
-    )
-
-
-def _with_parent_chain_version(
-    dep: Dependency,
-    project_path: Path,
-    workspace_local_poms: dict[str, Path],
-    client: httpx.Client,
-    pom_fetcher: Fetcher,
-) -> Dependency:
-    """``dep`` at the version its POM's parent chain supplies, when its own POM states none.
-
-    Two patterns need a walk up the parent chain that discovery's local-only
-    expansion can't do:
-
-    (A) Empty ``version_constraint`` — the BOM-consumer pattern: child POM
-        declares the dep without ``<version>``, and the version is supplied
-        by a ``<parent>``'s ``<dependencyManagement>`` (or by a BOM imported
-        into that DM via ``<scope>import</scope>``). Resolved by
-        :func:`_resolve_managed_version`.
-    (B) Literal ``${…}`` token in ``version_constraint`` — the shared-
-        version-property / CI-friendly versioning pattern: child POM declares
-        ``<version>${some.version}</version>`` but ``some.version`` is
-        defined in a parent POM's ``<properties>`` block, not the child's.
-        Resolved by :func:`_resolve_property_in_version`.
-
-    Without these, every BOM-consuming or property-referencing dep surfaces
-    as UNKNOWN. Any other dependency is returned as it is (see
-    :func:`_leaves_version_to_parent_chain`), and so is one the parent chain
-    supplies no version for.
-    """
-    if not _leaves_version_to_parent_chain(dep):
-        return dep
-    source_pom = project_path / dep.source
-    if dep.version_constraint:
-        version = _resolve_property_in_version(
-            dep.version_constraint, source_pom, workspace_local_poms, client, pom_fetcher
-        )
-    else:
-        version = _resolve_managed_version(
-            dep.name, source_pom, workspace_local_poms, client, pom_fetcher
-        )
-    return replace(dep, version_constraint=version) if version else dep
+def _one_of_each(deps: list[Dependency]) -> list[Dependency]:
+    """One declaration per package, version, and origin, a production one where there is one."""
+    chosen: dict[tuple[str, str, str], Dependency] = {}
+    for dep in sorted(deps, key=lambda d: d.group == DependencyGroup.DEV):
+        chosen.setdefault((dep.identity, dep.version_constraint, dep.origin), dep)
+    return list(chosen.values())
 
 
 @with_scan_scope
@@ -1961,58 +1673,28 @@ def resolve_declared_versions(
     direct_deps: list[Dependency],
     project_path: Path,
     *,
+    include_dev: bool,
     client: httpx.Client,
     pom_fetcher: Fetcher = fetch_registry_text,
     exclude_paths: frozenset[Path] = frozenset(),
 ) -> list[Dependency]:
     """The direct deps of a scan without the transitive stage, at their declared versions.
 
-    A ``pom.xml`` dependency whose version comes from its parent chain (a
-    ``<dependencyManagement>`` entry, an imported BOM, a ``${…}`` property a
-    parent defines) gets the version :func:`resolve_transitive` gives it,
-    through the same lookup (:func:`_with_parent_chain_version`), so both
-    scans report one version for one declaration. Every other dependency is
-    returned as it is, in the order given.
+    The dependencies of each ``pom.xml`` are read anew with all of its
+    parents and BOMs (:func:`_pom_dependencies`), as :func:`resolve_transitive`
+    reads them, so both scans report one version for one declaration. They
+    take the place of the ``pom.xml`` entries of ``direct_deps``. Every other
+    dependency is returned as it is.
 
-    The parent and BOM POMs that lookup reads are the only requests made
-    here. No dependency graph is fetched and no row is added. The tree is
-    not walked for POMs unless a dependency needs the lookup.
+    The parent and BOM POMs are the only requests made here, and no
+    dependency graph is fetched.
     """
-    if not any(_leaves_version_to_parent_chain(d) for d in direct_deps):
-        return direct_deps
-    workspace_local_poms = _discover_workspace_local_pom_paths(
-        project_path, exclude_paths=exclude_paths
-    )
+    reactor = _read_reactor(project_path, exclude_paths)
+    in_poms = _one_of_each(_pom_dependencies(project_path, reactor, client, pom_fetcher))
     return [
-        _with_parent_chain_version(d, project_path, workspace_local_poms, client, pom_fetcher)
-        for d in direct_deps
+        *(d for d in direct_deps if project_path / d.source not in reactor.poms),
+        *(d for d in in_poms if include_dev or d.group != DependencyGroup.DEV),
     ]
-
-
-def _effective_pom_dependencies(
-    project_path: Path, exclude_paths: frozenset[Path], reactor: _Reactor
-) -> list[Dependency]:
-    """What each ``pom.xml`` of the tree depends on: its own declarations and inherited ones.
-
-    Discovery reports a declaration that several modules make under the
-    first of them. Here each POM has its own, with the POM as ``source``. A
-    POM inherits what a parent in the tree declares, except for a package
-    that it, or a parent nearer to it, declares itself.
-    """
-    stated: dict[str, list[Dependency]] = {}
-    for dep in discover_pom_xml_dependencies(project_path, exclude_paths=exclude_paths)[0]:
-        stated.setdefault(dep.source, []).append(dep)
-    sources = {
-        id(pom): path.relative_to(project_path).as_posix() for path, pom in reactor.poms.items()
-    }
-    out: list[Dependency] = []
-    for pom in reactor.poms.values():
-        nearer: set[str] = set()
-        for level in (pom, *reactor.ancestors(pom)):
-            declared = [d for d in stated.get(sources[id(level)], ()) if d.identity not in nearer]
-            out.extend(replace(d, source=sources[id(pom)]) for d in declared)
-            nearer.update(d.identity for d in declared)
-    return out
 
 
 def _resolve_java_transitive(
@@ -2048,9 +1730,9 @@ def _resolve_java_transitive(
        PROD rows of a walk that includes the DEV directs are therefore
        the rows of a walk without them.
 
-    Both compare versions, so a ``pom.xml`` dependency whose version its
-    parent chain supplies is given that version first
-    (:func:`_with_parent_chain_version`).
+    Both compare versions, so the ``pom.xml`` entries of
+    ``direct_java_deps`` are replaced first by what each POM declares and
+    inherits (:func:`_pom_dependencies`).
 
     Workspace-local filter: multi-module Maven projects link parent →
     submodule via ``<modules>``; sibling artifact coordinates aren't
@@ -2083,29 +1765,24 @@ def _resolve_java_transitive(
     going through respx.
     """
     reactor = _read_reactor(project_path, exclude_paths)
-    workspace_local_poms = reactor.paths
-    workspace_local = set(workspace_local_poms)
+    workspace_local = reactor.paths
 
     # ---- Declared versions ----
-    # Deps from the same POM share the same parent chain, and the
-    # ``RegistryCache`` dedupes the Maven Central fetches across sibling poms.
     # ``declared_by`` keeps, for each package and version, the declarations
     # that come to it, each with the build file that makes it.
-    in_poms: dict[tuple[str, str], list[Dependency]] = {}
-    for d in _effective_pom_dependencies(project_path, exclude_paths, reactor):
-        in_poms.setdefault((d.identity, d.version_constraint.strip()), []).append(d)
-    directs: list[Dependency] = []
+    in_poms = _pom_dependencies(project_path, reactor, client, pom_fetcher)
+    others = [d for d in direct_java_deps if project_path / d.source not in reactor.poms]
     declared_by: dict[tuple[str, str], list[Dependency]] = {}
-    for d in direct_java_deps:
-        if d.group == DependencyGroup.DEV and not include_dev:
-            continue
-        direct = _with_parent_chain_version(
-            d, project_path, workspace_local_poms, client, pom_fetcher
-        )
-        directs.append(direct)
-        declared_by.setdefault((direct.identity, direct.version_constraint), []).extend(
-            [d, *in_poms.get((d.identity, d.version_constraint.strip()), [])]
-        )
+    for d in (*in_poms, *others):
+        declared_by.setdefault((d.identity, d.version_constraint), []).append(d)
+    directs = sorted(
+        (
+            d
+            for d in (*_one_of_each(in_poms), *others)
+            if include_dev or d.group != DependencyGroup.DEV
+        ),
+        key=lambda d: d.group == DependencyGroup.DEV,
+    )
 
     # ---- Gradle lockfile path ----
     # The file lists coordinates without telling direct from transitive, so
@@ -2123,9 +1800,11 @@ def _resolve_java_transitive(
     ]
 
     # ---- deps.dev :dependencies path for uncovered directs ----
-    direct_uncovered = [d for d in _uncovered_by(out, directs) if d.name not in workspace_local]
+    direct_uncovered = [
+        d for d in _uncovered_by(out, directs) if d.origin or d.name not in workspace_local
+    ]
     # A dependency with an origin is a local file: it is a row as it stands,
-    # with no managed version to look up and no subgraph to walk.
+    # with no subgraph to walk.
     out.extend(d for d in direct_uncovered if d.origin)
     direct_uncovered = [d for d in direct_uncovered if not d.origin]
     if not direct_uncovered:

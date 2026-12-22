@@ -1303,6 +1303,8 @@ class TestTrimMavenCentralPom:
         # the cached path before ``profiles`` was added to the keep set.
         assert "profile-managed-lib" in text
         assert "9.9.9" in text
+        # A project inherits what its parent declares in <dependencies>.
+        assert "junit" in text
 
     def test_drops_heavy_blocks(self):
         trimmed = _trim_maven_central_pom({"text": _HEAVY_POM})
@@ -1311,10 +1313,6 @@ class TestTrimMavenCentralPom:
         assert "maven-compiler-plugin" not in text
         assert "<reporting" not in text
         assert "distributionManagement" not in text
-        assert "<dependencies>\n" not in text  # top-level <dependencies> dropped
-        # junit was inside the top-level <dependencies>, not DM, so it must
-        # be gone — the top-level dependencies block is what the trim drops.
-        assert "junit" not in text
 
     def test_malformed_text_returned_unchanged(self):
         # If we can't parse the XML, leave the broken text alone so the

@@ -735,17 +735,6 @@ def _resolve_license_infos(
     ``timings`` collects per-phase wall-clock for the caller's end-of-scan
     summary.
     """
-    if not deps and not transitive:
-        # No direct deps AND no transitive walk possible → skip the
-        # client / progress / threadpool setup entirely. When a
-        # transitive walk IS possible we proceed even with zero direct deps:
-        # a lockfile is read whether or not a manifest declares anything for
-        # its ecosystem (a lockfile with no manifest beside it, or a manifest
-        # whose dependencies discovery does not read), so a project can have
-        # deps to surface that come solely from a lockfile. The empty list flows
-        # cleanly through ``analyze()`` and the renderers, so the caller still
-        # emits a valid (empty) report.
-        return []
     # licenseal must work behind a corporate egress proxy, common in the
     # compliance-focused orgs that run it.
     try:
@@ -797,16 +786,19 @@ def _resolve_license_infos(
                             exclude_paths=exclude_paths,
                         )
             else:
-                # A ``pom.xml`` dependency whose version its parent chain
-                # supplies gets that version, as in a transitive scan; only
-                # the parent and BOM POMs are read for it.
+                # What a ``pom.xml`` inherits from its parents, versions
+                # and dependencies, is read as in a transitive scan; only
+                # the parent and BOM POMs are fetched for it.
                 deps = resolve_declared_versions(
                     deps,
                     project_path,
+                    include_dev=include_dev,
                     client=client,
                     pom_fetcher=registry_cache.fetch_text,
                     exclude_paths=exclude_paths,
                 )
+                if not deps and not registry_cache.fetches_attempted:
+                    return []
                 # No lockfile is consulted here: a direct dep declared with a
                 # range, or with no constraint, is reported at the version
                 # its registry lookup picks.

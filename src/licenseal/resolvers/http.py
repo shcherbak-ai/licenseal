@@ -921,11 +921,12 @@ def _trim_entries(entries: object, keep: frozenset[str]) -> object:
 # The resolver / transitive walker reads project coordinates, ``<parent>``
 # (for parent-chain license + DM inheritance), ``<licenses>`` (for the
 # SPDX-extractable fields), ``<properties>`` (for ``${…}`` expansion across
-# the inheritance chain), and ``<dependencyManagement>`` (for managed-
+# the inheritance chain), ``<dependencyManagement>`` (for managed-
 # version lookup when a child POM omits ``<version>`` — BOMs carry their
 # entire payload in this block, so dropping it breaks BOM-of-BOM resolution
-# end-to-end). Everything else — ``<dependencies>``, ``<build>``,
-# ``<profiles>``, ``<reporting>``, ``<distributionManagement>``,
+# end-to-end), and ``<dependencies>`` (which a project inherits from its
+# parent). Everything else — ``<build>``, ``<reporting>``,
+# ``<distributionManagement>``,
 # ``<repositories>``, ``<pluginRepositories>``, ``<modules>``,
 # ``<contributors>``, ``<developers>``, ``<mailingLists>``, ``<scm>``,
 # ``<ciManagement>``, ``<issueManagement>``, ``<organization>``,
@@ -946,6 +947,7 @@ _POM_KEEP_TAGS = frozenset(
         "licenses",
         "properties",
         "dependencyManagement",
+        "dependencies",
         "profiles",
     }
 )

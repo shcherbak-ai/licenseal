@@ -173,7 +173,7 @@ Every license-resolution path must terminate at a structured field in a manifest
 
 1. Detect the project license.
 2. Discover direct deps, prod and dev (`--dev` only filters at the end).
-3. Expand the dep list with `transitive.resolve_transitive`: lockfile-first when a supported lockfile is present, a recursive registry walk otherwise. `--no-transitive` skips this step; in its place `transitive.resolve_declared_versions` gives each `pom.xml` dependency the version its parent chain supplies.
+3. Expand the dep list with `transitive.resolve_transitive`: lockfile-first when a supported lockfile is present, a recursive registry walk otherwise. `--no-transitive` skips this step; in its place `transitive.resolve_declared_versions` reads the POMs. The `pom.xml` rows of both modes come from `transitive._pom_dependencies`, which merges each POM with all of its parents (`pom_xml._PomModel`); discovery sees only the parents in the tree.
 4. Resolve licenses through registry lookups.
 5. Analyze.
 6. Apply `licenseal.review.toml` entries to flagged deps and re-classify only the reviewed ones.

@@ -13,17 +13,17 @@ What licenseal reads in a Maven or Gradle build. The rules that hold for every e
 
 ## What is read
 
-- In a `pom.xml`: BOM imports and the `<dependencyManagement>` parent chain, including `${revision}`-style property inheritance, with and without `--no-transitive`, and the dependencies of every profile in `<profiles>`.
-- A property in a `groupId` or an `artifactId` is expanded with those of the POM and of its parents in the scanned directory. A coordinate that still holds one is an [analysis gap](../concepts/check-failures.md#analysis-gaps), not a row.
+- A `pom.xml` as Maven builds it, with and without `--no-transitive`: with the properties, the `<dependencyManagement>`, and the `<dependencies>` of its parents, published ones included, the BOMs they import, and the dependencies of every profile in `<profiles>`. A property that the project sets replaces its parent's in all it inherits. A version that the project or a parent manages comes before a BOM's.
+- A parent or a BOM that is neither in the scan nor on a registry is an [analysis gap](../concepts/check-failures.md#analysis-gaps), and so is a dependency whose `groupId` or `artifactId` is missing or holds an unknown property.
 - In a Gradle build file, which is read and never run: the declarations of a `dependencies { … }` block whose coordinates are written out, in string, map, or list form, or through a name that the same file sets once to a string.
 - A declaration that only the running build can resolve (a version catalog accessor, a variable set elsewhere) is an [analysis gap](../concepts/check-failures.md#analysis-gaps), unless the project's `gradle.lockfile` lists what it resolved to.
 - A Gradle coordinate declared without a version (a BOM or a plugin supplies it) is reported at the artifact's latest release, as an [estimate](../concepts/version-resolution.md#estimates), when no `gradle.lockfile` [covers](../concepts/dependency-resolution.md) it.
-- The version a `pom.xml` declares, or inherits from a parent in the scanned directory, takes precedence over the versions its other dependencies require, in that module only: a version another module gets is a row of its own.
+- The version a `pom.xml` declares, or inherits, takes precedence over the versions its other dependencies require, in that module only: a version another module gets is a row of its own.
 - An artifact that another module of the scanned build defines is not reported, unless a `gradle.lockfile` lists it.
 
 ## Dev dependencies
 
-Maven scopes `test`, `provided`, and `system` are dev; `compile` and `runtime` are production. The scope can come from a property or from a `<dependencyManagement>` entry of the POM or of a parent in the scanned directory; one that a published parent, a BOM, or a profile manages is not read, and the dependency counts as production.
+Maven scopes `test`, `provided`, and `system` are dev; `compile` and `runtime` are production. The scope can come from a property or from a `<dependencyManagement>` entry of the POM or of a parent; one that a BOM or a profile manages is not read, and the dependency counts as production.
 
 Gradle goes by configuration name, and a declaration under a name in neither list is skipped:
 

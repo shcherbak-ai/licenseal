@@ -359,11 +359,15 @@ def _discover_all_dependencies(
     # it. A dependency declared from a git repository, a URL, or a path is
     # not the registry package of the same name and takes no version from a
     # registry: its origin is part of the key, and its constraint is not.
-    index_by_key: dict[tuple[str, str, str, str], int] = {}
+    # A version that a pom.xml leaves to its parents is not known before the
+    # next stage reads them, and can be another one for each module.
+    index_by_key: dict[tuple[str, str, str, str, str], int] = {}
     unique: list[Dependency] = []
     for dep in deps:
         constraint = "" if dep.origin else dep.version_constraint.strip()
-        key = (dep.ecosystem.value, dep.registry_identity, constraint, dep.origin)
+        left_open = dep.source.endswith("pom.xml") and (not constraint or "${" in constraint)
+        module = dep.source if left_open and not dep.origin else ""
+        key = (dep.ecosystem.value, dep.registry_identity, constraint, dep.origin, module)
         existing_index = index_by_key.get(key)
         if existing_index is None:
             index_by_key[key] = len(unique)

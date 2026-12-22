@@ -428,7 +428,7 @@ def record_unread_declaration(manifest: Path, what: str) -> None:
     ``mix.exs``, a ``setup.py`` or a Makefile runs, a requirement line that
     is not a requirement. What could be read is in the report. ``what`` names
     the construct in the parser's own words; of the manifest's text it holds
-    at most the start of a requirement line.
+    at most a coordinate or the start of a requirement line.
     """
     _record(
         manifest,

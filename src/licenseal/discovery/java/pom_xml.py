@@ -48,11 +48,9 @@ full resolution to ``deps.dev``'s ``:dependencies`` endpoint (which
 mirrors the algorithm ``mvn`` itself uses).
 
 What the scanned POMs say includes what a POM inherits from the parents
-that the scan reads: their properties, and the scope that their
-``<dependencyManagement>`` gives a dependency declared without one. A
-coordinate whose groupId or artifactId still holds a ``${…}`` after that is
-recorded as an analysis gap: it names no artifact, so it is neither a row
-nor a request.
+that the scan reads (:class:`_PomModel`). A parent, and a BOM, that only a
+registry holds is read in the next stage (``licenseal.transitive``), which
+goes through every POM again with all of its parents.
 
 XML parsing uses ``defusedxml.ElementTree`` to neutralize XML-bomb and
 external-entity attack vectors — necessary because pom.xml in a scan
@@ -89,8 +87,9 @@ doesn't try to register-resolve.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import cached_property, partial
 from pathlib import Path
 
 from defusedxml import ElementTree as DefusedET
@@ -129,7 +128,7 @@ _MAX_PROPERTY_EXPANSION_PASSES = 5
 # in a scan-target POM tree.
 _MAX_PARENT_DEPTH = 5
 
-_UNREAD = "a dependency with a property in its coordinates that cannot be expanded"
+_UNREAD = "a dependency with a coordinate that is missing or holds a property that is not known"
 
 
 @dataclass
@@ -166,8 +165,13 @@ class _PomDep:
 
 @dataclass
 class _PomData:
-    """Structured pom.xml content used by the discovery + license paths."""
+    """Structured pom.xml content used by the discovery + license paths.
 
+    ``path`` is the file of a POM in the scanned tree, None for one that a
+    registry serves.
+    """
+
+    path: Path | None = None
     group_id: str = ""
     artifact_id: str = ""
     version: str = ""
@@ -352,23 +356,20 @@ def _collect_dependencies(parent_el, data: _PomData, *, from_profile: bool) -> N
 
 
 def _read_dependencies(deps_el, *, from_profile: bool) -> Iterator[_PomDep]:
-    """The entries of a ``<dependencies>`` element that name a group and an artifact."""
+    """The entries of a ``<dependencies>`` element."""
     for dep_el in _findall(deps_el, "dependency"):
-        group_id = _findtext(dep_el, "groupId")
-        artifact_id = _findtext(dep_el, "artifactId")
         scope = _findtext(dep_el, "scope")
         dep_type = _findtext(dep_el, "type")
-        if group_id and artifact_id:
-            yield _PomDep(
-                group_id=group_id,
-                artifact_id=artifact_id,
-                version=_findtext(dep_el, "version"),
-                scope=scope,
-                is_import=scope == "import" and dep_type == "pom",
-                from_profile=from_profile,
-                file=(dep_type or "jar", _findtext(dep_el, "classifier")),
-                system_path=_findtext(dep_el, "systemPath"),
-            )
+        yield _PomDep(
+            group_id=_findtext(dep_el, "groupId"),
+            artifact_id=_findtext(dep_el, "artifactId"),
+            version=_findtext(dep_el, "version"),
+            scope=scope,
+            is_import=scope == "import" and dep_type == "pom",
+            from_profile=from_profile,
+            file=(dep_type or "jar", _findtext(dep_el, "classifier")),
+            system_path=_findtext(dep_el, "systemPath"),
+        )
 
 
 def _collect_managed_dependencies(parent_el, data: _PomData, *, from_profile: bool) -> None:
@@ -391,58 +392,34 @@ def _project_properties(
     pom: _PomData,
     inherited_props: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Build the set of resolvable ``${…}`` substitution values.
+    """What each ``${…}`` of ``pom`` stands for.
 
-    Resolves the coordinates of the project and of its parent, which Maven
-    exposes as ``project.version``, ``pom.version``, and ``version`` alike
-    (``project.parent.groupId``, …), plus every entry under ``<properties>``, plus any properties
-    inherited from ancestor POMs via the optional ``inherited_props``
-    argument.
+    The coordinates of the project and of its parent, which Maven exposes as
+    ``project.version``, ``pom.version``, and ``version`` alike
+    (``project.parent.groupId``, …), and the ``<properties>`` of the POM,
+    with those of ``inherited_props`` that it does not define itself.
+    A property has no say in what a name with a prefix stands for, and comes
+    before a coordinate named without one, as in Maven's interpolation.
 
-    Maven's actual semantics: closer-to-the-reference wins on conflicts.
-    Implementation: ``inherited_props`` carries properties contributed by
-    descendant POMs already processed (when the caller is walking up the
-    parent chain), so the merge order is ``pom.properties`` first, then
-    ``inherited_props`` overrides. When ``inherited_props`` is ``None``
-    only the POM's own properties are used.
-
-    Two-pass expansion: ``pom.version`` itself may use Maven's
-    CI-friendly ``${revision}`` pattern (declared in ``<properties>``
-    rather than baked into ``<version>``); ``${revision}`` is often
-    defined in a parent POM rather than locally. Without two-pass
-    expansion against the merged property set, ``project.version`` would
-    surface as the literal ``${revision}`` and any DM entry referencing
-    ``${project.version}`` (the common BOM-import shape) would fail to
-    resolve.
+    A version of the project can hold a property itself (the CI-friendly
+    ``${revision}``), often one that a parent defines, so it is expanded
+    first: an entry for ``${project.version}`` has no value otherwise.
     """
-    base_props: dict[str, str] = dict(pom.properties)
-    if inherited_props:
-        # Local POM properties win on conflict — only fill gaps with
-        # inherited values.
-        for k, v in inherited_props.items():
-            base_props.setdefault(k, v)
-    expanded_version = _expand_properties(pom.version, base_props)
-    expanded_parent_version = _expand_properties(pom.parent_version, base_props)
+    named = {**(inherited_props or {}), **pom.properties}
     coordinates = {
         "groupId": pom.group_id,
         "artifactId": pom.artifact_id,
-        "version": expanded_version,
+        "version": _expand_properties(pom.version, named),
         "parent.groupId": pom.parent_group_id,
         "parent.artifactId": pom.parent_artifact_id,
-        "parent.version": expanded_parent_version,
+        "parent.version": _expand_properties(pom.parent_version, named),
     }
-    props: dict[str, str] = {
-        f"{prefix}{name}": value
-        for prefix in ("project.", "pom.", "")
-        for name, value in coordinates.items()
-        # A POM without a parent has no such property.
-        if value
+    # A POM without a parent has no such property.
+    stated = {name: value for name, value in coordinates.items() if value}
+    prefixed = {
+        f"{prefix}.{name}": value for prefix in ("project", "pom") for name, value in stated.items()
     }
-    # User-defined properties (local + inherited, local-wins) override
-    # project.* defaults if they happen to share a name. Maven itself
-    # behaves this way.
-    props.update(base_props)
-    return props
+    return {**stated, **named, **prefixed}
 
 
 def _expand_properties(value: str, props: dict[str, str]) -> str:
@@ -533,6 +510,145 @@ def _is_test_fixture_pom(pom_path: Path) -> bool:
     return any(parts[i] == "src" and parts[i + 1] in ("test", "it") for i in range(len(parts) - 1))
 
 
+# An artifact and which file of it: a managed entry applies to one of them.
+_ManagedKey = tuple[str, str, tuple[str, str]]
+
+
+@dataclass
+class _PomModel:
+    """A POM merged with its parents, as Maven builds the model of a project.
+
+    ``levels`` is the POM and its parents, nearest first. Maven inherits
+    first and expands afterwards: what a nearer level declares replaces the
+    same thing further up, and a ``${…}`` of any level, a parent's
+    ``<dependencyManagement>`` included, has the value it has for the POM
+    itself. A project that sets a property its parent uses gets its own value.
+    """
+
+    levels: list[_PomData]
+
+    @property
+    def unread_parent(self) -> str:
+        """The coordinate of the parent that the last level names, or ``""`` when it has none."""
+        last = self.levels[-1]
+        named = (last.parent_group_id, last.parent_artifact_id, last.parent_version)
+        return ":".join(filter(None, named))
+
+    def _properties(self, profiles_of: _PomData | None = None) -> dict[str, str]:
+        inherited: dict[str, str] = {}
+        for level in self.levels:
+            inherited = {**level.properties, **inherited}
+            if level is profiles_of:
+                inherited = {**level.profile_properties, **inherited}
+        return _project_properties(self.levels[0], inherited)
+
+    @cached_property
+    def properties(self) -> dict[str, str]:
+        """The value of each property; a profile's own is not among them."""
+        return self._properties()
+
+    def _managing(self, *, is_import: bool) -> Iterator[tuple[_PomData, _PomDep, _ManagedKey]]:
+        for level in self.levels:
+            for managed in level.managed_dependencies:
+                if managed.is_import is is_import:
+                    group_id = _expand_properties(managed.group_id, self.properties)
+                    artifact_id = _expand_properties(managed.artifact_id, self.properties)
+                    yield level, managed, (group_id, artifact_id, managed.file)
+
+    @cached_property
+    def managed(self) -> dict[_ManagedKey, _PomDep]:
+        """The ``<dependencyManagement>`` entry that applies to each artifact and file of it.
+
+        An entry of a profile applies in some builds only, so it is left out:
+        a scope that it gives must not take a dependency out of production.
+        """
+        entries: dict[_ManagedKey, _PomDep] = {}
+        for _, managed, key in self._managing(is_import=False):
+            if not managed.from_profile:
+                entries.setdefault(key, managed)
+        return entries
+
+    @cached_property
+    def managed_versions(self) -> dict[_ManagedKey, str]:
+        """The version that each of the model's own entries gives, ``""`` for one it leaves open.
+
+        An entry of a profile counts here, after the others of its POM: it
+        can be the only one to name a version.
+        """
+        versions: dict[_ManagedKey, str] = {}
+        for _, managed, key in self._managing(is_import=False):
+            version = _expand_properties(managed.version, self.properties)
+            if "${" in version:
+                version = ""
+            if version or not managed.from_profile:
+                versions.setdefault(key, version)
+        return versions
+
+    @cached_property
+    def imports(self) -> list[tuple[_PomData, tuple[str, str, str]]]:
+        """Each imported BOM in the order Maven takes them, with the level that imports it."""
+        return [
+            (level, (key[0], key[1], _expand_properties(managed.version, self.properties)))
+            for level, managed, key in self._managing(is_import=True)
+        ]
+
+    def dependencies(
+        self,
+        level: _PomData,
+        source: str,
+        record_unread: Callable[[str], None],
+        imported_version: Callable[[_ManagedKey], str | None] = lambda key: None,
+    ) -> Iterator[tuple[_PomDep, Dependency]]:
+        """Each dependency that ``level`` declares, as the project at ``source`` has it.
+
+        One whose coordinate is not known is passed to ``record_unread``. A
+        version that nothing defines stays as written, and one that only an
+        imported BOM can give is asked of ``imported_version``. A BOM import
+        is no dependency.
+        """
+        profile_properties = self._properties(level)
+        for declared in level.dependencies:
+            if declared.is_import:
+                continue
+            props = profile_properties if declared.from_profile else self.properties
+            group_id = _expand_properties(declared.group_id, props)
+            artifact_id = _expand_properties(declared.artifact_id, props)
+            if not _is_expanded(group_id, artifact_id):
+                record_unread(_UNREAD)
+                continue
+            key = (group_id, artifact_id, declared.file)
+            managed = self.managed.get(key)
+            scope, system_path = declared.scope, declared.system_path
+            if managed:
+                scope, system_path = scope or managed.scope, system_path or managed.system_path
+            scope = _expand_properties(scope, props)
+            origin = version = ""
+            if scope == "system":
+                # A JAR on the local filesystem, never a repository artifact,
+                # and not something the scan reads wherever it lies.
+                origin = strip_url_credentials(system_path) or UNRECORDED
+            elif declared.version:
+                expanded = _expand(declared.version, props)
+                if expanded is None:
+                    record_unread(_UNREAD)
+                version = expanded or declared.version
+            elif key in self.managed_versions:
+                version = self.managed_versions[key]
+            else:
+                version = imported_version(key) or ""
+            yield (
+                declared,
+                Dependency(
+                    name=f"{group_id}:{artifact_id}",
+                    version_constraint=version,
+                    ecosystem=Ecosystem.JAVA,
+                    group=_scope_to_group(scope),
+                    source=source,
+                    origin=origin,
+                ),
+            )
+
+
 @dataclass
 class _Reactor:
     """The POMs of the scanned tree, by path, and the path of each artifact they define."""
@@ -540,24 +656,27 @@ class _Reactor:
     poms: dict[Path, _PomData]
     paths: dict[str, Path] = field(default_factory=dict)
 
-    def ancestors(self, pom: _PomData) -> list[_PomData]:
-        """The parents of ``pom`` in the scanned tree, nearest first."""
-        out: list[_PomData] = []
-        while len(out) < _MAX_PARENT_DEPTH:
-            path = self.paths.get(f"{pom.parent_group_id}:{pom.parent_artifact_id}")
-            if path is None:
-                break
-            pom = self.poms[path]
-            out.append(pom)
-        return out
+    def parent(self, pom: _PomData) -> _PomData | None:
+        """The parent of ``pom`` in the scanned tree.
 
-    def properties(self, pom: _PomData) -> dict[str, str]:
-        """The properties of ``pom`` with those it inherits in the scanned tree."""
-        inherited: dict[str, str] = {}
-        for ancestor in self.ancestors(pom):
-            for name, value in ancestor.properties.items():
-                inherited.setdefault(name, value)
-        return _project_properties(pom, inherited)
+        The POM one directory up comes first, as in Maven: a copy of a
+        project has the same coordinates, and a test fixture is not in
+        ``paths``.
+        """
+        named = (pom.parent_group_id, pom.parent_artifact_id)
+        if pom.path is not None and all(named):
+            above = self.poms.get(pom.path.parent.parent / "pom.xml")
+            if above is not None and (above.group_id, above.artifact_id) == named:
+                return above
+        path = self.paths.get(":".join(named))
+        return None if path is None else self.poms[path]
+
+    def model(self, pom: _PomData) -> _PomModel:
+        """``pom`` merged with its parents in the scanned tree."""
+        levels = [pom]
+        while len(levels) <= _MAX_PARENT_DEPTH and (parent := self.parent(levels[-1])):
+            levels.append(parent)
+        return _PomModel(levels)
 
 
 def _read_reactor(project_path: Path, exclude_paths: frozenset[Path]) -> _Reactor:
@@ -578,16 +697,17 @@ def _read_reactor(project_path: Path, exclude_paths: frozenset[Path]) -> _Reacto
         if pom is None:
             record_parse_failure(pom_path, "XML")
             continue
+        pom.path = pom_path
         reactor.poms[pom_path] = pom
         if _is_test_fixture_pom(pom_path.relative_to(project_path)):
             fixtures.add(pom_path)
     for _ in range(_MAX_PARENT_DEPTH):
         paths: dict[str, Path] = {}
         for pom_path, pom in reactor.poms.items():
-            props = reactor.properties(pom)
+            props = reactor.model(pom).properties
             group_id = _expand_properties(pom.group_id, props)
             artifact_id = _expand_properties(pom.artifact_id, props)
-            if pom_path not in fixtures and group_id and _is_expanded(group_id, artifact_id):
+            if pom_path not in fixtures and _is_expanded(group_id, artifact_id):
                 paths[f"{group_id}:{artifact_id}"] = pom_path
         if paths == reactor.paths:
             break
@@ -596,52 +716,12 @@ def _read_reactor(project_path: Path, exclude_paths: frozenset[Path]) -> _Reacto
 
 
 def _is_expanded(group_id: str, artifact_id: str) -> bool:
-    return "${" not in group_id and "${" not in artifact_id
+    """Whether the two name an artifact."""
+    return bool(group_id and artifact_id) and "${" not in group_id + artifact_id
 
 
-def _discover_workspace_local_pom_paths(
-    project_path: Path,
-    *,
-    exclude_paths: frozenset[Path] = frozenset(),
-) -> dict[str, Path]:
-    """Return a ``{groupId:artifactId → pom.xml-path}`` map for in-tree poms.
-
-    Reactor multi-module projects routinely reference *other in-tree
-    poms* as ``<parent>`` (submodule's parent = the reactor root, which
-    is itself a workspace-local artifact). The parent-chain
-    ``<dependencyManagement>`` walk must consult those local poms
-    directly rather than try to fetch them from Maven Central, where
-    they are not (yet) published — that's the typical reason a real
-    multi-module scan generated dozens of UNKNOWNs before this fix.
-
-    Its keys are the workspace-local artifacts: a sibling reference like
-    ``com.example:server`` in ``client/pom.xml`` would 404 on Maven Central
-    and deps.dev, because it isn't published, so discovery drops it, the
-    same posture as the Go workspace-local module-path filter
-    (:func:`licenseal.discovery.go.go_mod.read_go_workspace`). POMs under
-    ``src/test/`` or ``src/it/`` are filtered out — see
-    :func:`_is_test_fixture_pom` for the rationale.
-    """
-    return _read_reactor(project_path, exclude_paths).paths
-
-
-def _managed_entries(
-    pom: _PomData, ancestors: list[_PomData], props: dict[str, str]
-) -> dict[tuple[str, str, tuple[str, str]], _PomDep]:
-    """The ``<dependencyManagement>`` entry that applies to each artifact and file of it.
-
-    The nearest POM's entry replaces those of its parents. An entry of a
-    profile applies in some builds only, so it is left out: a scope that it
-    gives must not take a dependency out of production.
-    """
-    entries: dict[tuple[str, str, tuple[str, str]], _PomDep] = {}
-    for level in (pom, *ancestors):
-        for managed in level.managed_dependencies:
-            if not (managed.is_import or managed.from_profile):
-                group_id = _expand_properties(managed.group_id, props)
-                artifact_id = _expand_properties(managed.artifact_id, props)
-                entries.setdefault((group_id, artifact_id, managed.file), managed)
-    return entries
+def _leave_unrecorded(what: str) -> None:
+    """Take ``what`` without recording it, where another reading of the POM does."""
 
 
 def discover_pom_xml_dependencies(
@@ -652,20 +732,21 @@ def discover_pom_xml_dependencies(
     """Discover direct Maven dependencies from every ``pom.xml`` in the tree.
 
     Returns ``(deps, filtered_count)``. ``deps`` is a flat list with one
-    ``Dependency`` per ``<dependency>`` — top-level and inside every
-    ``<profile>``, whatever its activation — after applying:
+    ``Dependency`` per ``<dependency>`` that a POM writes itself — top-level
+    and inside every ``<profile>``, whatever its activation — with what the
+    POM and its parents in the tree say of it (:class:`_PomModel`):
 
-    * Property expansion (``${…}`` tokens that this POM or a parent in the
-      tree defines — see :func:`_expand_properties`; a profile's dependency
-      also falls back to profile ``<properties>``)
-    * Scope-to-group mapping (``compile``/``runtime`` → PROD; ``test`` / ``provided``
-      / ``system`` → DEV). A dependency without a scope has that of the
-      ``<dependencyManagement>`` entry for it, here or in a parent in the tree
-    * BOM-import filter (``<scope>import</scope>`` + ``<type>pom</type>`` skipped)
-    * Workspace-local filter (sibling-artifact coordinates dropped, count
-      surfaced in ``filtered_count``)
-    * ``system`` scope: emitted with the ``<systemPath>``, as written, as its
-      origin and no version
+    * ``${…}`` tokens expanded; a profile's dependency also falls back to
+      profile ``<properties>``
+    * the version and the scope of the ``<dependencyManagement>`` entry for
+      it, when it has none itself
+    * the scope mapped to a group (``compile``/``runtime`` → PROD; ``test`` /
+      ``provided`` / ``system`` → DEV)
+    * ``system`` scope: the ``<systemPath>``, as written, as its origin and no
+      version
+
+    A sibling module's coordinate is dropped and counted in
+    ``filtered_count``. What a parent declares is reported under the parent.
 
     Coordinate format on ``Dependency.name`` is ``"groupId:artifactId"``
     (Maven canonical, colon-joined). Matches the ``api.deps.dev`` ``name``
@@ -676,80 +757,18 @@ def discover_pom_xml_dependencies(
     out: list[Dependency] = []
     filtered = 0
     for pom_path, pom in reactor.poms.items():
-        props = reactor.properties(pom)
-        # Profile ``<properties>`` only fill names the POM itself does not
-        # define, and only for dependencies a profile declares.
-        profile_props = {**props, **pom.profile_properties, **pom.properties}
-        managed_entries = _managed_entries(pom, reactor.ancestors(pom), props)
+        model = reactor.model(pom)
         source = pom_path.relative_to(project_path).as_posix()
-
-        # Local <dependencyManagement> index, keyed by group:artifact.
-        # When a <dependencies> entry omits <version>, Maven looks here
-        # first (then walks the parent chain — the network walk is in the
-        # transitive walker, this is the local cheap lookup). Cached per
-        # POM since walking the managed list per dep would be O(n²).
-        # ``setdefault``: first hit wins so the top-level DM block
-        # (always active in Maven) takes precedence over profile-DM
-        # entries for the same coord (which may or may not be active
-        # depending on build-time conditions). Profile DM only fills
-        # coords the top-level DM doesn't mention.
-        local_dm: dict[str, str] = {}
-        for managed in pom.managed_dependencies:
-            if managed.is_import:
-                continue
-            mg = _expand_properties(managed.group_id, props)
-            ma = _expand_properties(managed.artifact_id, props)
-            mv = _expand_properties(managed.version, props)
-            if mg and ma and mv and "${" not in mv:
-                local_dm.setdefault(f"{mg}:{ma}", mv)
-
-        for dep in pom.dependencies:
-            if dep.is_import:
-                # BOM marker — let the transitive walker handle the BOM's
-                # managed versions; nothing to emit here.
-                continue
-            dep_props = profile_props if dep.from_profile else props
-            group_id = _expand_properties(dep.group_id, dep_props)
-            artifact_id = _expand_properties(dep.artifact_id, dep_props)
-            version = _expand(dep.version, dep_props)
-            if version is None or not _is_expanded(group_id, artifact_id):
-                record_unread_declaration(pom_path, _UNREAD)
-            if not _is_expanded(group_id, artifact_id):
-                continue
-            if version is None:
-                version = dep.version
-            coord = f"{group_id}:{artifact_id}"
-            # Local <dependencyManagement> fill-in: if the <dependency>
-            # omitted <version>, look up the managed version in this
-            # POM's own DM block. This is the in-file BOM-consumer
-            # pattern (a reactor module that declares both <dependencies>
-            # and <dependencyManagement>). Parent-POM DM resolution
-            # happens at the transitive-walker layer.
-            if not version and coord in local_dm:
-                version = local_dm[coord]
-            if coord in reactor.paths:
+        # A parent outside the tree can define what is not known here. The
+        # next stage reads it, and records what is still unknown then.
+        record_unread = partial(record_unread_declaration, pom_path)
+        if model.unread_parent:
+            record_unread = _leave_unrecorded
+        for _, dep in model.dependencies(pom, source, record_unread):
+            if dep.name in reactor.paths and not dep.origin:
                 filtered += 1
-                continue
-            managed = managed_entries.get((group_id, artifact_id, dep.file))
-            scope, system_path = dep.scope, dep.system_path
-            if managed:
-                scope, system_path = scope or managed.scope, system_path or managed.system_path
-            scope = _expand_properties(scope, dep_props)
-            origin = ""
-            if scope == "system":
-                # A JAR on the local filesystem, never a repository artifact,
-                # and not something the scan reads wherever it lies.
-                origin, version = strip_url_credentials(system_path) or UNRECORDED, ""
-            out.append(
-                Dependency(
-                    name=coord,
-                    version_constraint=version,
-                    ecosystem=Ecosystem.JAVA,
-                    group=_scope_to_group(scope),
-                    source=source,
-                    origin=origin,
-                )
-            )
+            else:
+                out.append(dep)
     return out, filtered
 
 

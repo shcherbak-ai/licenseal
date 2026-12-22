@@ -33,7 +33,6 @@ from licenseal.discovery.python.setup_cfg import (
     discover_setup_cfg_dependencies,
 )
 from licenseal.discovery.rust.lockfiles import parse_cargo_lock
-from licenseal.transitive import _read_local_pom
 from tests._helpers import (
     _DEEP,
     _assert_gap_fails_only_strict,
@@ -727,19 +726,19 @@ class TestFileThatIsNotText:
 
 class TestLocalPomGaps:
     def test_malformed_local_pom_recorded(self, tmp_path: Path):
-        # The transitive walker reads in-tree parent POMs; a malformed one is a
+        # A module can inherit from any POM of the tree; a malformed one is a
         # gap, not a silently-empty parent.
         pom = tmp_path / "pom.xml"
         pom.write_text("<project><parent", encoding="utf-8")
         with collect_read_diagnostics() as diags:
-            assert _read_local_pom(pom) is None
+            assert discover_pom_xml_dependencies(tmp_path) == ([], 0)
         assert any(d.is_gap and "not valid XML" in d.reason for d in diags)
 
     def test_local_pom_in_an_unsupported_encoding_recorded(self, tmp_path: Path):
         pom = tmp_path / "pom.xml"
         pom.write_bytes(b'<?xml version="1.0" encoding="GB2312"?>\n<project/>\n')
         with collect_read_diagnostics() as diags:
-            assert _read_local_pom(pom) is None
+            assert discover_pom_xml_dependencies(tmp_path) == ([], 0)
         assert [(d.path, d.reason, d.is_gap) for d in diags] == [
             (pom, "is not valid XML; skipped", True)
         ]

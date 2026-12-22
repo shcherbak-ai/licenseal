@@ -4980,6 +4980,12 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>0.1</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5059,6 +5065,12 @@ class TestJavaTransitiveResolution:
             </dependency>
         </dependencies>
     </dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5134,6 +5146,12 @@ class TestJavaTransitiveResolution:
             </dependency>
         </dependencies>
     </dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5232,6 +5250,12 @@ class TestJavaTransitiveResolution:
             </dependency>
         </dependencies>
     </dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5321,6 +5345,12 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>0.1</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5414,6 +5444,13 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>0.1</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+            <version>${some.version}</version>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5475,6 +5512,13 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>0.1</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+            <version>${revision}</version>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5540,8 +5584,8 @@ class TestJavaTransitiveResolution:
 
     def test_property_token_unreadable_source_pom_keeps_dep_versionless(self, tmp_path):
         # Defensive: source pom path doesn't exist (typo, deleted between
-        # discovery and resolution). _resolve_property_in_version returns
-        # empty; dep flows through with the literal token intact.
+        # discovery and resolution). The dep flows through with the literal
+        # token intact.
         dep = Dependency(
             name="com.example:lib",
             version_constraint="${some.version}",
@@ -5575,6 +5619,13 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>0.1</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+            <version>${unknown.prop}</version>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5613,6 +5664,13 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>3.5.2</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5652,14 +5710,20 @@ class TestJavaTransitiveResolution:
 
     def test_concrete_version_passes_through_unchanged(self, tmp_path):
         # Defensive: a dep with a concrete version (no ${...} and not
-        # empty) must NOT trigger either walk path — it's already
-        # resolved and we shouldn't waste a network round-trip.
+        # empty) of a POM without a parent needs no request.
         (tmp_path / "pom.xml").write_text(
             """<?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0">
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>1.0</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+            <version>2.5.0</version>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5714,6 +5778,12 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>0.1</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5773,8 +5843,7 @@ class TestJavaTransitiveResolution:
 
     def test_dm_walk_unreadable_source_pom_returns_empty(self, tmp_path):
         # When the dep's source file can't be read (typo, deleted,
-        # encoding issue), _resolve_managed_version returns empty and
-        # the dep passes through unchanged.
+        # encoding issue), the dep passes through unchanged.
         version_less = Dependency(
             name="com.example:lib",
             version_constraint="",
@@ -5811,6 +5880,12 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>0.1</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5859,6 +5934,12 @@ class TestJavaTransitiveResolution:
             </dependency>
         </dependencies>
     </dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5882,16 +5963,13 @@ class TestJavaTransitiveResolution:
                 pom_fetcher=lambda u, c: None,
                 deps_fetcher=self._stub_deps_fetcher({("com.example:lib", "3.0.0"): ([], [])}),
             )
-        # Discovery now fills in version from the local DM block —
-        # confirming the dm-walk path's _search_dm_for_coord skips the
-        # orphan and matches the second entry.
+        # The orphan is skipped and the second entry matches.
         lib = next(d for d in deps if d.name == "com.example:lib")
         assert lib.version_constraint == "==3.0.0"
 
     def test_dm_walk_dm_entry_with_unresolved_property_skipped(self, tmp_path):
-        # Discovery's local-DM path skips entries whose version is
-        # ${...} unresolved; the transitive walker's _search_dm_for_coord
-        # must do the same so it doesn't return a literal "${revision}".
+        # An entry whose version is an unresolved ${...} gives no version,
+        # not a literal "${revision}".
         (tmp_path / "pom.xml").write_text(
             """<?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0">
@@ -5903,6 +5981,12 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>0.1</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -5979,6 +6063,12 @@ class TestJavaTransitiveResolution:
             </dependency>
         </dependencies>
     </dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -6056,6 +6146,12 @@ class TestJavaTransitiveResolution:
             </dependency>
         </dependencies>
     </dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -6141,6 +6237,12 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>0.1</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -6219,6 +6321,12 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>0.1</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -6302,6 +6410,12 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>0.1</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -6403,6 +6517,12 @@ class TestJavaTransitiveResolution:
     <groupId>com.x</groupId>
     <artifactId>child</artifactId>
     <version>0.1</version>
+    <dependencies>
+        <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -6667,6 +6787,12 @@ class TestJavaTransitiveResolution:
             </dependency>
         </dependencies>
     </dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>org.external</groupId>
+            <artifactId>extdep</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
@@ -6723,79 +6849,11 @@ class TestJavaTransitiveResolution:
         # No network fetch for the workspace-local BOM.
         assert not any("com/example/internal-bom" in u for u in network_calls)
 
-    def test_dm_walk_workspace_local_parent_unreadable_returns_empty(self, tmp_path, monkeypatch):
-        # Defensive: if a workspace-local parent's pom becomes unreadable
-        # between discovery time and walk time (file deleted, encoding
-        # corruption, race condition on a live filesystem), the walk
-        # terminates cleanly rather than crashing. Monkey-patch
-        # ``_read_local_pom`` so the read fails for the parent path
-        # specifically — testing the actual race is operationally hard.
-        (tmp_path / "pom.xml").write_text(
-            """<?xml version="1.0"?>
-<project xmlns="http://maven.apache.org/POM/4.0.0">
-    <groupId>com.example</groupId>
-    <artifactId>app</artifactId>
-    <version>1.0.0</version>
-    <parent>
-        <groupId>com.example</groupId>
-        <artifactId>flaky-parent</artifactId>
-        <version>1.0.0</version>
-    </parent>
-</project>
-""",
-            encoding="utf-8",
-        )
-        (tmp_path / "flaky" / "pom.xml").parent.mkdir(exist_ok=True)
-        (tmp_path / "flaky" / "pom.xml").write_text(
-            """<?xml version="1.0"?>
-<project xmlns="http://maven.apache.org/POM/4.0.0">
-    <groupId>com.example</groupId>
-    <artifactId>flaky-parent</artifactId>
-    <version>1.0.0</version>
-</project>
-""",
-            encoding="utf-8",
-        )
-
-        import licenseal.transitive as transitive_module
-
-        original = transitive_module._read_local_pom
-        flaky_path = (tmp_path / "flaky" / "pom.xml").resolve()
-
-        def flaky_read(p):
-            if p.resolve() == flaky_path:
-                return None  # simulate read race
-            return original(p)
-
-        monkeypatch.setattr(transitive_module, "_read_local_pom", flaky_read)
-
-        version_less = Dependency(
-            name="org.external:lib",
-            version_constraint="",
-            ecosystem=Ecosystem.JAVA,
-            group=DependencyGroup.PROD,
-            source="pom.xml",
-        )
-        with httpx.Client() as client:
-            deps = _resolve_java_transitive(
-                direct_java_deps=[version_less],
-                project_path=tmp_path,
-                exclude_paths=frozenset(),
-                include_dev=True,
-                client=client,
-                max_workers=4,
-                fetcher=lambda u, c: None,
-                pom_fetcher=lambda u, c: None,
-                deps_fetcher=self._stub_deps_fetcher({}),
-            )
-        # Read failure → walk terminates cleanly; dep unresolved.
-        assert deps[0].version_constraint == ""
-
     def test_dm_walk_parent_block_without_version_terminates(self, tmp_path):
         # Defensive: a <parent> block that declares groupId + artifactId
         # but omits <version>, AND the parent isn't workspace-local —
         # we can't fetch the parent without a version, so the walk
-        # stops cleanly at line 608 of transitive.py.
+        # stops cleanly.
         (tmp_path / "pom.xml").write_text(
             """<?xml version="1.0"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0">
@@ -6806,6 +6864,12 @@ class TestJavaTransitiveResolution:
         <groupId>org.somewhere</groupId>
         <artifactId>some-parent</artifactId>
     </parent>
+    <dependencies>
+        <dependency>
+            <groupId>org.external</groupId>
+            <artifactId>lib</artifactId>
+        </dependency>
+    </dependencies>
 </project>
 """,
             encoding="utf-8",
