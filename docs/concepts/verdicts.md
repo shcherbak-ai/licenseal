@@ -42,7 +42,7 @@ Unknown holds three kinds of license:
 | **Network Copyleft** | OK | OK | OK | OK |
 
 - OK is the verdict compatible.
-- A dependency of unknown risk has no column: its verdict is unknown. So is that of a license family without a version (`GPL`, `MPL`), unless the matrix makes the whole family a violation.
+- A dependency of unknown risk has no column: its verdict is unknown. So is that of a license family without a version (`GPL`, `MPL`), unless every version of the family gets the same verdict.
 - A project checked as `Proprietary`, and one under a source-available license (BUSL, SSPL, Elastic, FSL, Parity, PolyForm), is judged by the **Permissive** row: permissive dependencies are compatible, weak copyleft is a warning, and strong or network copyleft is a violation.
 
 ## Pair-level overrides

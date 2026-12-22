@@ -1257,13 +1257,52 @@ class TestLicenseFamilyWithoutAVersion:
             f"dep uses {license_id}, and its metadata does not say which version" in dep["reason"]
         )
 
+    @pytest.mark.parametrize(
+        ("info", "license_id", "verdict", "risk"),
+        [
+            ({"license": "GPL"}, "GPL", "incompatible", "strong-copyleft"),
+            ({"license": "LGPL"}, "LGPL", "warning", "weak-copyleft"),
+            ({"classifiers": [_ZPL_CLASSIFIER]}, "ZPL", "compatible", "permissive"),
+            # Of the two licenses, the stricter one is judged.
+            (
+                {"license": "LGPL", "classifiers": [_GPL2_CLASSIFIER]},
+                "LGPL",
+                "incompatible",
+                "strong-copyleft",
+            ),
+        ],
+    )
     @respx.mock
-    def test_family_whose_every_version_is_a_violation_is_one(self, tmp_path):
+    def test_family_whose_versions_get_one_verdict_has_it(
+        self, tmp_path, info, license_id, verdict, risk
+    ):
         _pypi_project(tmp_path, "MIT")
-        _mock_pypi({"license": "GPL"})
+        _mock_pypi(info)
         exit_code, dep = _check(tmp_path, "--no-strict")
+        assert exit_code == (verdict == "incompatible")
+        assert (dep["license"], dep["verdict"], dep["risk"]) == (license_id, verdict, risk)
+
+    @respx.mock
+    def test_gem_that_names_a_family_is_a_warning(self, tmp_path):
+        _ruby_project(tmp_path)
+        _mock_batch("RUBYGEMS", "dep", "1.0.0", ["non-standard"])
+        _mock_rubygems(["LGPL"])
+        exit_code, dep = _check(tmp_path, transitive=True)
         assert exit_code == 1
-        assert (dep["license"], dep["verdict"]) == ("GPL", "incompatible")
+        assert (dep["license"], dep["verdict"]) == ("LGPL", "warning")
+        assert "its metadata does not say which version" in dep["reason"]
+
+    @respx.mock
+    def test_dev_dependency_under_a_family_is_a_warning(self, tmp_path):
+        (tmp_path / "DESCRIPTION").write_text(
+            "Package: app\nVersion: 1.0\nLicense: MIT + file LICENSE\nSuggests: dep\n"
+        )
+        respx.get("https://cran.r-project.org/src/contrib/PACKAGES").mock(
+            return_value=httpx.Response(200, text="Package: dep\nVersion: 1.0\nLicense: GPL\n")
+        )
+        exit_code, dep = _check(tmp_path, "--dev", "--no-strict")
+        assert exit_code == 0
+        assert (dep["license"], dep["group"], dep["verdict"]) == ("GPL", "dev", "warning")
 
     @respx.mock
     def test_pypi_wheel_metadata_states_the_version(self, tmp_path):

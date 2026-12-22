@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
+from itertools import product
 from typing import NamedTuple
 
 from licenseal.analysis.risk import (
@@ -19,6 +20,7 @@ from licenseal.analysis.spdx import (
     canonical_license_id,
     is_family_without_version,
     is_listed_license,
+    licenses_of_family,
     malformed_expression_conjunction,
     normalize_license,
     unresolved_list_readings,
@@ -636,6 +638,17 @@ def is_recognised_project_license(project_license: str) -> bool:
     return _project_compat_risk(project_spdx) != RiskLevel.UNKNOWN
 
 
+# The verdicts of a declared license and of the one a second source names, by
+# which stands over the other: the later one. A warning says what there is to
+# review, so it stands over an unknown verdict.
+_SECOND_SOURCE_ORDER = (
+    CompatibilityVerdict.COMPATIBLE,
+    CompatibilityVerdict.UNKNOWN,
+    CompatibilityVerdict.WARNING,
+    CompatibilityVerdict.INCOMPATIBLE,
+)
+
+
 def check_compatibility(
     project_license_raw: str,
     license_info: LicenseInfo,
@@ -657,14 +670,19 @@ def _check_compat(
     second source names a license beside it, by that license too: both bind.
     Where the second source's license alone is a violation or a warning, that
     is the verdict. Where it alone would pass, the row does not: the declared
-    terms nobody read still need review.
+    terms nobody read still need review. The same holds for a license family
+    without a version: a second source of another license can only make its
+    verdict stricter.
     """
     declared = _check_declared(project_spdx, project_risk, license_info)
     second, second_all_apply = license_info.second_readings
     if (
-        second in ("", "UNKNOWN")
+        second in ("", "UNKNOWN", license_info.license_id)
         or license_info.reviewed
-        or declared.verdict != CompatibilityVerdict.UNKNOWN
+        or (
+            declared.verdict != CompatibilityVerdict.UNKNOWN
+            and not is_family_without_version(license_info.license_id)
+        )
     ):
         return declared
     named = _check_declared(
@@ -677,7 +695,7 @@ def _check_compat(
             all_apply_license_id=second_all_apply,
         ),
     )
-    if named.verdict not in (CompatibilityVerdict.INCOMPATIBLE, CompatibilityVerdict.WARNING):
+    if _SECOND_SOURCE_ORDER.index(named.verdict) <= _SECOND_SOURCE_ORDER.index(declared.verdict):
         return replace(
             declared, reason=f"{declared.reason}; a second source of its metadata names {second}"
         )
@@ -774,7 +792,68 @@ def _check_declared(
     return _judge(project_spdx, project_risk, license_info)
 
 
+# The most license families without a version that one expression is judged at
+# every version of. Each more multiplies the combinations by its versions.
+_MAX_VERSIONLESS_FAMILIES = 3
+
+
 def _judge(
+    project_spdx: str,
+    project_risk: RiskLevel,
+    license_info: LicenseInfo,
+) -> CompatibilityResult:
+    """Judge the effective license of ``license_info``, at every version it can be.
+
+    A license family without a version (``GPL``) can be any license of the
+    family. When all of them get the same verdict, that is the verdict. When
+    they differ, taking one would be a guess: the expression is judged as it
+    is written, with the family as a license that did not resolve.
+    """
+    written = _judge_expression(project_spdx, project_risk, license_info)
+    judged = [
+        _judge_expression(
+            project_spdx,
+            project_risk,
+            replace(license_info, license_id=license_id, reviewed_license_id=""),
+        )
+        for license_id in _at_every_version(license_info.effective_license_id)
+    ]
+    if not judged:
+        return written
+    newest = judged[-1]
+    if newest.verdict == CompatibilityVerdict.UNKNOWN or any(
+        each.verdict != newest.verdict for each in judged
+    ):
+        return replace(written, risk_level=newest.risk_level)
+    return CompatibilityResult(
+        license_info=license_info,
+        risk_level=newest.risk_level,
+        verdict=newest.verdict,
+        reason=(
+            f"{license_info.dependency.name} uses {license_info.effective_license_id}, and its "
+            f"metadata does not say which version; every version gets this verdict. "
+            f"For the newest: {newest.reason}"
+        ),
+    )
+
+
+def _at_every_version(license_id: str) -> list[str]:
+    """``license_id`` with a version for each license family it names without one.
+
+    One expression for each combination of their versions, the newest last.
+    Empty when it names no such family, or more than are judged.
+    """
+    # Every other part is a license or an operator, with nothing around it.
+    parts = re.split(r"([^\s()]+)", license_id)
+    families = list(dict.fromkeys(filter(is_family_without_version, parts)))
+    if not 0 < len(families) <= _MAX_VERSIONLESS_FAMILIES:
+        return []
+    combinations = product(*map(licenses_of_family, families))
+    stated = [dict(zip(families, versions, strict=True)) for versions in combinations]
+    return ["".join(versions.get(part, part) for part in parts) for versions in stated]
+
+
+def _judge_expression(
     project_spdx: str,
     project_risk: RiskLevel,
     license_info: LicenseInfo,

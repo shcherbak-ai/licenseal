@@ -2043,8 +2043,8 @@ class TestNamesInUse:
         ],
     )
     def test_family_without_a_version_is_given_none(self, name, family):
-        # Its versions have different terms. It is reported as the family, and
-        # never judged compatible; a source that states the version answers.
+        # Its versions have different terms, so it is reported as the family;
+        # a source that states the version answers.
         assert normalize_license(name) == family
         assert normalize_license(family) == family
         assert is_family_without_version(family)

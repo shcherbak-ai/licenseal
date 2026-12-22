@@ -1121,10 +1121,17 @@ def is_family_without_version(license_id: str) -> bool:
     """True for the ID that stands for a license family whose version is not stated.
 
     ``GPL``, ``MPL``. Not a listed SPDX ID: the versions of a family have
-    different terms, so the name alone can be a violation, when every version
-    of it is one, and never compatible.
+    different terms, so it is judged at each of :func:`licenses_of_family`.
     """
-    return license_id in _UNVERSIONED_FAMILY_IDS.values()
+    return license_id in _FAMILY_LICENSES
+
+
+def licenses_of_family(license_id: str) -> list[str]:
+    """The licenses a family without a version can be, empty for any other license.
+
+    Every version SPDX lists, a GNU one both as ``-only`` and as ``-or-later``.
+    """
+    return _FAMILY_LICENSES.get(license_id, [])
 
 
 def versions_stated_beside(name: str, others: Iterable[str]) -> list[str]:
@@ -1172,6 +1179,17 @@ _UNVERSIONED_FAMILY_IDS: dict[str, str] = {
     for license_id in KNOWN_SPDX_IDS
     for family in _FAMILY_ABBREVIATIONS.values()
     if license_id.lower().startswith(f"{family}-") and len(_PUBLISHED_VERSIONS[family]) > 1
+}
+
+# The listed licenses of each such family, by that abbreviation.
+_FAMILY_LICENSES: dict[str, list[str]] = {
+    family_id: [
+        license_id
+        for license_id in sorted(KNOWN_SPDX_IDS)
+        if _family_of_version(license_id) == family
+        and canonical_license_id(license_id) == license_id
+    ]
+    for family, family_id in _UNVERSIONED_FAMILY_IDS.items()
 }
 
 

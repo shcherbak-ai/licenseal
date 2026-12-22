@@ -29,11 +29,13 @@ from licenseal.analysis.risk import (
     classify_risk,
 )
 from licenseal.analysis.spdx import (
+    _FAMILY_LICENSES,
     KNOWN_SPDX_IDS,
     and_join_licenses,
     canonical_license_id,
     collapse_bundled_license_pairs,
     conjoin_licenses,
+    licenses_of_family,
     normalize_license,
     normalize_r_license,
 )
@@ -925,7 +927,7 @@ class TestOperandThatDidNotResolve:
         assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
         assert (
             "judged by its operands, with UNKNOWN for each one that is not a license — "
-            f"dep uses {judged_as} ("
+            f"dep uses {judged_as}"
         ) in result.reason
         assert result.license_info.license_id == "UNKNOWN"
 
@@ -1762,37 +1764,143 @@ class TestGplIncompatibleLicense:
 
 
 class TestLicenseFamilyWithoutAVersion:
-    """A license whose version no source states is judged by what holds for
-    every version of it, which is never that the project can take it."""
+    """A license whose version no source states is judged at every version of
+    it. The verdict they share is its own, and it is unknown where they differ."""
 
     @pytest.mark.parametrize(
-        ("project", "family", "verdict"),
+        ("project", "family", "verdict", "dev_verdict"),
         [
-            ("MIT", "GPL", CompatibilityVerdict.INCOMPATIBLE),
-            ("MIT", "AGPL", CompatibilityVerdict.INCOMPATIBLE),
-            ("MIT", "OSL", CompatibilityVerdict.INCOMPATIBLE),
-            ("MIT", "LGPL", CompatibilityVerdict.UNKNOWN),
-            ("MIT", "MPL", CompatibilityVerdict.UNKNOWN),
-            ("MIT", "ZPL", CompatibilityVerdict.UNKNOWN),
-            ("MIT", "Artistic", CompatibilityVerdict.UNKNOWN),
-            ("GPL-3.0-only", "GPL", CompatibilityVerdict.UNKNOWN),
-            ("GPL-2.0-only", "LGPL", CompatibilityVerdict.UNKNOWN),
-            ("GPL-3.0-only", "MPL", CompatibilityVerdict.UNKNOWN),
-            ("GPL-3.0-only", "OSL", CompatibilityVerdict.UNKNOWN),
+            ("MIT", "GPL", CompatibilityVerdict.INCOMPATIBLE, CompatibilityVerdict.WARNING),
+            ("MIT", "AGPL", CompatibilityVerdict.INCOMPATIBLE, CompatibilityVerdict.WARNING),
+            ("MIT", "OSL", CompatibilityVerdict.INCOMPATIBLE, CompatibilityVerdict.WARNING),
+            ("MIT", "LGPL", CompatibilityVerdict.WARNING, CompatibilityVerdict.WARNING),
+            ("MIT", "MPL", CompatibilityVerdict.WARNING, CompatibilityVerdict.WARNING),
+            ("MIT", "ZPL", CompatibilityVerdict.COMPATIBLE, CompatibilityVerdict.COMPATIBLE),
+            ("MIT", "Artistic", CompatibilityVerdict.COMPATIBLE, CompatibilityVerdict.COMPATIBLE),
+            # licenseal does not know the terms of any version.
+            ("MIT", "CECILL", CompatibilityVerdict.UNKNOWN, CompatibilityVerdict.UNKNOWN),
+            ("GPL-3.0-only", "GPL", CompatibilityVerdict.UNKNOWN, CompatibilityVerdict.UNKNOWN),
+            ("GPL-2.0-only", "LGPL", CompatibilityVerdict.UNKNOWN, CompatibilityVerdict.UNKNOWN),
+            (
+                "GPL-3.0-only",
+                "LGPL",
+                CompatibilityVerdict.COMPATIBLE,
+                CompatibilityVerdict.COMPATIBLE,
+            ),
+            ("GPL-3.0-only", "MPL", CompatibilityVerdict.UNKNOWN, CompatibilityVerdict.UNKNOWN),
+            (
+                "GPL-3.0-only",
+                "Artistic",
+                CompatibilityVerdict.UNKNOWN,
+                CompatibilityVerdict.UNKNOWN,
+            ),
+            # The conflict is one of the pair, not of the risk classes.
+            (
+                "GPL-3.0-only",
+                "OSL",
+                CompatibilityVerdict.INCOMPATIBLE,
+                CompatibilityVerdict.WARNING,
+            ),
+            ("GPL-3.0-only", "EUPL", CompatibilityVerdict.WARNING, CompatibilityVerdict.WARNING),
         ],
     )
-    def test_verdict(self, project, family, verdict):
-        result = check_compatibility(project, _make_license_info(family))
-        assert result.verdict == verdict
-        assert ("does not say which version" in result.reason) == (
-            verdict == CompatibilityVerdict.UNKNOWN
+    def test_verdict(self, project, family, verdict, dev_verdict):
+        for group, expected in (
+            (DependencyGroup.PROD, verdict),
+            (DependencyGroup.DEV, dev_verdict),
+        ):
+            result = check_compatibility(project, _make_license_info(family, group=group))
+            assert result.verdict == expected
+            assert result.license_info.effective_license_id == family
+            assert "metadata does not say which version" in result.reason
+
+    @pytest.mark.parametrize(
+        "project",
+        [
+            "MIT",
+            "MPL-2.0",
+            "GPL-2.0-only",
+            "GPL-3.0-or-later",
+            "AGPL-3.0-only",
+            # The versions differ for one license of the project alone.
+            "GPL-3.0-only AND EUPL-1.2",
+            "MIT OR GPL-3.0-only",
+        ],
+    )
+    @pytest.mark.parametrize("group", DependencyGroup)
+    def test_verdict_and_risk_are_those_its_versions_share(self, project, group):
+        def judge(license_id):
+            return check_compatibility(project, _make_license_info(license_id, group=group))
+
+        for family in _FAMILY_LICENSES:
+            licenses = licenses_of_family(family)
+            assert len(licenses) > 1
+            judged = [judge(each) for each in licenses]
+            result = judge(family)
+            verdicts = {each.verdict for each in judged}
+            shared = verdicts.pop() if len(verdicts) == 1 else CompatibilityVerdict.UNKNOWN
+            assert result.verdict == shared, family
+            assert {each.risk_level for each in judged} == {result.risk_level}
+
+    @pytest.mark.parametrize(
+        ("project", "license_id", "verdict"),
+        [
+            ("MIT", "GPL OR MIT", CompatibilityVerdict.COMPATIBLE),
+            ("MIT", "Artistic OR GPL", CompatibilityVerdict.COMPATIBLE),
+            ("MIT", "GPL WITH Classpath-exception-2.0", CompatibilityVerdict.WARNING),
+            ("MIT", "GPL OR LGPL", CompatibilityVerdict.WARNING),
+            ("MIT", "GPL AND LGPL", CompatibilityVerdict.INCOMPATIBLE),
+            ("MIT", "LGPL AND MIT", CompatibilityVerdict.WARNING),
+            ("GPL-3.0-only", "GPL AND MIT", CompatibilityVerdict.UNKNOWN),
+            # The one arm that states its version stands when the versions differ.
+            ("GPL-2.0-only", "GPL-3.0-only OR LGPL", CompatibilityVerdict.INCOMPATIBLE),
+            ("GPL-3.0-only", "GPL AND OSL", CompatibilityVerdict.INCOMPATIBLE),
+        ],
+    )
+    def test_operand_of_an_expression(self, project, license_id, verdict):
+        assert check_compatibility(project, _make_license_info(license_id)).verdict == verdict
+
+    def test_reason_says_that_no_version_is_stated(self):
+        result = check_compatibility("MIT", _make_license_info("(GPL AND MIT) OR (GPL AND LGPL)"))
+        assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
+        assert result.reason.startswith(
+            "pkg uses (GPL AND MIT) OR (GPL AND LGPL), and its metadata does not say which "
+            "version; every version gets this verdict. For the newest: pkg uses "
+            "(GPL-3.0-or-later AND MIT) OR (GPL-3.0-or-later AND LGPL-3.0-or-later) ("
         )
 
-    def test_choice_beside_it_is_taken(self):
-        result = check_compatibility("MIT", _make_license_info("GPL OR MIT"))
-        assert result.verdict == CompatibilityVerdict.COMPATIBLE
-        result = check_compatibility("GPL-3.0-only", _make_license_info("GPL AND MIT"))
-        assert result.verdict == CompatibilityVerdict.UNKNOWN
+    def test_families_that_are_too_many_are_judged_as_written(self):
+        info = _make_license_info("CDDL AND EPL AND LGPL")
+        assert check_compatibility("MIT", info).verdict == CompatibilityVerdict.WARNING
+        info = _make_license_info("CDDL AND EPL AND LGPL AND MPL")
+        assert check_compatibility("MIT", info).verdict == CompatibilityVerdict.UNKNOWN
+        info = _make_license_info("CDDL AND EPL AND GPL AND LGPL")
+        assert check_compatibility("MIT", info).verdict == CompatibilityVerdict.INCOMPATIBLE
+
+    def test_reviewed_family(self):
+        info = _make_license_info("UNKNOWN")
+        info.reviewed_license_id = "LGPL"
+        result = check_compatibility("MIT", info)
+        assert result.verdict == CompatibilityVerdict.WARNING
+        assert result.license_info is info
+
+    @pytest.mark.parametrize(
+        ("family", "second", "verdict"),
+        [
+            ("LGPL", "AGPL-3.0-only", CompatibilityVerdict.INCOMPATIBLE),
+            ("ZPL", "MPL-2.0", CompatibilityVerdict.WARNING),
+            ("ZPL", "Proprietary", CompatibilityVerdict.UNKNOWN),
+            ("LGPL", "MIT", CompatibilityVerdict.WARNING),
+            ("LGPL", "LGPL", CompatibilityVerdict.WARNING),
+            ("GPL", "MIT", CompatibilityVerdict.INCOMPATIBLE),
+        ],
+    )
+    def test_license_of_a_second_source_makes_it_stricter(self, family, second, verdict):
+        info = _make_license_info(family)
+        info.second_readings = (second, "")
+        result = check_compatibility("MIT", info)
+        assert result.verdict == verdict
+        assert (f" names {second}" in result.reason) == (second != family)
 
     def test_is_no_project_license(self):
         assert not is_recognised_project_license("GPL")
