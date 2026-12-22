@@ -948,6 +948,23 @@ class TestDeclaredProprietaryLicense:
         assert dep["verdict"] == "unknown"
         assert not deps_dev.called
 
+    @pytest.mark.parametrize("url", ["", "https://example.com/license.html"])
+    @pytest.mark.parametrize(
+        ("name", "license_id"),
+        [
+            ("Eclipse Distribution License v. 1.0", "BSD-3-Clause"),
+            ("Public Domain, per Creative Commons CC0", "CC0-1.0"),
+        ],
+    )
+    @respx.mock
+    def test_pom_name_in_wide_use_needs_no_second_source(self, tmp_path, name, license_id, url):
+        _maven_project(tmp_path, "MIT")
+        _mock_maven_pom(name, url=url)
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 0
+        assert (dep["license"], dep["license_raw"]) == (license_id, name)
+        assert dep["verdict"] == "compatible"
+
     @respx.mock
     def test_pom_that_declares_itself_proprietary_is_not_overruled_by_a_scan(self, tmp_path):
         _maven_project(tmp_path, "MIT")

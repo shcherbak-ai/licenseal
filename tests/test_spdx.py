@@ -21,6 +21,7 @@ from licenseal.analysis.spdx import (
     _MAX_LICENSE_LENGTH,
     _NORMALIZATION_MAP,
     _looks_like_spdx,
+    _name_key,
     all_apply_reading,
     and_join_licenses,
     canonical_license_id,
@@ -1604,6 +1605,357 @@ class TestLicenseNames:
         assert time.perf_counter() - start < 2.0
 
 
+# Names that license fields, POMs and trove classifiers write licenses under,
+# by the license each one states.
+_NAMES_IN_USE: dict[str, tuple[str, ...]] = {
+    "0BSD": ("BSD Zero Clause License", "Zero-Clause BSD (0BSD)"),
+    "AFL-3.0": (
+        "Academic Free License v3.0",
+        "Academic Free License 3.0",
+        "Academic Free License (AFL) v. 3.0",
+    ),
+    "AGPL-3.0-only": (
+        "GNU Affero General Public License v3 (AGPLv3)",
+        "GNU Affero General Public License (AGPL) version 3.0",
+        "The GNU Affero General Public License",
+        "AGPL-3.0 license",
+        "License :: OSI Approved :: GNU Affero General Public License v3",
+    ),
+    "AGPL-3.0-or-later": ("GNU Affero General Public License v3.0 or later",),
+    "Apache-1.1": ("The Apache Software License, Version 1.1", "Apache License 1.1"),
+    "Apache-2.0": (
+        "Apache License, Version 2.0",
+        "Apache License - Version 2.0",
+        "Apache License, 2.0",
+        "Apache License 2.0 (Apache-2.0)",
+        "Apache License (ASL), Version 2.0",
+        "Apache Licence 2.0",
+        "Apache Public License 2.0",
+        "Apache Software License (ASL)",
+        "Apache Software Licenses",
+        "The Apache 2.0 License",
+        "The Apache License 2.0",
+    ),
+    "BSD-2-Clause": (
+        "2-clause BSD",
+        "2-clause BSDL",
+        "2 Clause BSD License",
+        "BSD License (2-clause)",
+        'BSD 2-Clause "Simplified" License',
+        "FreeBSD License",
+        "The Simplified BSD License",
+    ),
+    "BSD-3-Clause": (
+        "3 Clause BSD License",
+        "BSD-3 Clause",
+        "BSD (3-clause) License",
+        "BSD 3 Clause License",
+        "BSD New",
+        "BSD New license",
+        "BSD 3-clause New License",
+        "BSD 3-Clause New or Revised License",
+        "OSI Approved :: BSD License",
+        "The BSD 3-Clause License (BSD3)",
+        "The New BSD License",
+        "The Revised BSD License",
+        "Eclipse Distribution License",
+        "Eclipse Distribution License v. 1.0",
+        "Eclipse Distribution License - v 1.0",
+        "Eclipse Distribution License, Version 1.0",
+        "Eclipse Distribution License (New BSD License)",
+    ),
+    "BSD-3-Clause-Clear": ("BSD 3-Clause Clear License",),
+    "BSD-4-Clause": (
+        "BSD 4-Clause License",
+        'BSD 4-Clause "Original" or "Old" License',
+        "Original BSD License",
+    ),
+    "BSL-1.0": (
+        "Boost License",
+        "Boost Software License - Version 1.0",
+        "Boost Software License, Version 1.0",
+        "The Boost Software License, Version 1.0",
+        "License :: OSI Approved :: Boost Software License 1.0 (BSL-1.0)",
+    ),
+    "BlueOak-1.0.0": (
+        "Blue Oak Model License 1.0.0",
+        "License :: OSI Approved :: Blue Oak Model License (BlueOak-1.0.0)",
+    ),
+    "CC-BY-3.0": (
+        "CC BY 3.0",
+        "Creative Commons Attribution 3.0",
+        "Creative Commons Attribution 3.0 Unported",
+    ),
+    "CC-BY-4.0": (
+        "CC BY 4.0",
+        "Creative Commons Attribution 4.0 International",
+        "Creative Commons Attribution 4.0 International License",
+        "Creative Commons Attribution 4.0 International (CC BY 4.0)",
+    ),
+    "CC-BY-SA-3.0": (
+        "Creative Commons Attribution-ShareAlike 3.0 Unported",
+        "Creative Commons Attribution Share Alike 3.0 Unported",
+    ),
+    "CC-BY-SA-4.0": (
+        "CC BY-SA 4.0",
+        "Creative Commons Attribution-ShareAlike 4.0 International",
+        "Creative Commons Attribution Share Alike 4.0 International",
+    ),
+    "CC0-1.0": (
+        "CC0-1.0 license",
+        "CC0 1.0 Universal (CC0 1.0) Public Domain Dedication",
+        "Creative Commons CC0",
+        "Creative Commons Zero",
+        "Creative Commons Zero v1.0 Universal",
+        "Public Domain, per Creative Commons CC0",
+    ),
+    "CDDL-1.0": (
+        "Common Development and Distribution License (CDDL), Version 1.0",
+        "License :: OSI Approved :: Common Development and Distribution License 1.0 (CDDL-1.0)",
+    ),
+    "CDDL-1.0 OR GPL-2.0-with-classpath-exception": ("CDDL + GPLv2 with the Classpath Exception",),
+    "CECILL-2.1": (
+        "CeCILL Free Software License Agreement v2.1",
+        "License :: OSI Approved :: "
+        "CEA CNRS Inria Logiciel Libre License, version 2.1 (CeCILL-2.1)",
+    ),
+    "CECILL-B": ("License :: CeCILL-B Free Software License Agreement (CECILL-B)",),
+    "CECILL-C": ("License :: CeCILL-C Free Software License Agreement (CECILL-C)",),
+    "CPL-1.0": ("Common Public License (CPL) 1.0", "Common Public License, Version 1.0"),
+    "ECL-2.0": (
+        "Educational Community License, Version 2.0",
+        "License :: OSI Approved :: Educational Community License, Version 2.0 (ECL-2.0)",
+    ),
+    "EPL-1.0": (
+        "Eclipse Public License (EPL) 1.0",
+        "Eclipse Public License (EPL), Version 1.0",
+        "Eclipse Public License 1.0 (EPL-1.0)",
+        "The Eclipse Public License, Version 1.0",
+    ),
+    "EPL-1.0 OR MPL-2.0": ("MPL 2.0 or EPL 1.0",),
+    "EPL-2.0": ("Eclipse Public License (EPL) v. 2.0", "Eclipse Public License v2.0"),
+    "EUPL-1.1": ("License :: OSI Approved :: European Union Public Licence 1.1 (EUPL 1.1)",),
+    "EUPL-1.2": (
+        "European Union Public Licence v. 1.2",
+        "European Union Public License (EUPL), Version 1.2",
+        "License :: OSI Approved :: European Union Public Licence 1.2 (EUPL 1.2)",
+    ),
+    "Elastic-2.0": ("Elastic License 2.0", "Elastic License v2", "Elastic License 2.0 (ELv2)"),
+    "GPL-2.0-only": (
+        "GNU General Public License v2.0 only",
+        "The GNU General Public License, Version 2",
+        "The GNU General Public License, v2 with FOSS exception",
+    ),
+    "GPL-2.0-or-later": ("GNU General Public License v2 or later (GPLv2+)",),
+    "GPL-2.0-with-classpath-exception": (
+        "GNU General Public License, version 2 (GPL2), with the classpath exception",
+        "GNU General Public License (GPL), version 2, with the Classpath exception",
+        "The GNU General Public License (GPL), Version 2, With Classpath Exception",
+        "GNU General Public License v2.0 w/Classpath exception",
+        "GNU General Public License v2.0 only, with Classpath exception",
+        "GPL-2.0 with the GNU Classpath Exception",
+    ),
+    "GPL-3.0-only": ("GNU General Public License (GPL) v3", "GPL License", "GPL-3.0 license"),
+    "GPL-3.0-or-later": (
+        "GNU General Public License v3 or later",
+        "GNU General Public License v3.0 or later",
+    ),
+    "HPND": (
+        "Historical Permission Notice and Disclaimer",
+        "Standard PIL License",
+        "License :: OSI Approved :: Historical Permission Notice and Disclaimer (HPND)",
+    ),
+    "ISC": ("ISC Licence", "The ISC License", "The ISC License (ISC)"),
+    "JSON": ("JSON License", "The JSON License"),
+    "LGPL-2.0-only": ("GNU Library General Public License v2 (LGPLv2)",),
+    "LGPL-2.1-only": (
+        "GNU Lesser General Public License (LGPL), Version 2.1",
+        "LGPL, version 2.1",
+    ),
+    "LGPL-2.1-or-later": (
+        "GNU Library General Public License v2.1 or later",
+        "GNU Lesser General Public License, Version 2.1 or later",
+        "GNU Lesser General Public License v2.1 or later (LGPLv2.1+)",
+    ),
+    "LGPL-3.0-only": (
+        "GNU Lesser General Public License (LGPL)",
+        "GNU Lesser General Public License (LGPL), Version 3",
+        "GNU Library or Lesser General Public License (LGPL)",
+        "LGPLv3 License",
+        "The GNU Lesser General Public Licence, Version 3.0",
+    ),
+    "MIT": (
+        "MIT License (Expat)",
+        "MIT Licenses",
+        "OSI Approved :: MIT License",
+        "The MIT Licence",
+        "The MIT License(MIT)",
+    ),
+    "MIT OR MPL-2.0": ("MPLv2.0, MIT Licences",),
+    "MIT-0": ("License :: OSI Approved :: MIT No Attribution License (MIT-0)",),
+    "MIT-CMU": ("License :: OSI Approved :: CMU License (MIT-CMU)",),
+    "MPL-1.0": ("License :: OSI Approved :: Mozilla Public License 1.0 (MPL)",),
+    "MPL-1.1": (
+        "Mozilla Public License (MPL) 1.1",
+        "Mozilla Public License 1.1 (MPL 1.1)",
+        "Mozilla Public License, Version 1.1",
+    ),
+    "MPL-2.0": ("MPL 2.0 License", "Mozilla Public License, version 2.0 (MPL-2.0)"),
+    "MS-PL": ("Microsoft Public License", "Microsoft Public License (Ms-PL)"),
+    "MS-RL": ("Microsoft Reciprocal License", "Microsoft Reciprocal License (Ms-RL)"),
+    "MulanPSL-2.0": (
+        "Mulan Permissive Software License, Version 2",
+        "License :: OSI Approved :: Mulan Permissive Software License v2 (MulanPSL-2.0)",
+    ),
+    "NCSA": ("NCSA License", "University of Illinois/NCSA Open Source License (NCSA)"),
+    "OFL-1.1": (
+        "SIL OFL 1.1",
+        "SIL Open Font License, Version 1.1",
+        "License :: OSI Approved :: SIL Open Font License 1.1 (OFL-1.1)",
+    ),
+    "OSL-3.0": (
+        "Open Software License (OSL) 3.0",
+        "License :: OSI Approved :: Open Software License 3.0 (OSL-3.0)",
+    ),
+    "OpenSSL": ("OpenSSL License",),
+    "PSF-2.0": (
+        "Python Software Foundation License (PSF)",
+        "Python Software Foundation License 2.0",
+    ),
+    "PostgreSQL": ("PostgreSQL License", "The PostgreSQL License"),
+    "Ruby": ("Ruby License",),
+    "SSPL-1.0": (
+        "Server Side Public License",
+        "Server Side Public License, v 1",
+        "Server Side Public License (SSPL), Version 1",
+    ),
+    "Sleepycat": ("License :: OSI Approved :: Sleepycat License",),
+    "UPL-1.0": (
+        "Universal Permissive License",
+        "The Universal Permissive License (UPL), Version 1.0",
+        "License :: OSI Approved :: Universal Permissive License (UPL)",
+    ),
+    "Unicode-3.0": ("Unicode License v3",),
+    "Unlicense": ("The Unlicense (Unlicense)", "Unlicense License"),
+    "Vim": ("Vim License",),
+    "W3C": (
+        "The W3C License",
+        "The W3C Software License",
+        "W3C License",
+        "W3C Software Notice and License",
+    ),
+    "WTFPL": (
+        "Do What The F*ck You Want To Public License",
+        "Do What The Fuck You Want To Public License",
+        "WTFPL License",
+    ),
+    "X11": ("X11 License",),
+    "ZPL-2.1": (
+        "Zope Public License (ZPL) Version 2.1",
+        "Zope Public License 2.1",
+        "License :: OSI Approved :: Zope Public License",
+    ),
+    "Zlib": ("The zlib License", "The zlib/libpng License", "zlib/libpng License"),
+}
+
+
+class TestNamesInUse:
+    """A widely used name of a license reads by itself, in each of its
+    wordings. A name with anything more in it than that does not."""
+
+    @pytest.mark.parametrize(
+        "name, license_id",
+        [(name, license_id) for license_id, names in _NAMES_IN_USE.items() for name in names],
+    )
+    def test_name_is_its_license(self, name, license_id):
+        assert normalize_license(name) == license_id
+        assert normalize_license(name.upper()) == license_id
+        assert not declares_unlisted_license(name)
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            # What the license resembles is not the license.
+            "BSD style",
+            "BSD-style license",
+            "MIT-style license",
+            "Similar to Apache License but with the acknowledgment clause removed",
+            "HSQLDB License, a BSD open source license",
+            "H2 License",
+            "jQuery license",
+            # Another condition beside the name.
+            "Apache 2.0 with Commons Clause",
+            "Apache 2.0 with Commons Clause License",
+            "Apache License, Version 2.0 (with Commons Clause)",
+            "The Apache License 2.0 (modified)",
+            "MIT (non-commercial use only)",
+            "MIT License (non-commercial use only)",
+            "MIT License (MIT) with Commons Clause",
+            "MIT License (MIT), non-commercial use only",
+            "GNU Affero General Public License, Version 3 (AGPLv3) with the Commons Clause",
+            "LGPL with exceptions",
+            "Public Domain, per the author",
+            # The parentheses do not restate the name.
+            "Apache License (GPL)",
+            "GNU General Public License v2 (GPLv3)",
+            "Mozilla Public License 1.1 (MPL 2.0)",
+            "Mozilla Public License 1.1 (MPL)",
+            "Python License (CNRI Python License)",
+            "MIT License (MIT) (Expat)",
+            "Modified (modified) BSD",
+            "Dual license (other) consisting of the CDDL v1.1 and GPL v2",
+            # A version no such license has, or none, where the versions
+            # differ in what they ask for.
+            "BSD License 2.0",
+            "BSD License v2",
+            "GNU General Public License v4 or later",
+            "GNU General Public License v2.1 only",
+            "Mozilla Public License 3.0",
+            "Apache License 2.0 or later",
+            "Eclipse Public License",
+            "Eclipse Public License (EPL)",
+            "Open Software License (OSL)",
+            "European Union Public Licence",
+            "License :: OSI Approved :: Academic Free License (AFL)",
+            "Elastic License",
+            "Creative Commons Attribution",
+            # A word that is a listed ID as well as part of other names.
+            "Intel License",
+            # A placeholder is no license with ``license`` behind it either.
+            "Custom License",
+            "Other License",
+            "License :: Freeware",
+            "License :: Free for non-commercial use",
+        ],
+    )
+    def test_anything_else_is_left_to_review(self, name):
+        assert normalize_license(name) in ("UNKNOWN", "Proprietary")
+        assert declares_unlisted_license(name)
+
+    def test_wordings_of_one_name_have_one_license(self):
+        licenses: dict[str, set[str]] = {}
+        for alias, license_id in _NORMALIZATION_MAP.items():
+            licenses.setdefault(_name_key(alias), set()).add(license_id)
+        assert {key: found for key, found in licenses.items() if len(found) > 1} == {}
+
+    def test_every_classifier_agrees_with_the_name_in_it(self):
+        for classifier, license_id in _CLASSIFIER_MAP.items():
+            name = classifier.rpartition(" :: ")[2]
+            assert normalize_license(name) in (license_id, "UNKNOWN"), classifier
+
+    def test_separators_do_not_multiply_the_work(self):
+        start = time.perf_counter()
+        for raw in (
+            "- " * 499,
+            "v-" * 499,
+            "(" + " -" * 498 + ")",
+            "1 clause " * 110,
+            "1" + " license" * 120,
+        ):
+            assert normalize_license(raw) == "UNKNOWN"
+        assert time.perf_counter() - start < 2.0
+
+
 class TestBundledLicensePairs:
     """The two pairs a multi-entry deps.dev ``licenses`` array is rewritten
     for: a GPL text listed beside the LGPL that refers to it, and the
@@ -2434,6 +2786,10 @@ class TestNormalizeRLicense:
             ("CeCILL (>= 2)", "CECILL-2.0 OR CECILL-2.1"),
             ("Artistic License (>= 2.0)", "Artistic-2.0"),
             ("Apache License (>= 2)", "Apache-2.0"),
+            ("European Union Public Licence (>= 1.2)", "EUPL-1.2"),
+            # The names of the Creative Commons licenses in R's own list.
+            ("CC BY 4.0", "CC-BY-4.0"),
+            ("CC BY-SA 4.0 + file LICENSE", "CC-BY-SA-4.0"),
             # No published version in the range, no published version at all,
             # or no range R defines.
             ("GPL (>= 4)", "UNKNOWN"),
