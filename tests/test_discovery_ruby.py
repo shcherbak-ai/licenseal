@@ -761,6 +761,34 @@ class TestGemspecSpellings:
         assert rows == {"real": ("", "dev")}
         assert gaps == {_gap("a dependency whose name is not a string literal")}
 
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            's.dependencies.concat [Gem::Dependency.new("gem-a", "~> 1.0")]',
+            's.dependencies << Gem::Dependency.new("gem-a")',
+            "s.dependencies.push(*SHARED)",
+            "s.dependencies += SHARED",
+            "s.dependencies |= SHARED",
+            "s.dependencies = SHARED",
+            's.send(:add_dependency, "gem-a")',
+            's.public_send "add_development_dependency", "gem-a"',
+        ],
+    )
+    def test_dependency_that_is_added_in_another_way(self, tmp_path, statement):
+        rows, gaps = _gemspec(tmp_path, f'{statement}\ns.add_dependency "real"')
+        assert rows == {"real": ("", "prod")}
+        assert gaps == {_gap("a dependency that no `add_dependency` call adds")}
+
+    def test_dependency_list_that_is_only_looked_at(self, tmp_path):
+        body = """
+        s.add_dependency "real"
+        s.dependencies.each { |dependency| puts dependency }
+        puts s.dependencies | [], s.dependencies == [], s.dependencies
+        s.send(:validate)
+        dependencies = []
+        """
+        assert _gemspec(tmp_path, body) == ({"real": ("", "prod")}, set())
+
     def test_own_gem_with_a_computed_version_is_not_a_gap(self, tmp_path):
         # The gems of a multi-gem repository require each other at the
         # version they share, which is a constant. Nothing is missing.

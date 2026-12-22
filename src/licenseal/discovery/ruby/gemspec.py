@@ -17,7 +17,8 @@ Every spelling of a string literal is read, the ``%q<name>.freeze`` that
 RubyGems itself writes included. A name, license, or dependency that isn't
 one (a constant, an ENV read, a method call, an interpolated string) is not
 read: the name and the license count as undeclared, and a dependency is
-recorded as an analysis gap.
+recorded as an analysis gap. So is a dependency added in another way than by
+these calls (``<receiver>.dependencies << dependency``).
 """
 
 from __future__ import annotations
@@ -48,6 +49,13 @@ _DEPENDENCY_CALLS = {
     "add_runtime_dependency": DependencyGroup.PROD,
     "add_development_dependency": DependencyGroup.DEV,
 }
+
+
+# The methods of an array that add to it, and those that call a method by name.
+_ADDING_METHODS = frozenset(
+    {"<<", "concat", "push", "append", "unshift", "prepend", "insert", "replace"}
+)
+_SENDING_METHODS = frozenset({"send", "__send__", "public_send"})
 
 
 def _extract_license_from_text(text: str) -> str:
@@ -94,6 +102,23 @@ def _read_dependency(
     return dependencies, "a version requirement that is not a string literal" if unread else ""
 
 
+def _adds_in_another_way(code: Code, at: int) -> bool:
+    """Whether the method at ``at`` adds dependencies and is not one of the calls for it.
+
+    ``s.dependencies.concat(…)``, ``s.dependencies += …``, and
+    ``s.send(:add_dependency, …)``.
+    """
+    if code.text(at) in _SENDING_METHODS:
+        first = at + 2 if code.text(at + 1) == "(" else at + 1
+        return any(token.text in _DEPENDENCY_CALLS for token in code.tokens[first : first + 1])
+    if code.text(at) != "dependencies":
+        return False
+    after = code.text(at + 1)
+    if after in (".", "&."):
+        return code.text(at + 2) in _ADDING_METHODS
+    return after in ("<<", "=", "+=") or (after == "|" and code.text(at + 2) == "=")
+
+
 def _parse_gemspec_text(
     text: str, source: str, workspace_names: frozenset[str] = frozenset()
 ) -> tuple[list[Dependency], int, list[str]]:
@@ -111,7 +136,12 @@ def _parse_gemspec_text(
     at = 0
     while at < len(code.tokens):
         method = code.text(at)
-        if method not in _DEPENDENCY_CALLS or code.text(at - 1) not in (".", "&."):
+        if code.text(at - 1) not in (".", "&."):
+            at += 1
+            continue
+        if method not in _DEPENDENCY_CALLS:
+            if _adds_in_another_way(code, at):
+                unread.append("a dependency that no `add_dependency` call adds")
             at += 1
             continue
         call = read_call(code, at)
