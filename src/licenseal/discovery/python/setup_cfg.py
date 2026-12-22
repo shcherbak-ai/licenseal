@@ -10,7 +10,11 @@ from itertools import chain
 from pathlib import Path
 from typing import cast
 
-from licenseal.discovery._read import decode_text, record_parse_failure
+from licenseal.discovery._read import (
+    decode_text,
+    record_parse_failure,
+    record_unread_declaration,
+)
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.python import (
     classifier_license,
@@ -79,6 +83,18 @@ def _load_ini(setup_cfg: Path) -> configparser.ConfigParser | None:
     return config
 
 
+def _option(config: configparser.ConfigParser, name: str) -> str:
+    """The value of an option of ``[options]``, ``""`` when the file does not set it.
+
+    setuptools reads a dash in the name of an option as an underscore. Of two
+    spellings of one option, the last in the file counts.
+    """
+    if not config.has_section("options"):
+        return ""
+    written = [option for option in config.options("options") if option.replace("-", "_") == name]
+    return config.get("options", written[-1]) if written else ""
+
+
 def _parse_setup_cfg(
     setup_cfg: Path, source: str, scan_root: Path, files: RequirementsFiles
 ) -> list[Dependency]:
@@ -90,12 +106,15 @@ def _parse_setup_cfg(
         # Values are interpolated when read, so a stray ``%`` raises here
         # rather than in ``read_string``.
         name = config.get("metadata", "name", fallback="")
-        install_requires = config.get("options", "install_requires", fallback="")
+        install_requires = _option(config, "install_requires")
         extras_require = (
             config.items("options.extras_require")
             if config.has_section("options.extras_require")
             else []
         )
+        if _option(config, "extras_require") or config.has_section("options.extras-require"):
+            # setuptools refuses to build a project that has either.
+            record_unread_declaration(setup_cfg, "extras outside of [options.extras_require]")
     except configparser.InterpolationError:
         record_parse_failure(setup_cfg, "INI")
         return []

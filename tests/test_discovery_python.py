@@ -2304,6 +2304,32 @@ class TestSetupCfgValues:
         assert rows == [("alpha", "", "prod"), ("pytest", "", "prod")]
         assert gaps == []
 
+    @pytest.mark.parametrize(
+        ("options", "expected"),
+        [
+            ("install-requires = alpha", ["alpha"]),
+            ("Install-Requires =\n    alpha\n    beta", ["alpha", "beta"]),
+            ("install-requires = file: base.in", ["gamma"]),
+            ("shared-list = alpha\ninstall-requires = %(shared-list)s", ["alpha"]),
+            # Two spellings of one option: the last one is the option's value.
+            ("install_requires = alpha\ninstall-requires = beta", ["beta"]),
+            ("install-requires = alpha\ninstall_requires = beta", ["beta"]),
+        ],
+    )
+    def test_dash_in_the_name_of_an_option(self, tmp_path, options, expected):
+        files = {"setup.cfg": f"[options]\n{options}\n", "base.in": "gamma\n"}
+        rows, gaps = _scan(tmp_path, files)
+        assert rows == [(name, "", "prod") for name in expected]
+        assert gaps == []
+
+    @pytest.mark.parametrize(
+        "written", ["[options.extras-require]\ntest =", "[options]\nextras-require =\n    test ="]
+    )
+    def test_extras_where_setuptools_reads_none_are_a_gap(self, tmp_path, written):
+        rows, gaps = _scan(tmp_path, {"setup.cfg": f"{written} alpha\n"})
+        assert rows == []
+        assert gaps == [_unread("extras outside of [options.extras_require]")]
+
 
 class TestPipfileCategories:
     def test_every_other_table_is_a_category(self, tmp_path):
