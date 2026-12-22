@@ -1918,6 +1918,68 @@ class TestNpmManifestSpecs:
         ]
 
 
+# A scheme is the same one in any case, and ``git:host/path`` is npm's short
+# form of a ``git://`` URL. Each spec with the name and the origin of its row.
+_NPM_SCHEMES_IN_ANY_CASE = {
+    "git-fork": ("GIT://git.example.org/team/a", "git-fork", "git+git://git.example.org/team/a"),
+    "ssh-fork": (
+        "Git+SSH://git@git.example.org/team/b.git#v1",
+        "ssh-fork",
+        "git+ssh://git.example.org/team/b.git@v1",
+    ),
+    "short-fork": ("git:git.example.org/team/c", "short-fork", "git+git://git.example.org/team/c"),
+    "hub-fork": ("GITHUB:Team/D#Main", "hub-fork", "git+https://github.com/Team/D@Main"),
+    "tarball-fork": (
+        "HTTPS://dl.example.org/E-1.0.0.tgz",
+        "tarball-fork",
+        "https://dl.example.org/E-1.0.0.tgz",
+    ),
+    "bundled": ("File:../../Bundled", "bundled", "../../Bundled"),
+    "aliased-fork": ("NPM:real-name@GitHub:team/f", "real-name", "git+https://github.com/team/f"),
+}
+
+
+def _assert_off_registry_rows(rows: dict[str, dict]) -> None:
+    """The rows for ``_NPM_SCHEMES_IN_ANY_CASE``, for none of which a request was sent."""
+    assert {
+        name: (row["license"], row["resolved_version"], row["origin"]) for name, row in rows.items()
+    } == {name: ("UNKNOWN", "", origin) for _, name, origin in _NPM_SCHEMES_IN_ANY_CASE.values()}
+    names = {name for _, name, _ in _NPM_SCHEMES_IN_ANY_CASE.values()}
+    assert _requests_mentioning(*names, *_NPM_SCHEMES_IN_ANY_CASE) == []
+
+
+class TestNpmSchemesInAnyCase:
+    @pytest.fixture(autouse=True)
+    def _names_the_registry_has(self):
+        with respx.mock:
+            for name in (*_NPM_SCHEMES_IN_ANY_CASE, "real-name"):
+                _mock_npm_package(name, "9.9.9", "MIT")
+            yield
+
+    @pytest.mark.parametrize("flags", [(), ("--no-transitive",)])
+    def test_in_a_manifest(self, tmp_path, flags):
+        specs = {name: spec for name, (spec, _, _) in _NPM_SCHEMES_IN_ANY_CASE.items()}
+        _npm_manifest(tmp_path / "app", specs)
+        _, data = _check_json(tmp_path / "app", *flags)
+        _assert_off_registry_rows(_rows(data))
+
+    @pytest.mark.parametrize("field", ["dependencies", "optionalDependencies", "peerDependencies"])
+    def test_in_a_published_package(self, tmp_path, field):
+        specs = {name: spec for name, (spec, _, _) in _NPM_SCHEMES_IN_ANY_CASE.items()}
+        _npm_manifest(tmp_path, {"parent": "1.0.0"})
+        TestNpmPublishedSpecs._mock_parent({field: specs})
+        _, data = _check_json(tmp_path)
+        rows = _rows(data)
+        assert rows.pop("parent")["license"] == "MIT"
+        _assert_off_registry_rows(rows)
+
+    def test_alias_and_range_are_read_as_ever(self, tmp_path):
+        _npm_manifest(tmp_path, {"local-name": "NPM:real-name@^9.0.0"})
+        _, data = _check_json(tmp_path)
+        row = _rows(data)["real-name"]
+        assert (row["license"], row["resolved_version"], row["origin"]) == ("MIT", "9.9.9", "")
+
+
 class TestNpmPublishedSpecs:
     """What a package on the registry declares from outside it."""
 

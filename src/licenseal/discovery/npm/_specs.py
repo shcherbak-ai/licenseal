@@ -51,7 +51,7 @@ _PATH_START_RE = re.compile(r"[.]|~/|[/\\]|[A-Za-z]:")
 _ARCHIVE_SUFFIXES = (".tgz", ".tar.gz", ".tar")
 # ``scheme:`` starts a URL, an alias (``npm:``), or a protocol of another
 # package manager (``workspace:``, ``catalog:``).
-_SCHEME_RE = re.compile(r"(?:git\+)?[A-Za-z]+:")
+_SCHEME_RE = re.compile(r"(?:git\+)?[a-z]+:", re.IGNORECASE)
 
 # What a version range starts with. No package name does: in ``7zip`` and
 # ``2-way`` the digits are followed by neither a dot nor the end.
@@ -67,6 +67,23 @@ _REGISTRY_TARBALL_RE = re.compile(r"/-/[^/]+\.tgz$")
 _REGISTRY_DOWNLOAD_PREFIXES = ("https://npm.pkg.github.com/download/",)
 
 
+def _with_plain_scheme(spec: str) -> str:
+    """``spec`` without the space around it, and its scheme in lower case.
+
+    npm reads a scheme in any case (``GITHUB:user/repo``, ``File:../dir``). A
+    single letter is a drive and stays as it is. ``git:host/path`` is another
+    spelling of ``git://host/path``.
+    """
+    spec = spec.strip()
+    scheme = _SCHEME_RE.match(spec)
+    if scheme is None or scheme.end() == len("C:"):
+        return spec
+    plain, rest = scheme.group().lower(), spec[scheme.end() :]
+    if plain == "git:" and not rest.startswith("//"):
+        plain = "git://"
+    return plain + rest
+
+
 def path_spec(spec: str) -> str | None:
     """The path a spec names, or ``None`` when it does not name one.
 
@@ -77,6 +94,7 @@ def path_spec(spec: str) -> str | None:
     URL, an alias, a git remote, and a hosting shorthand (``user/repo``)
     name none.
     """
+    spec = _with_plain_scheme(spec)
     for protocol in _PATH_PROTOCOLS:
         if spec.startswith(protocol):
             return spec[len(protocol) :]
@@ -95,7 +113,7 @@ def git_spec_origin(spec: str) -> str:
     fragment is the revision. A ``.git`` URL without the ``git+`` prefix is
     still a repository.
     """
-    spec = spec.strip()
+    spec = _with_plain_scheme(spec)
     location, _, fragment = spec.partition("#")
     for prefix, host in _HOSTED_PREFIXES.items():
         if spec.startswith(prefix):
@@ -116,7 +134,7 @@ def npm_spec_origin(spec: str) -> str:
     ``user/repo``), and a tarball URL are origins. A path spec is not
     handled here: see :func:`path_spec`.
     """
-    spec = spec.strip()
+    spec = _with_plain_scheme(spec)
     git = git_spec_origin(spec)
     if git:
         return git
@@ -135,6 +153,7 @@ def unpack_alias(spec: str) -> tuple[str, str] | None:
     ``npm:real``, which names no range: its range is empty. ``npm:^1``, the
     way Yarn Berry spells a plain range, is not.
     """
+    spec = _with_plain_scheme(spec)
     if not spec.startswith("npm:"):
         return None
     target = strip_url_credentials(spec[len("npm:") :])
@@ -156,7 +175,7 @@ def declared_package(name: str, spec: str) -> tuple[str, str]:
     it as an alias of the package ``latest``, and Yarn Berry as the tag of
     ``name``: neither reading may be reported for the other.
     """
-    alias = unpack_alias(spec.strip())
+    alias = unpack_alias(spec)
     if alias is None or (not alias[1] and alias[0] in _COMMON_DIST_TAGS):
         return name, spec
     return alias
@@ -185,7 +204,7 @@ def npm_resolved_origin(
     ``integrity`` as its hash. Anything else is a path, relative to
     ``lock_dir``: ``None`` when the scan reads it.
     """
-    resolved = resolved.strip()
+    resolved = _with_plain_scheme(resolved)
     if not resolved:
         return ""
     git = git_spec_origin(resolved)
