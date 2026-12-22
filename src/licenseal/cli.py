@@ -557,7 +557,7 @@ def _merge_duplicate_rows(license_infos: list[LicenseInfo]) -> list[LicenseInfo]
     for info in license_infos:
         dep = info.dependency
         rows.setdefault(
-            (dep.ecosystem, dep.identity, info.resolved_version, dep.origin), []
+            (dep.ecosystem, dep.registry_identity, info.resolved_version, dep.origin), []
         ).append(info)
     out: list[LicenseInfo] = []
     for same in rows.values():

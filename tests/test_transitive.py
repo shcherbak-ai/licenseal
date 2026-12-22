@@ -9463,6 +9463,57 @@ class TestRenamedHexPackage:
         for url, answer in answers.items():
             respx.get(url).mock(return_value=httpx.Response(200, json=answer))
 
+    @respx.mock
+    @pytest.mark.parametrize(
+        "second",
+        ['{:client, "~> 2.0"}', '{:socket, ">= 2.0.0"}', '{:socket, "~> 2.0"}'],
+        ids=["transitive", "direct", "direct-in-the-same-words"],
+    )
+    @pytest.mark.parametrize("mode", ["--transitive", "--no-transitive"])
+    def test_each_is_a_row_with_its_own_license(self, tmp_path, second, mode):
+        _write(tmp_path / "mix.exs", self._mix("one", '{:socket, "~> 2.0", hex: :other_socket}'))
+        _write(tmp_path / "two" / "mix.exs", self._mix("two", second))
+        self._publish("socket", "GPL-3.0-only")
+        self._publish("other_socket", "MIT")
+        self._publish("client", "MIT", {"socket": "~> 2.0"})
+
+        _, data = _check_json(tmp_path, mode, "--no-require-lockfile")
+
+        rows = {(d["name"], d["registry_name"], d["license"]) for d in data["dependencies"]}
+        expected = {("socket", "other_socket", "MIT")}
+        if "client" not in second or mode == "--transitive":
+            expected.add(("socket", "", "GPL-3.0-only"))
+        assert {row for row in rows if row[0] == "socket"} == expected
+
+    @respx.mock
+    def test_each_is_covered_by_its_own_lockfile_entry(self, tmp_path):
+        for directory, app, dep, package in (
+            (tmp_path, "one", '{:socket, "~> 2.0", hex: :other_socket}', "other_socket"),
+            (tmp_path / "two", "two", '{:socket, "~> 2.0.0"}', "socket"),
+        ):
+            _write(directory / "mix.exs", self._mix(app, dep))
+            _write(
+                directory / "mix.lock",
+                f'%{{\n  "socket": {{:hex, :{package}, "2.0.1", "aa", [:mix], [], "hexpm"}},\n}}\n',
+            )
+
+        deps = _resolve_tree(tmp_path, include_dev=False)
+        assert {(d.registry_name, d.version_constraint, d.source) for d in deps} == {
+            ("other_socket", "==2.0.1", "mix.exs"),
+            ("", "==2.0.1", "two/mix.exs"),
+        }
+
+        # One lockfile alone covers the package it holds, not the other one.
+        (tmp_path / "two" / "mix.lock").unlink()
+        self._publish("socket", "GPL-3.0-only")
+        with collect_read_diagnostics() as diags:
+            deps = _resolve_tree(tmp_path, include_dev=False)
+        assert {(d.registry_name, d.source) for d in deps} == {
+            ("other_socket", "mix.exs"),
+            ("", "two/mix.exs"),
+        }
+        assert [d.path.parent.name for d in diags if d.missing_lockfile] == ["two"]
+
 
 class TestGoToolsAndUnreadModules:
     """A module is dev only when it is known that nothing in production requires it."""

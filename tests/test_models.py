@@ -31,6 +31,12 @@ class TestDependency:
         dep = Dependency(name="pkg", version_constraint="", ecosystem=Ecosystem.NPM)
         assert dep.group == DependencyGroup.PROD
 
+    def test_registry_identity_is_that_of_the_published_package(self):
+        renamed = Dependency("socket", "", Ecosystem.HEX, registry_name="Other_Socket")
+        assert (renamed.identity, renamed.registry_identity) == ("socket", "other_socket")
+        plain = Dependency("Foo.Bar", "", Ecosystem.PYTHON)
+        assert plain.registry_identity == plain.identity == "foo-bar"
+
 
 class TestLicenseInfo:
     def test_is_unknown(self):

@@ -116,7 +116,7 @@ The ecosystem pages (`docs/ecosystems/<ecosystem>.md`) are the specification for
 **Rows.**
 
 - `Dependency.depth` is 0 for a direct dep and ≥1 for a transitive; `direct_ancestors: tuple[str, ...]` holds the depth-0 deps that pull the entry in. Reports nest a transitive under its alphabetically-first direct ancestor, with an `(also: X, Y)` annotation when it has others; JSON carries the full list.
-- Each result is exactly one row, and no two results of a scan agree on ecosystem, identity, resolved version, and origin (`cli._merge_duplicate_rows`).
+- Each result is exactly one row, and no two results of a scan agree on ecosystem, registry identity, resolved version, and origin (`cli._merge_duplicate_rows`).
 
 **Off-registry dependencies.** An off-registry dependency is one declared from a git repository, a direct URL, or a path the scan does not read. Its `Dependency.origin` holds the source as one normalized string built by `discovery/_origin.py` (`git_origin`, `url_origin`, `path_origin`), which also strips URL credentials; `origin` is empty for a registry package. `path_origin` returns `None` for a path the scan reads (`_walk.is_walked_directory`): that is the project's own code, and the parser emits no dependency for it.
 
@@ -126,7 +126,7 @@ The ecosystem pages (`docs/ecosystems/<ecosystem>.md`) are the specification for
 
 **Direct deps and lock coverage.**
 
-- `discover_all_dependencies` keeps one direct dep per `(ecosystem, identity, version constraint)`, and per `(ecosystem, identity, origin)` for an off-registry dependency, so a package can have several direct deps. Code that needs the direct deps of a package groups them with `transitive._declarations`, never with a name-keyed map.
+- `discover_all_dependencies` keeps one direct dep per `(ecosystem, registry identity, version constraint)`, and per `(ecosystem, registry identity, origin)` for an off-registry dependency, so a package can have several direct deps. Code that needs the direct deps of a package groups them with `transitive._declarations`, never with a name-keyed map.
 - A lockfile covers a declaration only at a version that satisfies it and from the source the declaration names. `transitive._covers` is the one comparison (`_meets` for versions, `_origin.same_source` for origins), and `False` is its only answer that means not covered (`None`, for a pair that cannot be compared, counts as covered).
 - The uncovered declarations go through the registry walk, with a missing-lockfile diagnostic on their manifests.
 
@@ -147,6 +147,7 @@ The ecosystem pages (`docs/ecosystems/<ecosystem>.md`) are the specification for
 
 - Never compare package names with a bare `.lower()`. `Ecosystem.identity(name)` (`models.py`) is the one rule for which names are the same package, and every key that tells packages apart is built with it: review keys, dedupe, the direct-dep name sets and edge graphs of the lockfile parsers, lock coverage, workspace-name filters, and report nesting.
 - Any path that renders review entries must pass them through `review.writable_entries` first: a lone surrogate in a name, version, or source makes the whole TOML file unloadable.
+- Two rows or declarations are of one package when their `Dependency.registry_identity` agrees: that rule on the published name, which differs from `Dependency.identity` for a Hex dep that `mix.exs` renames. `identity` is for the names a project uses: lockfile edges, direct-dep name sets, its own packages.
 - The identity is the name as written for Go, Java, npm, and Ruby, case-folded for .NET, PHP, Rust, Hex, and R, and PEP 503 for Python (`-_.` collapsed and lowercased).
 - Review keys are `<ecosystem>:<identity>@<version>`, built from `effective_registry_name`: a Hex dep that `mix.exs` renames is keyed on the hex.pm package, and the JSON report carries that name as `registry_name`. An off-registry dependency is keyed `off-registry <ecosystem>:<canonical-name> from <origin>` instead (`review.source_review_key`).
 

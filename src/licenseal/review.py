@@ -432,9 +432,8 @@ def _one_per_review_key(entries: list[FlaggedEntry]) -> list[FlaggedEntry]:
     """Keep the first entry of each review key.
 
     A review file holds one stanza per key, and that stanza applies to every
-    row with the key. Two flagged rows can share one: two manifests whose
-    declarations of a package resolve to the same version, or two local
-    names for one published package.
+    row with the key. Two flagged rows can share one: the key of an
+    off-registry dependency holds no version.
     """
     seen: set[str] = set()
     unique: list[FlaggedEntry] = []

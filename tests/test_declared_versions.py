@@ -768,12 +768,12 @@ def _mix_project(root: Path, app: str, dep: str) -> None:
 
 
 class TestOneStanzaPerReviewKey:
-    """Rows that share a review key are scaffolded once, and one stanza covers them."""
+    """Declarations of one package under two names are one row, under one review key."""
 
     @respx.mock
     def test_two_local_names_for_one_published_package(self, tmp_path):
         # Two apps of one tree use the same hex.pm release, one of them under
-        # a local name of its own: two rows, one package to review.
+        # a local name of its own: one package, one row, one review.
         _mix_project(tmp_path / "apps" / "one", "one", '{:my_alias, "== 1.0.0", hex: :real_pkg}')
         _mix_project(tmp_path / "apps" / "two", "two", '{:real_pkg, "== 1.0.0"}')
         respx.get("https://hex.pm/api/packages/real_pkg").mock(
@@ -793,7 +793,8 @@ class TestOneStanzaPerReviewKey:
 
         result, data = _check_json(tmp_path, _ACCEPT)
         assert result.exit_code == 1
-        assert sorted(dep["name"] for dep in data["dependencies"]) == ["my_alias", "real_pkg"]
+        (row,) = data["dependencies"]
+        assert (row["name"], row["registry_name"]) == ("my_alias", "real_pkg")
         report = tmp_path / "report.json"
 
         review_file = tmp_path / REVIEW_FILE_NAME
@@ -812,4 +813,38 @@ class TestOneStanzaPerReviewKey:
         )
         result, data = _check_json(tmp_path, _ACCEPT)
         assert result.exit_code == 0
-        assert data["summary"]["reviewed"] == 2
+        assert data["summary"]["reviewed"] == 1
+
+    @respx.mock
+    def test_two_versions_from_one_url(self, tmp_path):
+        # The archive changed between the two installs. The key of a package
+        # from a URL holds no version, and an entry without one is for both.
+        url = "https://files.example.org/shared.tgz"
+        manifest = {"license": "MIT", "dependencies": {"shared": url}}
+        for project, version in (("one", "1.0.0"), ("two", "1.1.0")):
+            entry = {"version": version, "resolved": url}
+            packages = {"": manifest, "node_modules/shared": entry}
+            (tmp_path / project).mkdir()
+            for name, content in (
+                ("package.json", manifest),
+                ("package-lock.json", {"lockfileVersion": 3, "packages": packages}),
+            ):
+                (tmp_path / project / name).write_text(json.dumps(content), encoding="utf-8")
+
+        _, data = _check_json(tmp_path)
+        assert {d["resolved_version"] for d in data["dependencies"]} == {"1.0.0", "1.1.0"}
+
+        result = CliRunner().invoke(main, ["init-review-file", "--path", str(tmp_path)])
+        assert result.exit_code == 0, result.output
+        review_file = tmp_path / REVIEW_FILE_NAME
+        scaffold = review_file.read_text(encoding="utf-8")
+        assert scaffold.count("[[review]]") == 1
+
+        assert 'version = "1.0.0"\n' in scaffold
+        reviewed = scaffold.replace('version = "1.0.0"\n', "")
+        review_file.write_text(
+            reviewed.replace('license = ""', 'license = "MIT"'), encoding="utf-8", newline="\n"
+        )
+        result, data = _check_json(tmp_path)
+        assert (result.exit_code, data["summary"]["reviewed"]) == (0, 2)
+        assert respx.calls.call_count == 0

@@ -351,7 +351,7 @@ def _discover_all_dependencies(
     deps.extend(r_deps)
 
     # Deduplicate, preserving discovery order. Two declarations are one
-    # dependency when they name the same package (``identity``, the
+    # dependency when they name the same package (``registry_identity``, the
     # ecosystem's own rule) with the same version constraint. Manifests that
     # ask for different versions of a package each keep their declaration, so
     # each version is resolved and reported under the manifest that asks for
@@ -362,7 +362,7 @@ def _discover_all_dependencies(
     unique: list[Dependency] = []
     for dep in deps:
         constraint = "" if dep.origin else dep.version_constraint.strip()
-        key = (dep.ecosystem.value, dep.identity, constraint, dep.origin)
+        key = (dep.ecosystem.value, dep.registry_identity, constraint, dep.origin)
         existing_index = index_by_key.get(key)
         if existing_index is None:
             index_by_key[key] = len(unique)

@@ -180,8 +180,21 @@ class Dependency:
 
     @property
     def identity(self) -> str:
-        """Key of the package ``name`` stands for (see :meth:`Ecosystem.identity`)."""
+        """Key of ``name`` under the ecosystem's rule (see :meth:`Ecosystem.identity`).
+
+        The name is the one the project knows the package by, and so are the
+        edges of a lockfile and the names of the project's own packages.
+        """
         return self.ecosystem.identity(self.name)
+
+    @property
+    def registry_identity(self) -> str:
+        """Key of the package itself: :attr:`identity`, or that of the name it is renamed from.
+
+        Two deps are declarations or rows of one package when this is equal.
+        A renamed Hex dep and the hex.pm package of its local name are two.
+        """
+        return self.ecosystem.identity(self.effective_registry_name)
 
     @property
     def effective_registry_name(self) -> str:

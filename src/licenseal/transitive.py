@@ -292,8 +292,8 @@ def _lockfile_stands_for(
     return any(lockfile.parent in near for lockfile in lockfiles)
 
 
-# The direct deps that declare each package, by (ecosystem, identity), in
-# discovery order. Manifests that ask for different versions of one package
+# The direct deps that declare each package, by (ecosystem, registry identity),
+# in discovery order. Manifests that ask for different versions of one package
 # each declare it.
 _Declarations = dict[tuple[Ecosystem, str], list[Dependency]]
 
@@ -302,7 +302,7 @@ def _declarations(direct_deps: list[Dependency]) -> _Declarations:
     """Group ``direct_deps`` by the package they declare, keeping their order."""
     declared: _Declarations = {}
     for dep in direct_deps:
-        declared.setdefault((dep.ecosystem, dep.identity), []).append(dep)
+        declared.setdefault((dep.ecosystem, dep.registry_identity), []).append(dep)
     return declared
 
 
@@ -391,7 +391,7 @@ def _declaration_for(row: Dependency, declarations: _Declarations) -> Dependency
     None when the row is no declaration's: no manifest declares the package,
     or every one that does asks for another version or another source.
     """
-    declared = declarations.get((row.ecosystem, row.identity), [])
+    declared = declarations.get((row.ecosystem, row.registry_identity), [])
     verdicts = [_covers(row, d, declared) for d in declared]
     for wanted in (True, None):
         for verdict, candidate in zip(verdicts, declared, strict=True):
@@ -425,7 +425,7 @@ def _with_declared_source(row: Dependency, declarations: _Declarations) -> Depen
     if row.depth != 0:
         return row
     declared = _declaration_for(row, declarations)
-    if declared is None and (row.ecosystem, row.identity) in declarations:
+    if declared is None and (row.ecosystem, row.registry_identity) in declarations:
         return replace(row, depth=1, direct_ancestors=())
     return _stamped(row, declared)
 
@@ -461,10 +461,10 @@ def _uncovered_by(
     declarations = _declarations(direct_deps)
     held: dict[tuple[Ecosystem, str], list[Dependency]] = {}
     for row in locked:
-        held.setdefault((row.ecosystem, row.identity), []).append(row)
+        held.setdefault((row.ecosystem, row.registry_identity), []).append(row)
     uncovered: list[Dependency] = []
     for dep in direct_deps:
-        key = (dep.ecosystem, dep.identity)
+        key = (dep.ecosystem, dep.registry_identity)
         rows = held.get(key)
         if rows is None:
             covered = dep.identity in also_named
@@ -960,7 +960,7 @@ def _keep_declared_origins(
     declared: dict[tuple[Ecosystem, str], str] = {}
     registry_names: set[tuple[Ecosystem, str]] = set()
     for dep in direct_deps:
-        key = (dep.ecosystem, dep.identity)
+        key = (dep.ecosystem, dep.registry_identity)
         if dep.origin:
             declared.setdefault(key, dep.origin)
         else:
@@ -971,7 +971,7 @@ def _keep_declared_origins(
         return deps
     out: list[Dependency] = []
     for dep in deps:
-        origin = declared.get((dep.ecosystem, dep.identity), "")
+        origin = declared.get((dep.ecosystem, dep.registry_identity), "")
         out.append(
             replace(dep, origin=origin, version_estimated=False)
             if origin and dep.depth == 0 and not dep.origin
@@ -2452,7 +2452,7 @@ def _walk_registry(
     DedupKey = tuple[str, str, frozenset[str], str]  # noqa: N806  (PEP 695-style local type alias)
 
     def _key(dep: Dependency) -> DedupKey:
-        return (dep.identity, dep.version_constraint, dep.extras, dep.origin)
+        return (dep.registry_identity, dep.version_constraint, dep.extras, dep.origin)
 
     visited: set[DedupKey] = set()
     out: list[Dependency] = []
@@ -2742,7 +2742,7 @@ def _resolve_version(
 
 
 def _dedupe(deps: list[Dependency]) -> list[Dependency]:
-    """Deduplicate by (ecosystem, identity, version_constraint, origin).
+    """Deduplicate by (ecosystem, registry identity, version_constraint, origin).
 
     The origin is part of the key: two commits of one repository that declare
     the same version are two rows, and so are a registry package and a git
@@ -2776,7 +2776,7 @@ def _dedupe(deps: list[Dependency]) -> list[Dependency]:
     prod_keys: set[tuple[Ecosystem, str, str, str]] = set()
     exact_keys: set[tuple[Ecosystem, str, str, str]] = set()
     for dep in filtered:
-        key = (dep.ecosystem, dep.identity, dep.version_constraint, dep.origin)
+        key = (dep.ecosystem, dep.registry_identity, dep.version_constraint, dep.origin)
         existing = chosen.get(key)
         if existing is None or existing.depth > dep.depth:
             chosen[key] = dep
@@ -2789,7 +2789,7 @@ def _dedupe(deps: list[Dependency]) -> list[Dependency]:
     out: list[Dependency] = []
     used: set[tuple[Ecosystem, str, str, str]] = set()
     for dep in filtered:
-        key = (dep.ecosystem, dep.identity, dep.version_constraint, dep.origin)
+        key = (dep.ecosystem, dep.registry_identity, dep.version_constraint, dep.origin)
         if key in used:
             continue
         used.add(key)
@@ -2830,13 +2830,13 @@ def _drop_phantom_unresolved(deps: list[Dependency]) -> list[Dependency]:
     resolved: dict[tuple[Ecosystem, str], list[Dependency]] = {}
     for dep in deps:
         if dep.version_constraint.startswith("==") and not dep.origin:
-            resolved.setdefault((dep.ecosystem, dep.identity), []).append(dep)
+            resolved.setdefault((dep.ecosystem, dep.registry_identity), []).append(dep)
 
     # Ancestors of the dropped requirements, by the resolved row they go to.
     inherited: dict[tuple[Ecosystem, str, str], set[str]] = {}
     survivors: list[Dependency] = []
     for dep in deps:
-        key = (dep.ecosystem, dep.identity)
+        key = (dep.ecosystem, dep.registry_identity)
         satisfied_by: list[Dependency] = []
         if dep.depth > 0 and not dep.origin and not dep.version_constraint.startswith("=="):
             satisfied_by = [row for row in resolved.get(key, []) if _meets(row, dep) is not False]
@@ -2851,7 +2851,7 @@ def _drop_phantom_unresolved(deps: list[Dependency]) -> list[Dependency]:
 
     out: list[Dependency] = []
     for dep in survivors:
-        extra = inherited.get((dep.ecosystem, dep.identity, dep.version_constraint))
+        extra = inherited.get((dep.ecosystem, dep.registry_identity, dep.version_constraint))
         if extra is None or dep.origin:
             out.append(dep)
         else:
