@@ -3992,6 +3992,15 @@ class TestPep658FetcherAndHeaders:
         headers = _parse_pep658_headers(f"METADATA-VERSION: 2.1\n{name}: MIT\n\n")
         assert headers == {"metadata-version": ["2.1"], "license": ["MIT"]}
 
+    @respx.mock
+    def test_byte_order_mark_is_no_part_of_the_first_name(self):
+        url = "https://files.pythonhosted.org/x.whl.metadata"
+        body = "\ufeffMetadata-Version: 2.1\nLicense: MIT\n\n"
+        respx.get(url).mock(return_value=httpx.Response(200, content=body.encode()))
+        with httpx.Client() as client:
+            headers = fetch_pep658_metadata(url, client)
+        assert headers == {"metadata-version": ["2.1"], "license": ["MIT"]}
+
     def test_parse_headers_leading_continuation_line_ignored(self):
         # A continuation with no header before it has nothing to extend.
         headers = _parse_pep658_headers("  orphan\nMetadata-Version: 2.1\n\n")

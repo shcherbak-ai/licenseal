@@ -624,7 +624,8 @@ def _parse_pep658_headers(text: str) -> dict[str, list[str]] | None:
     has several lines. Callers must look at the whole value — never just its
     first line.
 
-    A repeated header has a value for each occurrence, in order.
+    A repeated header has a value for each occurrence, in order. A byte-order
+    mark before the first header is no part of its name.
 
     ``None`` for text that is not core metadata, which always states its
     ``Metadata-Version``: an error page, an empty body, a blank first line.
@@ -636,7 +637,7 @@ def _parse_pep658_headers(text: str) -> dict[str, list[str]] | None:
     # The value that continuation lines extend. One before the first header
     # extends a list no one reads.
     current: list[str] = []
-    for raw_line in text.split("\n"):
+    for raw_line in text.removeprefix("\ufeff").split("\n"):
         line = raw_line.removesuffix("\r")
         if not line:
             break
