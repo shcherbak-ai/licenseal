@@ -21,7 +21,8 @@ of an ``if``, a ``case``, or a ``cond``. Every dependency found that way is
 reported, since which clause or branch is the one that runs is not known.
 Anything else that takes part in the list (``Enum.filter``, a function of
 another module, a name or options that are not literals) is recorded as an
-analysis gap. A ``path:`` can be computed from the place of the file
+analysis gap, and so is a project that a module it ``use``s defines, whose
+options are read. A ``path:`` can be computed from the place of the file
 (``_paths.py``).
 """
 
@@ -173,6 +174,8 @@ class _MixExsReader:
             lists = module.values_within(configuration, "deps")
         if not project_complete and not lists and "deps" not in module.definitions:
             self.unread.append("a project configuration that is not a literal list")
+        if "project" not in module.definitions:
+            lists = self._lists_for_another_module()
         # A ``deps`` function is read whether or not a ``deps:`` that names it
         # was found.
         for expressions in (lists, module.follow("deps")):
@@ -181,6 +184,20 @@ class _MixExsReader:
                 self.unread.append("a dependency list that is not a literal")
             for entry in entries:
                 self._dependency(_Declaration(module, *entry))
+
+    def _lists_for_another_module(self) -> list[Range]:
+        """The dependency lists given to the modules that a file without a ``project`` ``use``s.
+
+        ``use Shared.MixProject, app: :app, deps: […]`` has that module define
+        the project. What it makes of the options, and what it adds to them,
+        is a gap.
+        """
+        module = self.module
+        uses = list(module.calls("use"))
+        if uses:
+            self.unread.append("a project that another module defines")
+        options = [module.value(*option) for arguments in uses for option in arguments[1:]]
+        return module.values_within(options, "deps")
 
     def _dependency(self, declaration: _Declaration) -> None:
         name = declaration.name

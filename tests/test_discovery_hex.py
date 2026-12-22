@@ -545,6 +545,41 @@ class TestMixDependencyList:
         ]
 
 
+class TestMixProjectOfAnotherModule:
+    _GAP = {_gap("a project that another module defines")}
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            'use Shared.MixProject, app: :app, deps: [{:a, "~> 1.0"}]',
+            'use Shared.MixProject, [app: :app, deps: [{:a, "~> 1.0"}]]',
+            'use(Shared.MixProject, app: :app, deps: [{:a, "~> 1.0"}])',
+            '@options [app: :app, deps: [{:a, "~> 1.0"}]]\nuse Shared.MixProject, @options',
+            'use Shared.MixProject,\n  app: :app,\n  deps: deps()\ndefp deps, do: [{:a, "~> 1.0"}]',
+            'use Shared.MixProject\ndefp deps, do: [{:a, "~> 1.0"}]',
+            # What defines the project is not in the file at all.
+            'use Mix.Project\ndefdelegate project, to: Shared\ndef deps, do: [a: "~> 1.0"]',
+        ],
+    )
+    def test_is_a_gap_and_the_options_are_read(self, tmp_path, body):
+        rows, gaps = _read_mix(tmp_path, f"defmodule App.MixProject do\n{body}\nend\n")
+        assert (rows, gaps) == ([("a", "~> 1.0", "prod", "")], self._GAP)
+
+    def test_options_without_a_list_and_with_one_that_is_not_read(self, tmp_path):
+        text = "defmodule App.MixProject do\n  use Shared.MixProject{}\nend\n"
+        assert _read_mix(tmp_path, text.format("")) == ([], self._GAP)
+        rows, gaps = _read_mix(tmp_path, text.format(', deps: [{:a, "1"}] ++ Shared.deps()'))
+        assert (_names(rows), gaps) == (["a"], {*self._GAP, _gap(_NOT_A_LIST)})
+
+    def test_project_of_the_file_itself_is_no_gap(self, tmp_path):
+        text = (
+            "defmodule App.MixProject do\n  use Mix.Project\n  use Shared.Aliases\n"
+            "  def project, do: [app: :app]\nend\n"
+            "defmodule Mix.Tasks.Native do\n  use Mix.Task\nend\n"
+        )
+        assert _read_mix(tmp_path, text) == ([], set())
+
+
 class TestMixDependencyArguments:
     @pytest.mark.parametrize(
         ("only", "group"),

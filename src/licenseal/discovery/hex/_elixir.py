@@ -310,6 +310,17 @@ class Module:
                 ends = code.kind(end) in (None, Kind.BREAK, Kind.CLOSE) or code.text(end) == ","
                 yield at, end if ends else at
 
+    def calls(self, name: str) -> Iterator[list[Range]]:
+        """The arguments of each statement that calls ``name``: ``use Mix.Project, opts``."""
+        code = self.code
+        starts = (None, Kind.BREAK, Kind.OPEN)
+        for at in range(len(code.tokens)):
+            if code.text(at) == name and code.kind(at - 1) in starts:
+                start, end = at + 1, self._statement_end(at + 1)
+                if code.enclosed(start, end, "("):
+                    start, end = start + 1, end - 1
+                yield code.split(start, end)
+
     def values_within(self, places: list[Range], key: str) -> list[Range]:
         """The value of each ``key: value`` in some code, whatever is done with it there.
 
