@@ -538,7 +538,6 @@ def fetch_registry_json_post(url: str, body: dict, client: httpx.Client) -> dict
 # posture as ``pypi.org``) and serves plain text — so it routes outside
 # the JSON ``RegistryCache``. Volume is low (only the long tail of
 # UNKNOWN-from-JSON packages), so per-scan in-memory caching adds little.
-_PEP658_HEADER_LINES_MAX = 200
 
 
 def fetch_pep658_metadata(
@@ -602,44 +601,39 @@ def fetch_pep658_metadata(
 def _parse_pep658_headers(text: str) -> dict[str, str]:
     """Parse RFC 5322-style PEP 658 metadata headers into ``{name: value}``.
 
+    A line ends at ``\\n`` or ``\\r\\n`` and nowhere else. ``str.splitlines``
+    also ends one at a form feed, U+2028 and others, which in this format are
+    part of the value: it would pass the start of a value off as the whole.
+
     Stops at the first empty line (end of headers / start of description body).
     A line starting with a space or tab continues the preceding header, even
     when it is otherwise blank: multi-line values are written with indented
     blank lines between paragraphs, so such a line is part of the value, not
     the end of the headers. Each continuation line is appended as ``"\\n"`` plus
-    its stripped text, so a value contains a newline exactly when it was
-    folded. Callers must look at the whole value — never just its first line.
+    its text without the spaces and tabs around it, so a value contains a
+    newline exactly when it was folded. Callers must look at the whole value —
+    never just its first line.
 
     The first occurrence of a repeated header wins; later occurrences are
-    dropped together with their continuation lines. Hard-caps the iteration so
-    adversarial inputs can't balloon memory; a value the cap cuts short is
-    dropped rather than returned incomplete.
+    dropped together with their continuation lines.
     """
-    out: dict[str, str] = {}
-    # Header that continuation lines extend; ``None`` after a dropped duplicate.
-    current: str | None = None
-    for i, line in enumerate(text.splitlines()):
-        is_continuation = line.startswith((" ", "\t"))
-        if i >= _PEP658_HEADER_LINES_MAX:
-            if is_continuation and current is not None:
-                del out[current]
+    headers: dict[str, list[str]] = {}
+    # The header that continuation lines extend. A dropped duplicate, and a
+    # continuation line before the first header, extend a list no one reads.
+    current: list[str] = []
+    for raw_line in text.split("\n"):
+        line = raw_line.removesuffix("\r")
+        if not line:
             break
-        if is_continuation:
-            if current is not None:
-                out[current] += "\n" + line.strip()
+        if line.startswith((" ", "\t")):
+            current.append(line.strip(" \t"))
             continue
-        if not line.strip():
-            break
-        if ":" not in line:
+        name, colon, value = line.partition(":")
+        if not colon:
             continue
-        key, _, value = line.partition(":")
-        key = key.strip()
-        if key in out:
-            current = None
-            continue
-        out[key] = value.strip()
-        current = key
-    return out
+        current = [value.strip(" \t")]
+        headers.setdefault(name.strip(), current)
+    return {name: "\n".join(lines) for name, lines in headers.items()}
 
 
 # Go module proxy (``proxy.golang.org``) serves the raw ``go.mod`` text for

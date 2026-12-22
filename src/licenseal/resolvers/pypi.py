@@ -336,9 +336,10 @@ def _license_from_pep658(
     ``License:`` field. A folded ``License-Expression`` is unfolded so the
     complete expression is what gets validated. The legacy field is accepted
     only as a short single-line value: ``_parse_pep658_headers`` marks every
-    continuation line with a newline, and a value carrying one is a license
-    text body and is rejected whole (its first line must never become the
-    identifier); the length guard covers bodies that landed on a single line.
+    continuation line with a newline, and a value carrying one, or any other
+    character that ends a line, is a license text body and is rejected whole
+    (its first line must never become the identifier); the length guard covers
+    bodies that landed on a single line.
 
     Returns ``""`` when the release declares no usable identifier there: it
     has no wheel, the wheel has no sidecar (``not_found`` says the lookup
@@ -358,7 +359,7 @@ def _license_from_pep658(
         return expression.replace("\n", " ").strip()
     legacy = headers.get("License", "")
     # Three guards, parity with the JSON-side ``_extract_raw_license``:
-    # (1) newline reject, checked before stripping so even a blank
+    # (1) line-break reject, checked before stripping so even a blank
     # continuation line disqualifies the value — a folded legacy field is a
     # license-text body; (2) length cap — blocks long prose pastes that
     # landed on a single line; (3) ``_is_junk_license`` rejects short values
@@ -367,7 +368,7 @@ def _license_from_pep658(
     # actually narrative, not just full license-text bodies. A value that
     # declares the package proprietary is not one of those, whatever notice
     # it carries.
-    if isinstance(legacy, str) and "\n" not in legacy:
+    if isinstance(legacy, str) and legacy.splitlines() == [legacy]:
         legacy = legacy.strip()
         if legacy and len(legacy) < _LEGACY_LICENSE_MAX_LEN and not _is_junk_license(legacy):
             return legacy

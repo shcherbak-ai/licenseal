@@ -39,7 +39,6 @@ from licenseal.resolvers.deps_dev import (
 from licenseal.resolvers.http import (
     _INITIAL_BACKOFF_SECONDS,
     _MAX_RETRY_AFTER_SECONDS,
-    _PEP658_HEADER_LINES_MAX,
     RegistryCache,
     _jittered_backoff,
     _parse_pep658_headers,
@@ -88,6 +87,9 @@ from licenseal.resolvers.pypi import _extract_repository_url as extract_python_r
 from licenseal.resolvers.pypi import _normalize_repository_url as normalize_python_repository_url
 from licenseal.resolvers.version_selection import select_npm_version, select_python_version
 from licenseal.transitive import declares_exact_version
+
+# Characters at which ``str.splitlines`` ends a line and a metadata file does not.
+_LINE_SEPARATORS = ["\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\r"]
 
 
 def _python_dep(name: str = "requests", version: str = "") -> Dependency:
@@ -3303,6 +3305,54 @@ class TestPep658MetadataFallback:
         )
         assert info.license_id == "UNKNOWN"
 
+    @pytest.mark.parametrize("separator", _LINE_SEPARATORS)
+    @respx.mock
+    def test_legacy_license_with_another_line_separator_rejected(self, separator):
+        # Only a line feed ends a line of the file. The other characters that
+        # end a line elsewhere are part of the value, which is then a license
+        # text like a folded one: its heading is not the license.
+        info = self._resolve_from_sidecar(
+            f"Metadata-Version: 2.1\nLicense: MIT{separator}Not for commercial use.\n\n"
+        )
+        assert (info.license_id, info.license_raw) == ("UNKNOWN", "")
+
+    @respx.mock
+    def test_legacy_license_ending_in_another_line_separator_rejected(self):
+        info = self._resolve_from_sidecar("Metadata-Version: 2.1\nLicense: MIT\u2028\n\n")
+        assert (info.license_id, info.license_raw) == ("UNKNOWN", "")
+
+    @pytest.mark.parametrize("separator", _LINE_SEPARATORS)
+    @respx.mock
+    def test_license_expression_with_another_line_separator_is_validated_whole(self, separator):
+        info = self._resolve_from_sidecar(
+            f"Metadata-Version: 2.4\nLicense-Expression: MIT{separator}AND GPL-3.0-only\n\n"
+        )
+        assert info.license_id != "MIT"
+
+    @respx.mock
+    def test_text_after_another_line_separator_is_not_a_header(self):
+        info = self._resolve_from_sidecar(
+            "Metadata-Version: 2.4\nSummary: a\u2028License-Expression: MIT\n"
+            "License-Expression: GPL-3.0-only\n\n"
+        )
+        assert info.license_id == "GPL-3.0-only"
+
+    @respx.mock
+    def test_license_after_a_long_run_of_headers_is_read(self):
+        # Classifiers, extras, and requirements come before it in the file.
+        requirements = "".join(f"Requires-Dist: dep-{i}\n" for i in range(2_000))
+        info = self._resolve_from_sidecar(
+            f"Metadata-Version: 2.4\n{requirements}License-Expression: GPL-3.0-only\n\n"
+        )
+        assert info.license_id == "GPL-3.0-only"
+
+    @respx.mock
+    def test_sidecar_with_carriage_returns_is_read(self):
+        info = self._resolve_from_sidecar(
+            "Metadata-Version: 2.4\r\nLicense: MIT\r\n\r\nLicense-Expression: GPL-3.0-only\r\n"
+        )
+        assert info.license_id == "MIT"
+
     @respx.mock
     def test_indented_blank_line_does_not_end_the_headers(self):
         # A multi-paragraph legacy body sits before the structured field.
@@ -3464,30 +3514,18 @@ class TestPep658FetcherAndHeaders:
         headers = _parse_pep658_headers("  orphan\nName: pkg\n\n")
         assert headers == {"Name": "pkg"}
 
-    def test_parse_headers_drops_value_cut_short_by_the_line_cap(self):
-        # The cap lands in the middle of a folded value: the partial value is
-        # dropped rather than returned as if it were complete.
-        filler = "".join(f"X-Filler-{i}: v\n" for i in range(_PEP658_HEADER_LINES_MAX - 1))
-        text = filler + "License-Expression: MIT\n AND GPL-3.0-only\n\n"
+    @pytest.mark.parametrize("separator", _LINE_SEPARATORS)
+    def test_parse_headers_ends_a_line_at_a_line_feed_only(self, separator):
+        text = f"Summary: one{separator}Name: two\nName: pkg\n\n"
         headers = _parse_pep658_headers(text)
-        assert "License-Expression" not in headers
-        assert len(headers) == _PEP658_HEADER_LINES_MAX - 1
+        assert headers == {"Summary": f"one{separator}Name: two", "Name": "pkg"}
 
-    def test_parse_headers_keeps_complete_value_ending_at_the_line_cap(self):
-        # Same position, but the next line is a new header, so the value on
-        # the last counted line is complete and is kept.
-        filler = "".join(f"X-Filler-{i}: v\n" for i in range(_PEP658_HEADER_LINES_MAX - 1))
-        text = filler + "License-Expression: MIT\nName: pkg\n\n"
+    def test_parse_headers_cost_of_a_long_folded_value_is_linear(self):
+        text = "Description: x\n" + " a line of the description\n" * 200_000 + "\n"
+        started = time.process_time()
         headers = _parse_pep658_headers(text)
-        assert headers["License-Expression"] == "MIT"
-        assert "Name" not in headers
-
-    def test_parse_headers_caps_iteration_on_oversized_header_section(self):
-        # Adversarial: never-blank header section. Cap stops iteration so
-        # memory stays bounded.
-        text = "".join(f"X-Filler-{i}: v\n" for i in range(500))
-        headers = _parse_pep658_headers(text)
-        assert len(headers) <= 200
+        assert time.process_time() - started < 2.0
+        assert headers["Description"].count("\n") == 200_000
 
     def test_parse_headers_empty_text(self):
         # Empty input: loop iterates zero times; returns empty dict.
