@@ -14,7 +14,13 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from licenseal.discovery._origin import git_origin, hosted_git_origin, path_origin, url_origin
+from licenseal.discovery._origin import (
+    git_origin,
+    hosted_git_origin,
+    path_origin,
+    url_origin,
+    written_path,
+)
 
 # The hosting shorthands npm expands, and the host each one names.
 _HOSTED_PREFIXES = {
@@ -49,6 +55,9 @@ _SCHEME_RE = re.compile(r"(?:git\+)?[A-Za-z]+:")
 # What a version range starts with. No package name does: in ``7zip`` and
 # ``2-way`` the digits are followed by neither a dot nor the end.
 _RANGE_START_RE = re.compile(r"[\^~<>=*\s]|v?\d+(?:$|[.\s|])")
+
+# Dist-tags in common use, for a spec that can be a tag or a package name.
+_COMMON_DIST_TAGS = frozenset({"latest", "next", "alpha", "beta", "rc", "canary"})
 
 # A tarball in the layout every npm registry serves:
 # ``<registry>/<name>/-/<file>.tgz``.
@@ -133,6 +142,34 @@ def unpack_alias(spec: str) -> tuple[str, str] | None:
     # The ``@`` that starts a scoped name separates nothing.
     sep = target.find("@", 1)
     return (target, "") if sep < 0 else (target[:sep], target[sep + 1 :])
+
+
+def declared_package(name: str, spec: str) -> tuple[str, str]:
+    """The package and the range that an entry ``name: spec`` of a manifest asks for.
+
+    An alias (:func:`unpack_alias`) asks for the package it names: the name
+    beside it is the local one, which the registry does not know or gives to
+    another package. Any other spec asks for ``name``.
+
+    ``npm:latest`` stays as it is written, which selects no version. npm reads
+    it as an alias of the package ``latest``, and Yarn Berry as the tag of
+    ``name``: neither reading may be reported for the other.
+    """
+    alias = unpack_alias(spec.strip())
+    if alias is None or (not alias[1] and alias[0] in _COMMON_DIST_TAGS):
+        return name, spec
+    return alias
+
+
+def published_spec_origin(spec: str) -> str:
+    """Origin a spec in the metadata of a published package declares.
+
+    Empty for a registry spec. A path is a place in the published package or
+    on its author's machine, never one of the scanned project: it is kept as
+    written, and nothing on this machine is looked up.
+    """
+    path = path_spec(spec)
+    return npm_spec_origin(spec) if path is None else written_path(path)
 
 
 def npm_resolved_origin(

@@ -759,6 +759,8 @@ _NPM_VERSION_KEEP = frozenset(
         "dependencies",
         "peerDependencies",
         "optionalDependencies",
+        # Says which of the ``peerDependencies`` are optional.
+        "peerDependenciesMeta",
         "repository",
         # Author-supplied homepage. Surfaced as the dep's actionability link
         # (never fetched). Omitting it here silently empties `homepage_url`
@@ -812,23 +814,30 @@ def _trim_pypi(data: dict) -> dict:
     return {"info": trimmed_info, "releases": trimmed_releases, "wheel_url": wheel_url}
 
 
+def _is_npm_package_path(path: str) -> bool:
+    """Whether an npm registry URL path asks for a package or for one version of it.
+
+    ``/name`` and ``/@scope/name`` are packages, with a version as a further
+    segment. The document does not tell the two apart: a version's metadata is
+    the ``package.json`` its author published, which can have a ``versions``
+    field of its own.
+    """
+    segments = path.removeprefix("/").split("/")
+    return len(segments) == (2 if segments[0].startswith("@") else 1)
+
+
 def _trim_npm_project(data: dict) -> dict:
     # `/registry/{name}` returns the full `versions` dict with each version's
     # complete metadata + tarball URLs + readme. resolve_npm_license picks a
     # version and reads its license/deps fields *inline* (no second fetch),
     # so we must preserve those fields per version — just not the megabyte
     # of tarball-url metadata each version also ships.
-    versions = data.get("versions", {})
-    if not isinstance(versions, dict):
-        return {"versions": {}, "dist-tags": data.get("dist-tags", {})}
-    trimmed: dict[str, dict] = {}
-    for key, value in versions.items():
-        if not isinstance(key, str):
-            continue
-        if isinstance(value, dict):
-            trimmed[key] = {k: v for k, v in value.items() if k in _NPM_VERSION_KEEP}
-        else:
-            trimmed[key] = {}
+    # An entry that is not an object is cached as it is: an empty one would
+    # read as a release that declares nothing.
+    trimmed = {
+        key: _trim_npm_version(value) if isinstance(value, dict) else value
+        for key, value in object_field(data, "versions").items()
+    }
     # ``dist-tags`` is a tiny `{tag: version}` mapping that the spec resolver
     # consults to handle ``"latest"`` / ``"next"`` / custom-tag deps.
     return {"versions": trimmed, "dist-tags": data.get("dist-tags", {})}
@@ -1319,11 +1328,7 @@ def _trim_for_cache(url: str, data: dict | None) -> dict | None:
     if host == "pypi.org" and path.startswith("/pypi/"):
         return _trim_pypi(data)
     if host == "registry.npmjs.org":
-        # /registry/{name} has a 'versions' dict; /registry/{name}/{version}
-        # doesn't. Discriminate on shape.
-        if "versions" in data and isinstance(data["versions"], dict):
-            return _trim_npm_project(data)
-        return _trim_npm_version(data)
+        return _trim_npm_project(data) if _is_npm_package_path(path) else _trim_npm_version(data)
     if host == "api.deps.dev" and path.startswith("/v3/systems/"):
         # ``:dependencies`` sub-resource has a different shape than the
         # plain version endpoint; route it to its own trim. Match by the

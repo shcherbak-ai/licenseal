@@ -226,6 +226,26 @@ class TestWorkspaceFiltering:
         assert "slash3" not in names
         assert "slash5" not in names
 
+    def test_alias_without_a_version_is_the_package_it_names(self, tmp_path):
+        self._write(
+            tmp_path / "package.json",
+            {
+                "name": "host",
+                "dependencies": {
+                    "local-name": "npm:real-lib",
+                    # A tag of the package itself for one package manager.
+                    "tagged": "npm:latest",
+                    "plain": "npm:^1.0.0",
+                },
+            },
+        )
+        deps, _ = discover_npm_dependencies(tmp_path)
+        assert [(d.name, d.version_constraint) for d in deps] == [
+            ("real-lib", ""),
+            ("tagged", "npm:latest"),
+            ("plain", "npm:^1.0.0"),
+        ]
+
     def test_skips_workspace_local_specs(self, tmp_path):
         """A ``workspace:`` spec for a package of the scanned tree, and a
         ``file:`` / ``link:`` spec that names a directory the scan walks, is

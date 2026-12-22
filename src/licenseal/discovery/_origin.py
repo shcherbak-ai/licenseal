@@ -240,11 +240,26 @@ def same_source(
     return False
 
 
+def written_path(path: str) -> str:
+    """A path as a file writes it, without a ``file:`` scheme and its host.
+
+    Text only: nothing is looked up on disk.
+    """
+    written = path.strip()
+    if written.startswith("file:"):
+        written = written[len("file:") :]
+        if written.startswith("//"):
+            # ``file://<host>/<path>``: the host, usually empty, is not part
+            # of the path.
+            written = "/" + written[2:].partition("/")[2]
+    return written or "."
+
+
 def path_origin(path: str, base_dir: Path, scan_root: Path) -> str | None:
     """Origin of a path dependency, or ``None`` when it is the project's own code.
 
-    ``path`` is as written in a file that lives in ``base_dir``; a ``file:``
-    scheme is dropped. A relative path is resolved against ``base_dir``. It
+    ``path`` is as written in a file that lives in ``base_dir`` (see
+    :func:`written_path`). A relative path is resolved against ``base_dir``. It
     is part of the scanned project, and not a dependency row, only when it
     lands on a directory inside ``scan_root`` that the scan walks. Every
     other path is returned as written: one outside ``scan_root``, a file (an
@@ -256,14 +271,7 @@ def path_origin(path: str, base_dir: Path, scan_root: Path) -> str | None:
     on Windows the first filesystem call on such a path can reach a network
     share. It is reported as written.
     """
-    written = path.strip()
-    if written.startswith("file:"):
-        written = written[len("file:") :]
-        if written.startswith("//"):
-            # ``file://<host>/<path>``: the host, usually empty, is not part
-            # of the path.
-            written = "/" + written[2:].partition("/")[2]
-    written = written or "."
+    written = written_path(path)
     normalized = written.replace("\\", "/")
     if is_rooted(normalized):
         return written

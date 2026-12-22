@@ -4,37 +4,32 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from typing import Any, cast
 
 import httpx
 
-from licenseal.analysis.spdx import all_apply_reading, normalize_license
+from licenseal.analysis.spdx import all_apply_reading, normalize_license, read_license_array
+from licenseal.discovery.npm._specs import declared_package, published_spec_origin
 from licenseal.models import Dependency, DependencyGroup, Ecosystem, LicenseInfo
 from licenseal.resolvers.deps_dev import resolve_via_deps_dev_stable_get
 from licenseal.resolvers.http import (
     NO_KNOWN_404,
     Fetcher,
     fetch_registry_json,
+    object_field,
     quote_coordinate,
 )
 from licenseal.resolvers.version_selection import resolve_npm_spec
 
 _NPM_REGISTRY_URL = "https://registry.npmjs.org"
-_PINNED_VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)$")
+# A prerelease (``-rc.1``), build metadata (``+build.5``), or the first and
+# then the second may follow the three numbers.
+_PINNED_VERSION_RE = re.compile(
+    r"v?(\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?)", re.ASCII
+)
 
 # Characters the names of packages published before npm's current naming rules
 # may hold; the registry is asked for them as written.
 _LEGACY_NAME_CHARACTERS = "!'()*"
-
-# npm package-alias syntax: a dep can be declared under any name with the
-# value ``npm:<target-name>@<spec>``. Common in monorepos that vendor two
-# majors of the same lib under different local names, or in legacy/CJS-
-# compatibility shims that pin the CJS-build major of a now-ESM package.
-# The alias name has no registry entry; only the target does. Walker code
-# must look up the target, not the alias, or every aliased dep 404s.
-# Scoped-target form (``npm:@scope/name@spec``) is supported via the
-# ``@?`` in the group.
-_NPM_ALIAS_RE = re.compile(r"^npm:(@?[^@\s]+(?:/[^@\s]+)?)@(.+)$")
 
 
 def _package_url(name: str) -> str:
@@ -57,19 +52,6 @@ def _version_url(name: str, version: str) -> str:
     ``+`` before a version's build metadata is sent as written.
     """
     return f"{_package_url(name)}/{quote_coordinate(version, safe='+')}"
-
-
-def _unpack_npm_alias(name: str, spec: str) -> tuple[str, str]:
-    """Resolve npm alias syntax to (target_name, target_spec).
-
-    For non-alias specs, returns ``(name, spec)`` unchanged. The license a
-    transitive carries belongs to the underlying package, so report under
-    the target name; the alias is purely the parent's local naming choice.
-    """
-    match = _NPM_ALIAS_RE.match(spec.strip())
-    if not match:
-        return name, spec
-    return match.group(1), match.group(2)
 
 
 def _extract_pinned_version(version_constraint: str) -> str | None:
@@ -142,32 +124,33 @@ def _extract_homepage_url(data: dict) -> str:
     return ""
 
 
-def _extract_legacy_licenses(raw: object) -> str:
-    """Pull a license string from the pre-modern `licenses` (plural) field.
+def _read_legacy_licenses(raw: object) -> tuple[str, str, str]:
+    """Read the pre-modern ``licenses`` (plural) field.
 
     npm's pre-CommonJS-era convention published license metadata as
-    ``"licenses": [{"type": "MIT", "url": "..."}]`` (or a bare single dict).
-    Many old-but-still-used packages never switched to the modern singular
-    ``"license"`` string. Multi-entry arrays express dual licensing as OR.
+    ``"licenses": [{"type": "MIT", "url": "..."}]``, as one such object, or
+    with plain strings in their place. Many old-but-still-used packages never
+    switched to the modern singular ``"license"`` string. Several entries
+    express dual licensing: they are a choice.
+
+    Returns ``(license_raw, license_id, all_apply_license_id)``. Each entry is
+    read by itself, so nothing written in one reaches the entries beside it,
+    and an entry that is a list with no defined meaning (``MIT, ISC``) keeps
+    its two readings. An entry that names no license leaves the whole field
+    unread: the entries beside it do not say what it says.
     """
-    if isinstance(raw, dict):
-        entries: list[object] = [raw]
-    elif isinstance(raw, list):
-        entries = raw
-    else:
-        return ""
-    ids: list[str] = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        value = cast("dict[str, Any]", entry).get("type", "")
-        if isinstance(value, str) and value.strip():
-            ids.append(value.strip())
-    if not ids:
-        return ""
-    if len(ids) == 1:
-        return ids[0]
-    return "(" + " OR ".join(ids) + ")"
+    entries = raw if isinstance(raw, list) else [raw]
+    types = [entry.get("type") if isinstance(entry, dict) else entry for entry in entries]
+    names = [value.strip() for value in types if isinstance(value, str)]
+    if not names or len(names) != len(types) or not all(names):
+        return "", "UNKNOWN", ""
+    all_apply = [all_apply_reading(name) for name in names]
+    both = [reading or name for reading, name in zip(all_apply, names, strict=True)]
+    return (
+        names[0] if len(names) == 1 else "(" + " OR ".join(names) + ")",
+        read_license_array(names)[0],
+        read_license_array(both)[0] if any(all_apply) else "",
+    )
 
 
 def _resolve_version(
@@ -175,18 +158,20 @@ def _resolve_version(
 ) -> tuple[str, dict | None]:
     """Resolve ``spec`` to a version of ``name``: ``(version, response read for it)``.
 
-    A pinned spec is returned as written, with no request. No spec at all is
-    the version the ``latest`` dist-tag names, read from that version's
-    document. Anything else is a dist-tag or a range, resolved on the package
-    document (:func:`resolve_npm_spec`). The response that was read is
-    returned beside the version for the caller to go on reading.
+    A pinned spec is returned as written, with no request, unless it holds
+    build metadata: npm publishes a version without it, so the spelling the
+    package document lists is the one to look up. No spec at all is the
+    version the ``latest`` dist-tag names, read from that version's document.
+    Anything else is a dist-tag or a range, resolved on the package document
+    (:func:`resolve_npm_spec`). The response that was read is returned beside
+    the version for the caller to go on reading.
 
     The version is ``""`` when there is none to report: the lookup failed,
     the spec cannot be read, or no listed version satisfies it. The walker
     and the license resolver both resolve through here.
     """
-    pinned = _extract_pinned_version(spec)
-    if pinned:
+    pinned = _extract_pinned_version(spec) or ""
+    if pinned and "+" not in pinned:
         return pinned, None
     if not spec.strip():
         latest = fetcher(_version_url(name, "latest"), client)
@@ -194,8 +179,8 @@ def _resolve_version(
         return (version if isinstance(version, str) else ""), latest
     package_data = fetcher(_package_url(name), client)
     if package_data is None:
-        return "", None
-    return resolve_npm_spec(package_data, spec), package_data
+        return pinned, None
+    return resolve_npm_spec(package_data, pinned or spec) or pinned, package_data
 
 
 def _version_entry(package_data: dict | None, version: str) -> dict | None:
@@ -264,7 +249,6 @@ def resolve_npm_license(
             from_registry=False,
         )
 
-    raw_license = ""
     described = data.get("version")
     resolved_version = described if isinstance(described, str) else ""
     repository_url = _extract_repository_url(data)
@@ -275,30 +259,28 @@ def resolve_npm_license(
     license_val = data.get("license", "")
     if isinstance(license_val, dict):
         license_val = license_val.get("type")
-    if isinstance(license_val, str):
-        raw_license = license_val
+    raw_license = license_val if isinstance(license_val, str) else ""
+    license_id = normalize_license(raw_license)
+    # npm defines ``license`` as an SPDX expression: ``,`` and ``/`` between
+    # licenses have no meaning there.
+    all_apply_license_id = all_apply_reading(raw_license)
 
     # Legacy npm metadata used a `licenses` array (or single dict) instead of
     # the modern `license` string. Many packages published before the
     # convention change still ship the plural-form metadata; without this
     # fallback they classify as UNKNOWN despite declaring a license.
-    # Multiple entries express dual-licensing as OR (consumer picks).
     if not raw_license:
-        raw_license = _extract_legacy_licenses(data.get("licenses"))
-
-    normalized = normalize_license(raw_license)
+        raw_license, license_id, all_apply_license_id = _read_legacy_licenses(data.get("licenses"))
 
     return LicenseInfo(
         dependency=dep,
-        license_id=normalized,
+        license_id=license_id,
         license_raw=raw_license,
         repository_url=repository_url,
         homepage_url=homepage_url,
         resolved_version=resolved_version,
         from_registry=True,
-        # npm defines ``license`` as an SPDX expression: ``,`` and ``/``
-        # between licenses have no meaning there.
-        all_apply_license_id=all_apply_reading(raw_license),
+        all_apply_license_id=all_apply_license_id,
     )
 
 
@@ -320,10 +302,17 @@ def fetch_npm_dependencies(
     version-specific metadata. ``devDependencies`` are skipped (callers
     handle dev filtering at the orchestrator level via ``--dev``).
 
+    A peer dependency that ``peerDependenciesMeta`` marks optional is not a
+    requirement: npm does not install it for this package.
+
+    A spec that names a git repository, a URL, or a path is a child with that
+    origin and no constraint. It is not the registry package of its name.
+
     ``complete`` is False when the dependency list could not be determined:
-    the fetch failed, or one of those fields is present and is not an
-    object. The fields that could be read are returned all the same. A field
-    that is absent or ``null`` declares nothing.
+    the fetch failed, one of those fields is present and is not an object, or
+    an entry has no name or no spec that is a string. Whatever could be read
+    is returned all the same. A field that is absent or ``null`` declares
+    nothing.
 
     Children inherit ``parent_group``: a transitive only reachable through
     a devDep stays in the dev group so the dev → warning downgrade applies
@@ -339,6 +328,7 @@ def fetch_npm_dependencies(
     complete = True
     out: list[Dependency] = []
     seen: set[str] = set()
+    peer_meta = object_field(data, "peerDependenciesMeta")
     fields: list[str] = ["dependencies"]
     if include_peer:
         fields.append("peerDependencies")
@@ -351,19 +341,28 @@ def fetch_npm_dependencies(
         if not isinstance(deps_dict, dict):
             complete = False
             continue
-        for dep_name, raw_spec in deps_dict.items():
-            if not isinstance(dep_name, str) or dep_name in seen:
+        for dep_name, spec in deps_dict.items():
+            if (
+                field_name == "peerDependencies"
+                and object_field(peer_meta, dep_name).get("optional") is True
+            ):
+                continue
+            if not dep_name or not isinstance(spec, str):
+                complete = False
+                continue
+            if dep_name in seen:
                 continue
             seen.add(dep_name)
-            spec = raw_spec if isinstance(raw_spec, str) else ""
-            target_name, target_spec = _unpack_npm_alias(dep_name, spec)
+            target_name, target_spec = declared_package(dep_name, spec)
+            origin = published_spec_origin(target_spec)
             out.append(
                 Dependency(
                     name=target_name,
-                    version_constraint=target_spec,
+                    version_constraint="" if origin else target_spec,
                     ecosystem=Ecosystem.NPM,
                     group=parent_group,
                     depth=parent_depth + 1,
+                    origin=origin,
                 )
             )
     return out, complete

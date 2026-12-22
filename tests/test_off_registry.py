@@ -29,7 +29,7 @@ from licenseal.discovery._origin import (
 )
 from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery._walk import scan_scope
-from licenseal.discovery.npm._specs import npm_spec_origin
+from licenseal.discovery.npm._specs import npm_spec_origin, published_spec_origin
 from licenseal.discovery.r._remotes import read_remotes
 from licenseal.models import Dependency, Ecosystem, LicenseInfo
 from licenseal.review import (
@@ -1788,6 +1788,80 @@ class TestNpmManifestSpecs:
             ("shared", "", "MIT", "a/package.json"),
             ("shared", "git+https://github.com/team/shared@abc", "UNKNOWN", "b/package.json"),
         ]
+
+
+class TestNpmPublishedSpecs:
+    """What a package on the registry declares from outside it."""
+
+    @staticmethod
+    def _mock_parent(document: dict[str, object]) -> None:
+        meta = {"name": "parent", "version": "1.0.0", "license": "MIT"} | document
+        for path, body in (("parent", {"versions": {"1.0.0": meta}}), ("parent/1.0.0", meta)):
+            respx.get(f"https://registry.npmjs.org/{path}").mock(
+                return_value=httpx.Response(200, json=body)
+            )
+
+    @respx.mock
+    @pytest.mark.parametrize("field", ["dependencies", "optionalDependencies", "peerDependencies"])
+    def test_requirement_from_outside_the_registry_is_unknown_without_a_lookup(
+        self, tmp_path, field
+    ):
+        _npm_manifest(tmp_path, {"parent": "^1.0.0"})
+        self._mock_parent(
+            {
+                field: {
+                    "git-fork": "git+https://tok3n@git.example.org/team/git-fork.git#v1.2.0",
+                    "hub-fork": "team/hub-fork",
+                    "tarball-fork": "https://dl.example.org/tarball-fork-1.0.0.tgz",
+                    "bundled": "file:./vendor/bundled",
+                }
+            }
+        )
+        # The public registry owns every one of these names.
+        for name in ("git-fork", "hub-fork", "tarball-fork", "bundled"):
+            _mock_npm_package(name, "9.9.9", "MIT")
+        result, data = _check_json(tmp_path)
+        assert result.exit_code == 1
+        rows = _rows(data)
+        assert {
+            name: (row["license"], row["resolved_version"], row["origin"])
+            for name, row in rows.items()
+        } == {
+            "parent": ("MIT", "1.0.0", ""),
+            "git-fork": (
+                "UNKNOWN",
+                "",
+                "git+https://git.example.org/team/git-fork.git@v1.2.0",
+            ),
+            "hub-fork": ("UNKNOWN", "", "git+https://github.com/team/hub-fork"),
+            "tarball-fork": ("UNKNOWN", "", "https://dl.example.org/tarball-fork-1.0.0.tgz"),
+            "bundled": ("UNKNOWN", "", "./vendor/bundled"),
+        }
+        assert rows["git-fork"]["direct_ancestors"] == ["parent"]
+        assert _requests_mentioning("git-fork", "hub-fork", "tarball-fork", "bundled") == []
+        assert "tok3n" not in result.output
+
+    @respx.mock
+    def test_registry_package_of_the_same_name_is_another_row(self, tmp_path):
+        _npm_manifest(tmp_path, {"parent": "^1.0.0", "shared": "^1.0.0"})
+        self._mock_parent({"dependencies": {"shared": "github:team/shared#abc"}})
+        _mock_npm_package("shared", "1.0.0", "MIT")
+        _, data = _check_json(tmp_path)
+        assert sorted(
+            (d["name"], d["origin"], d["license"], d["direct_ancestors"])
+            for d in data["dependencies"]
+        ) == [
+            ("parent", "", "MIT", []),
+            ("shared", "", "MIT", []),
+            ("shared", "git+https://github.com/team/shared@abc", "UNKNOWN", ["parent"]),
+        ]
+
+    def test_no_path_on_this_machine_is_looked_at(self, monkeypatch):
+        touched = _record_path_io(monkeypatch, "lib")
+        paths = ["../lib", "./lib", "//example.invalid/lib", r"\\example.invalid\lib", "~/lib"]
+        assert [published_spec_origin(path) for path in paths] == paths
+        assert [published_spec_origin(f"file:{path}") for path in paths] == paths
+        assert touched == []
 
 
 class TestPnpmLockOffRegistry:

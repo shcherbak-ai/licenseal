@@ -60,11 +60,6 @@ from licenseal.resolvers.npm_registry import (
     _extract_homepage_url as extract_npm_homepage_url,
 )
 from licenseal.resolvers.npm_registry import (
-    _extract_legacy_licenses,
-    fetch_npm_dependencies,
-    resolve_npm_license,
-)
-from licenseal.resolvers.npm_registry import (
     _extract_pinned_version as extract_npm_pinned_version,
 )
 from licenseal.resolvers.npm_registry import (
@@ -72,6 +67,11 @@ from licenseal.resolvers.npm_registry import (
 )
 from licenseal.resolvers.npm_registry import (
     _normalize_repository_url as normalize_npm_repository_url,
+)
+from licenseal.resolvers.npm_registry import (
+    _read_legacy_licenses,
+    fetch_npm_dependencies,
+    resolve_npm_license,
 )
 from licenseal.resolvers.pypi import (
     _compare_strings,
@@ -912,6 +912,7 @@ class TestNpmRegistryResolver:
             (" =18.2.0 ", "18.2.0"),
             ("=18.2.0-rc.1", "18.2.0-rc.1"),
             ("=18.2.0+build.5", "18.2.0+build.5"),
+            ("18.2.0-rc.1+build.5", "18.2.0-rc.1+build.5"),
             # How a lockfile entry is written here.
             ("==18.2.0", "18.2.0"),
         ],
@@ -938,10 +939,48 @@ class TestNpmRegistryResolver:
             "= =18.2.0",
             "===18.2.0",
             "=latest",
+            "18.2.0+build.5+more",
         ],
     )
     def test_anything_but_one_exact_version_is_not_pinned(self, spec):
         assert extract_npm_pinned_version(spec) is None
+
+    @respx.mock
+    @pytest.mark.parametrize("spec", ["1.0.0-rc.1+build.5", "=1.0.0-rc.1+build.5"])
+    def test_pin_with_build_metadata_is_the_release_published_without_it(self, spec):
+        # npm drops build metadata from a version when it publishes it.
+        release = {"version": "1.0.0-rc.1", "license": "GPL-3.0-only"}
+        latest = {"version": "2.0.0", "license": "MIT"}
+        respx.get("https://registry.npmjs.org/pkg-a").mock(
+            return_value=httpx.Response(
+                200, json={"versions": {"1.0.0-rc.1": release, "2.0.0": latest}}
+            )
+        )
+        respx.get("https://registry.npmjs.org/pkg-a/1.0.0-rc.1").mock(
+            return_value=httpx.Response(200, json=release)
+        )
+        with httpx.Client() as client:
+            info = resolve_npm_license(
+                _npm_dep("pkg-a", spec), client, fetcher=RegistryCache().fetch
+            )
+        assert (info.license_id, info.resolved_version) == ("GPL-3.0-only", "1.0.0-rc.1")
+
+    @respx.mock
+    def test_pin_with_build_metadata_is_looked_up_as_written_when_no_release_matches(self):
+        release = {"version": "1.0.0+build.5", "license": "MIT"}
+        packages = respx.get("https://registry.npmjs.org/pkg-a").mock(
+            return_value=httpx.Response(503)
+        )
+        respx.get("https://registry.npmjs.org/pkg-a/1.0.0+build.5").mock(
+            return_value=httpx.Response(200, json=release)
+        )
+        dep = _npm_dep("pkg-a", "1.0.0+build.5")
+        with patch("licenseal.resolvers.http.time.sleep"), httpx.Client() as client:
+            unlisted = resolve_npm_license(dep, client, fetcher=RegistryCache().fetch)
+            packages.mock(return_value=httpx.Response(200, json={"versions": {"2.0.0": {}}}))
+            unmatched = resolve_npm_license(dep, client, fetcher=RegistryCache().fetch)
+        for info in (unlisted, unmatched):
+            assert (info.license_id, info.resolved_version) == ("MIT", "1.0.0+build.5")
 
     def test_normalize_repository_url_variants(self):
         assert normalize_npm_repository_url("git+https://github.com/org/repo.git#main") == (
@@ -1602,6 +1641,138 @@ class TestFetchNpmDependencies:
             "@scope/pkg": "^1.0",
             "normal-pkg": "^1.0.0",
         }
+
+    @staticmethod
+    def _children(document: dict) -> tuple[list[tuple[str, str, str]], bool]:
+        """``(name, constraint, origin)`` of each child ``pkg-a 1.0.0`` declares."""
+        respx.get("https://registry.npmjs.org/pkg-a/1.0.0").mock(
+            return_value=httpx.Response(200, json=document)
+        )
+        with httpx.Client() as client:
+            deps, complete = fetch_npm_dependencies(
+                "pkg-a", "1.0.0", client, parent_depth=0, fetcher=RegistryCache().fetch
+            )
+        return [(d.name, d.version_constraint, d.origin) for d in deps], complete
+
+    @respx.mock
+    def test_alias_without_a_version_names_the_real_package(self):
+        # What the alias is called says nothing about the package behind it.
+        dependencies = {
+            "local-name": "npm:real-lib",
+            "scoped-name": "npm:@scope/real-lib",
+            # A tag of the package itself, or an alias of the package "next":
+            # two package managers read it differently.
+            "tagged": "npm:next",
+        }
+        assert self._children({"dependencies": dependencies}) == (
+            [
+                ("real-lib", "", ""),
+                ("@scope/real-lib", "", ""),
+                ("tagged", "npm:next", ""),
+            ],
+            True,
+        )
+
+    @respx.mock
+    def test_spec_with_a_very_long_run_of_slashes_is_read_in_linear_time(self):
+        started = time.process_time()
+        children, complete = self._children(
+            {"dependencies": {"long": "npm:" + "a/" * 100_000, "short": "^1.0.0"}}
+        )
+        assert time.process_time() - started < 2.0
+        assert complete is True
+        assert children[1] == ("short", "^1.0.0", "")
+
+    @respx.mock
+    def test_dependencies_that_are_not_registry_packages_carry_their_origin(self):
+        dependencies = {
+            "from-git": "git+https://tok3n@git.example.org/team/from-git.git#v1.2.0",
+            "from-hub": "team/from-hub#main",
+            "from-url": "https://dl.example.org/from-url-1.0.0.tgz?token=s3cret",
+            "from-dir": "file:../from-dir",
+            "from-archive": "./vendor/from-archive.tgz",
+            "aliased": "npm:real-name@github:team/aliased",
+            "from-registry": "^1.0.0",
+        }
+        assert self._children({"dependencies": dependencies}) == (
+            [
+                ("from-git", "", "git+https://git.example.org/team/from-git.git@v1.2.0"),
+                ("from-hub", "", "git+https://github.com/team/from-hub@main"),
+                ("from-url", "", "https://dl.example.org/from-url-1.0.0.tgz"),
+                ("from-dir", "", "../from-dir"),
+                ("from-archive", "", "./vendor/from-archive.tgz"),
+                ("real-name", "", "git+https://github.com/team/aliased"),
+                ("from-registry", "^1.0.0", ""),
+            ],
+            True,
+        )
+
+    @respx.mock
+    def test_optional_peer_is_not_a_requirement(self):
+        document = {
+            "optionalDependencies": {"both-ways": "^4.0.0"},
+            "peerDependencies": {
+                "required": "^1.0.0",
+                "optional": "^2.0.0",
+                "not-optional": "^3.0.0",
+                "both-ways": "^4.0.0",
+                "odd-meta": "^5.0.0",
+            },
+            "peerDependenciesMeta": {
+                "optional": {"optional": True},
+                "not-optional": {"optional": False},
+                "both-ways": {"optional": True},
+                "odd-meta": "optional",
+            },
+        }
+        children, complete = self._children(document)
+        assert complete is True
+        assert {name for name, _, _ in children} == {
+            "required",
+            "not-optional",
+            "both-ways",
+            "odd-meta",
+        }
+
+    @respx.mock
+    @pytest.mark.parametrize("meta", [None, [], "all", {"optional": True}])
+    def test_peer_is_a_requirement_when_the_field_marks_none(self, meta):
+        document = {"peerDependencies": {"peer": "^1.0.0"}, "peerDependenciesMeta": meta}
+        assert self._children(document) == ([("peer", "^1.0.0", "")], True)
+
+    @respx.mock
+    @pytest.mark.parametrize("spec", [{"version": "^1.0.0"}, ["^1.0.0"], 1, True, None])
+    def test_entry_without_a_spec_is_unread(self, spec):
+        # With no spec the entry would stand for the latest release.
+        children, complete = self._children({"dependencies": {"odd": spec, "plain": "^1.0.0"}})
+        assert (children, complete) == ([("plain", "^1.0.0", "")], False)
+
+    @respx.mock
+    def test_entry_without_a_name_is_unread(self):
+        children, complete = self._children({"dependencies": {"": "^1.0.0", "plain": "^1.0.0"}})
+        assert (children, complete) == ([("plain", "^1.0.0", "")], False)
+
+    @respx.mock
+    @pytest.mark.parametrize("name", ["pkg-a", "@scope/pkg-a"])
+    def test_version_document_with_a_versions_field_of_its_own(self, name):
+        # The document of one version is the package.json its author published.
+        document = {
+            "version": "1.0.0",
+            "license": "MIT",
+            "versions": {"node": ">=18"},
+            "dependencies": {"child": "^1.0.0"},
+        }
+        respx.get(f"https://registry.npmjs.org/{name}/1.0.0").mock(
+            return_value=httpx.Response(200, json=document)
+        )
+        cache = RegistryCache()
+        with httpx.Client() as client:
+            deps, complete = fetch_npm_dependencies(
+                name, "1.0.0", client, parent_depth=0, fetcher=cache.fetch
+            )
+            info = resolve_npm_license(_npm_dep(name, "1.0.0"), client, fetcher=cache.fetch)
+        assert ([d.name for d in deps], complete) == (["child"], True)
+        assert (info.license_id, info.resolved_version) == ("MIT", "1.0.0")
 
     @respx.mock
     def test_children_inherit_parent_group(self):
@@ -2759,19 +2930,42 @@ class TestPyPIEvalMarkers:
 
 
 class TestNpmLegacyLicensesField:
-    def test_non_dict_entries_skipped(self):
-        # Pre-modern `licenses` array sometimes mixes shapes — non-dict
-        # entries must be silently skipped, not crash the resolver.
-        assert (
-            _extract_legacy_licenses([{"type": "MIT"}, "stray-string", {"type": "Apache-2.0"}])
-            == "(MIT OR Apache-2.0)"
-        )
+    @pytest.mark.parametrize(
+        ("field", "license_id", "all_apply"),
+        [
+            pytest.param([{"type": "MIT"}, {"type": "GPL-3.0"}], "GPL-3.0-only OR MIT", "", id="2"),
+            pytest.param(["MIT", {"type": "Apache-2.0"}], "Apache-2.0 OR MIT", "", id="strings"),
+            pytest.param("ISC", "ISC", "", id="one-string"),
+            pytest.param({"type": " ISC "}, "ISC", "", id="one-object"),
+            # An entry that is itself a list keeps the two readings of a list.
+            pytest.param(
+                [{"type": "MIT, GPL-3.0-only"}, {"type": "ISC"}],
+                "GPL-3.0-only OR ISC OR MIT",
+                "GPL-3.0-only AND MIT OR ISC",
+                id="list-in-an-entry",
+            ),
+            # Read by itself, the first entry is no license, and the brackets
+            # it leaves open do not close around the second one.
+            pytest.param(
+                [{"type": "MIT) AND (ISC"}, {"type": "GPL-3.0-only"}],
+                "GPL-3.0-only OR UNKNOWN",
+                "",
+                id="brackets-across-entries",
+            ),
+        ],
+    )
+    def test_entries_are_read_one_by_one(self, field, license_id, all_apply):
+        assert _read_legacy_licenses(field)[1:] == (license_id, all_apply)
 
-    def test_entries_with_empty_or_missing_type_skipped(self):
-        # Dict entries lacking a non-empty string `type` are skipped.
-        assert (
-            _extract_legacy_licenses([{"type": ""}, {"type": "   "}, {"url": "no type here"}]) == ""
-        )
+    @pytest.mark.parametrize(
+        "entry", [5, None, True, ["GPL-3.0"], {}, {"type": 5}, {"type": " "}, {"url": "x"}, ""]
+    )
+    def test_entry_that_names_no_license_leaves_the_field_unread(self, entry):
+        assert _read_legacy_licenses([{"type": "MIT"}, entry]) == ("", "UNKNOWN", "")
+
+    @pytest.mark.parametrize("field", [None, [], {}, 5, True, "", [[]]])
+    def test_field_that_lists_nothing(self, field):
+        assert _read_legacy_licenses(field) == ("", "UNKNOWN", "")
 
 
 class TestOversizedRegistryLicense:
@@ -2831,19 +3025,11 @@ class TestRegistryCacheTrimEdges:
         trimmed = _trim_npm_project({"versions": "junk", "dist-tags": {"latest": "1.0.0"}})
         assert trimmed == {"versions": {}, "dist-tags": {"latest": "1.0.0"}}
 
-    def test_trim_npm_project_skips_non_string_keys(self):
-        # JSON technically forbids non-string keys, but Python dicts can
-        # carry them after a transformation; the trim must filter them out.
-        trimmed = _trim_npm_project(
-            {"versions": {"1.0.0": {"license": "MIT", "version": "1.0.0"}, 42: {}}}
-        )
-        assert set(trimmed["versions"]) == {"1.0.0"}
-
-    def test_trim_npm_project_handles_non_dict_value(self):
-        # If a version key maps to a non-dict (corrupted response), keep an
-        # empty placeholder so callers don't KeyError.
+    def test_trim_npm_project_keeps_a_version_that_is_not_an_object(self):
+        # An empty object in its place would be a release without
+        # dependencies and without a license.
         trimmed = _trim_npm_project({"versions": {"1.0.0": "junk"}})
-        assert trimmed["versions"] == {"1.0.0": {}}
+        assert trimmed["versions"] == {"1.0.0": "junk"}
 
     def test_trim_for_cache_passthrough_for_unknown_host(self):
         # crates.io etc. — bypasses trimming.

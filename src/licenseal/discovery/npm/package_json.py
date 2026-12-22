@@ -13,9 +13,8 @@ from licenseal.discovery._read import (
     typed_field,
 )
 from licenseal.discovery._walk import walk_project_files
-from licenseal.discovery.npm._specs import npm_spec_origin, path_spec
+from licenseal.discovery.npm._specs import declared_package, npm_spec_origin, path_spec
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
-from licenseal.resolvers.npm_registry import _unpack_npm_alias  # noqa: PLC2701
 
 # pnpm / yarn ``workspace:^1`` points at a package of the workspace, not a
 # published one: there is no registry artifact to license-check. A sibling
@@ -100,7 +99,7 @@ def _emit_dep(
     constraint, and is never looked up. One that names the project's own code
     is not emitted.
     """
-    target_name, target_spec = _unpack_npm_alias(name, spec)
+    target_name, target_spec = declared_package(name, spec)
     if spec.startswith(_WORKSPACE_PREFIX):
         target_name, origin = _workspace_sibling(name, spec, manifest_dir, scan_root, local_names)
     else:
