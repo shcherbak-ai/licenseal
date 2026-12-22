@@ -249,7 +249,13 @@ def _select_version(
 
 
 def _license_info(dep: Dependency, data: dict, version: str) -> LicenseInfo:
-    """Build the result from one version's metadata (the v1 and v2 shapes agree)."""
+    """Build the result from one version's metadata (the v1 and v2 shapes agree).
+
+    The version is reported as the document spells it. One that names another
+    version than ``version`` does not change it: its license is an estimate.
+    """
+    described = _resolved_version_from_entry(data)
+    resolved_version = described if _is_version(described, version) else version
     # A gemspec's ``licenses`` array does not say whether its entries are
     # alternatives or all apply, so both readings are kept.
     entries = _license_entries(data.get("licenses"))
@@ -260,9 +266,10 @@ def _license_info(dep: Dependency, data: dict, version: str) -> LicenseInfo:
         license_raw=", ".join(entries),
         repository_url=_extract_repository_url(data),
         homepage_url=_extract_homepage_url(data),
-        resolved_version=_resolved_version_from_entry(data) or version,
+        resolved_version=resolved_version,
         from_registry=True,
         all_apply_license_id=all_apply_license_id,
+        license_estimated=described not in ("", resolved_version),
     )
 
 

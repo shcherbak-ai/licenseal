@@ -399,6 +399,56 @@ class TestRegistriesThatReadEverySpelling:
         assert _rows(_scan(tmp_path, mode)) == {"vendor/lib": ("1.2.0", "MIT", [])}
 
 
+class TestVersionADocumentNames:
+    """The document of a version may spell it otherwise. It never makes it another one."""
+
+    _MANIFESTS = {
+        "npm": (
+            "package.json",
+            '{"dependencies": {"lib": "1.2.0"}}',
+            "https://registry.npmjs.org/lib/1.2.0",
+        ),
+        "pypi": ("requirements.txt", "lib==1.2.0\n", "https://pypi.org/pypi/lib/1.2.0/json"),
+        "gem": (
+            "Gemfile",
+            'gem "lib", "1.2.0"\n',
+            "https://rubygems.org/api/v2/rubygems/lib/versions/1.2.0.json",
+        ),
+    }
+
+    def _row(self, tmp_path: Path, registry: str, named: object) -> tuple[str, str, list[str]]:
+        manifest, text, url = self._MANIFESTS[registry]
+        (tmp_path / manifest).write_text(text, encoding="utf-8")
+        body = {
+            "npm": {"version": named, "license": "MIT"},
+            "pypi": {"info": {"version": named, "license": "MIT"}},
+            "gem": {"number": named, "licenses": ["MIT"], "dependencies": {"runtime": []}},
+        }[registry]
+        respx.get(url).mock(return_value=httpx.Response(200, json=body))
+        return _rows(_scan(tmp_path, "--no-transitive"))["lib"]
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("registry", "named"), [("npm", "1.2.0+build.5"), ("pypi", "1.2"), ("gem", "1.2")]
+    )
+    def test_another_spelling_is_the_published_one(self, tmp_path: Path, registry: str, named: str):
+        assert self._row(tmp_path, registry, named) == (named, "MIT", [])
+
+    @respx.mock
+    @pytest.mark.parametrize("registry", list(_MANIFESTS))
+    @pytest.mark.parametrize("named", ["2.0.0", "x", "1.2.0\u202e"])
+    def test_another_version_leaves_the_pin_as_it_is(
+        self, tmp_path: Path, registry: str, named: str
+    ):
+        # The license is that of whatever the document describes.
+        assert self._row(tmp_path, registry, named) == ("1.2.0", "MIT", ["license"])
+
+    @respx.mock
+    @pytest.mark.parametrize("registry", ["npm", "gem"])
+    def test_document_that_names_none_is_the_one_asked_for(self, tmp_path: Path, registry: str):
+        assert self._row(tmp_path, registry, None) == ("1.2.0", "MIT", [])
+
+
 class TestLockCoverage:
     """``satisfies`` compares versions, so a lockfile covers a pin in any spelling."""
 

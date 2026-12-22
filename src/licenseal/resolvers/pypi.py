@@ -476,8 +476,6 @@ def resolve_python_license(
     spec = dep.version_constraint.strip()
 
     version, project_data = _resolve_version(name, spec, client, fetcher)
-    # The resolved version, once ``data`` is another release standing in for it.
-    stood_in_for = ""
     data: dict | None = None
     latest = object_field(project_data or {}, "info").get("version")
     if version and not spec and version == latest:
@@ -498,11 +496,9 @@ def resolve_python_license(
         # and gets neither.
         release = Version(version)
         if data is None and not_found(url) and release.local is not None:
-            stood_in_for = version
             url = _release_url(name, release.public)
             data = fetcher(url, client)
         if data is None and not_found(url):
-            stood_in_for = version
             if project_data is None:
                 project_data = fetcher(_project_url(name), client)
             data = project_data
@@ -533,9 +529,9 @@ def resolve_python_license(
     # The release the license is read for: the one ``data`` describes, until
     # another answers below.
     license_version: object = described if isinstance(described, str) else ""
-    # A stand-in is read in place of the resolved release, which stays the
-    # version reported, as it does when the response names none.
-    resolved_version = stood_in_for or (described if isinstance(described, str) else "") or version
+    # The version is reported as the response spells it. One that names none or
+    # another, as that of a stand-in does, does not change it.
+    resolved_version = str(described) if _same_release(described, version) else version
     repository_url = _extract_repository_url(info)
     homepage_url = _extract_homepage_url(info)
 

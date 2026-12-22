@@ -658,9 +658,9 @@ class TestResolvedVersionFallbacks:
         respx.get(_rubygems_version_url("x", "1.0")).mock(
             return_value=httpx.Response(
                 200,
-                json={"licenses": ["MIT"], "version": "1.0.1"},
+                json={"licenses": ["MIT"], "version": "1.0.0"},
             )
         )
         with httpx.Client() as client:
             info = resolve_ruby_license(_ruby_dep("x", "==1.0"), client)
-        assert info.resolved_version == "1.0.1"
+        assert info.resolved_version == "1.0.0"

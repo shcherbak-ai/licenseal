@@ -277,9 +277,12 @@ def resolve_npm_license(
             from_registry=False,
         )
 
-    # A document that names no version is still the one asked for.
-    described = data.get("version")
-    resolved_version = (described if isinstance(described, str) else "") or version
+    # The version is reported as the document spells it. One that names none is
+    # still the one asked for, and one that names another does not change it:
+    # its license is an estimate.
+    stated = data.get("version")
+    described = stated if isinstance(stated, str) else ""
+    resolved_version = described if _is_version(described, version) else version
     repository_url = _extract_repository_url(data)
     homepage_url = _extract_homepage_url(data)
 
@@ -314,6 +317,7 @@ def resolve_npm_license(
         from_registry=True,
         all_apply_license_id=all_apply_license_id,
         second_readings=second_readings,
+        license_estimated=described not in ("", resolved_version),
     )
 
 
