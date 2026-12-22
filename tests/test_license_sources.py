@@ -1475,6 +1475,23 @@ class TestSecondSourceBesideAnUnreadableDeclaration:
         self._assert_violation(tmp_path, "Acme terms")
 
     @respx.mock
+    def test_pypi_family_beside_a_list_of_classifiers(self, tmp_path):
+        _pypi_project(tmp_path)
+        classifiers = [
+            "License :: OSI Approved :: Artistic License",
+            "License :: OSI Approved :: GNU General Public License v2 or later (GPLv2+)",
+        ]
+        _mock_pypi({"license": "Artistic License", "classifiers": classifiers})
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["verdict"]) == ("Artistic", "unknown")
+        assert dep["reason"].startswith(
+            "dep declares 'Artistic License', which names a license family without a version, "
+            "and a second source of its metadata (a classifier, a license URL or a license "
+            "scan) names Artistic OR GPL-2.0-or-later — dep lists several licenses "
+        )
+
+    @respx.mock
     def test_pypi_field_beside_a_list(self, tmp_path):
         _pypi_project(tmp_path)
         _mock_pypi({"license_expression": ["MIT"], "license": "GPL-3.0-only"})

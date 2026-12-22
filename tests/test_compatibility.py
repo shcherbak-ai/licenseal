@@ -1902,6 +1902,57 @@ class TestLicenseFamilyWithoutAVersion:
         assert result.verdict == verdict
         assert (f" names {second}" in result.reason) == (second != family)
 
+    @pytest.mark.parametrize(
+        ("license_id", "declared"),
+        [
+            ("LGPL", "names a license family without a version"),
+            ("LGPL AND MIT", "names a license family without a version"),
+            ("LGPL WITH Classpath-exception-2.0", "names a license family without a version"),
+            # Something else in it was not read.
+            ("LGPL AND UNKNOWN", "did not resolve to a recognized license"),
+            ("LGPL WITH Commons-Clause", "did not resolve to a recognized license"),
+            ("UNKNOWN", "did not resolve to a recognized license"),
+        ],
+    )
+    def test_reason_beside_a_second_source_says_what_is_declared(self, license_id, declared):
+        info = _make_license_info(license_id)
+        info.license_raw = "Declared Terms"
+        info.second_readings = ("GPL-3.0-only", "")
+        result = check_compatibility("GPL-2.0-only", info)
+        assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
+        assert result.reason.startswith(
+            f"pkg declares 'Declared Terms', which {declared}, and a second source of its "
+            "metadata (a classifier, a license URL or a license scan) names GPL-3.0-only — "
+        )
+
+    @pytest.mark.parametrize(
+        ("license_id", "unavoidable"),
+        [
+            ("LGPL AND MIT", "LGPL, stated without a version"),
+            ("GPL AND LGPL", "GPL, LGPL, stated without a version"),
+            (
+                "LGPL WITH Classpath-exception-2.0",
+                "LGPL WITH Classpath-exception-2.0, stated without a version",
+            ),
+            (
+                "GPL-2.0-only WITH Commons-Clause AND LGPL",
+                "GPL-2.0-only WITH Commons-Clause, which did not resolve to a recognized "
+                "license, nor LGPL, stated without a version",
+            ),
+            (
+                "GPL-2.0-only AND LGPL WITH Commons-Clause",
+                "LGPL WITH Commons-Clause, which did not resolve to a recognized license",
+            ),
+        ],
+    )
+    def test_reason_names_the_family_that_a_compound_binds(self, license_id, unavoidable):
+        result = check_compatibility("GPL-2.0-only", _make_license_info(license_id))
+        assert result.verdict == CompatibilityVerdict.UNKNOWN
+        assert result.reason == (
+            f"pkg uses {license_id}; the consumer cannot avoid {unavoidable} — manual review "
+            "required"
+        )
+
     def test_is_no_project_license(self):
         assert not is_recognised_project_license("GPL")
         assert is_recognised_project_license("GPL-3.0")

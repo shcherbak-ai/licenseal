@@ -22,6 +22,7 @@ from licenseal.analysis.spdx import (
     is_listed_license,
     licenses_of_family,
     malformed_expression_conjunction,
+    names_only_listed_licenses,
     normalize_license,
     unresolved_list_readings,
     unresolved_operand_expression,
@@ -1062,23 +1063,47 @@ def _unresolved_and_reason(license_info: LicenseInfo, unresolved: list[str]) -> 
     branch can be elected)."""
     name = license_info.dependency.name
     dep_license = license_info.effective_license_id
-    arms = ", ".join(unresolved)
+    versionless = [term for term in unresolved if _is_versionless(term)]
+    unread = [term for term in unresolved if term not in versionless]
+    unavoidable = []
+    if unread:
+        unavoidable.append(f"{', '.join(unread)}, which did not resolve to a recognized license")
+    if versionless:
+        unavoidable.append(f"{', '.join(versionless)}, stated without a version")
     return (
-        f"{name} uses {dep_license}; the consumer cannot avoid {arms}, which did "
-        f"not resolve to a recognized license — manual review required"
+        f"{name} uses {dep_license}; the consumer cannot avoid {', nor '.join(unavoidable)} "
+        f"— manual review required"
     )
 
 
+def _is_versionless(term: str) -> bool:
+    """True for a license family without a version, alone or with an exception that was read."""
+    return is_family_without_version(split_exception(term)[0]) and not unrecognized_exception(term)
+
+
+def _lacks_only_versions(license_id: str) -> bool:
+    """True when the version of a license family is all that ``license_id`` leaves open."""
+    terms = re.split(r" (?:OR|AND) ", re.sub(r"[()]", "", license_id))
+    unread = [term for term in terms if not names_only_listed_licenses(term)]
+    return bool(unread) and all(map(_is_versionless, unread))
+
+
 def _second_source_reason(license_info: LicenseInfo, judged_reason: str) -> str:
-    """Reason for a verdict that a second source set beside an unreadable declaration.
+    """Reason for a verdict that a second source set beside what the package declares:
+    terms nobody can read, or a license family without a version.
 
     ``judged_reason`` is the reason for the license that source names.
     """
     name = license_info.dependency.name
+    declared = (
+        "names a license family without a version"
+        if _lacks_only_versions(license_info.license_id)
+        else "did not resolve to a recognized license"
+    )
     return (
-        f"{name} declares '{_shown_raw(license_info)}', which did not resolve to a recognized "
-        f"license, and a second source of its metadata (a classifier, a license URL or a "
-        f"license scan) names {license_info.second_readings[0]} — {judged_reason}"
+        f"{name} declares '{_shown_raw(license_info)}', which {declared}, and a second source "
+        f"of its metadata (a classifier, a license URL or a license scan) names "
+        f"{license_info.second_readings[0]} — {judged_reason}"
     )
 
 
