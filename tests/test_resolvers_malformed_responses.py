@@ -9,7 +9,9 @@ resolvers are driven through ``RegistryCache.fetch``, the production wiring.
 
 from __future__ import annotations
 
+import copy
 import json
+from collections.abc import Iterator
 
 import httpx
 import pytest
@@ -23,7 +25,7 @@ from licenseal.resolvers.deps_dev import (
     resolve_go_license,
 )
 from licenseal.resolvers.hex import fetch_hex_dependencies, resolve_hex_license
-from licenseal.resolvers.http import RegistryCache
+from licenseal.resolvers.http import RegistryCache, _trim_for_cache
 from licenseal.resolvers.maven_central import resolve_maven_central_license
 from licenseal.resolvers.npm_registry import fetch_npm_dependencies, resolve_npm_license
 from licenseal.resolvers.nuget import fetch_nuget_dependencies, resolve_nuget_license
@@ -364,6 +366,133 @@ class TestCratesIoFieldOfTheWrongType:
 
 
 _CONTROL_CHARACTER = "pkg\x01a"
+
+
+def _with_one_wrong_value(document: object) -> Iterator[object]:
+    """Copies of ``document``, each with one value in it replaced by one of another type."""
+    for wrong in (None, True, 5, 1.5, "", "text", [], ["text"], [None], {}, {"a": 1}):
+        if type(wrong) is not type(document) or not wrong:
+            yield wrong
+    items = (
+        list(document.items())
+        if isinstance(document, dict)
+        else list(enumerate(document))
+        if isinstance(document, list)
+        else []
+    )
+    for key, value in items:
+        for replaced in _with_one_wrong_value(value):
+            changed = copy.copy(document)
+            changed[key] = replaced
+            yield changed
+
+
+class TestTrimOfAWrongValue:
+    """The cache trims a response before anything has read it. No value in one
+    may raise there, whatever its type and wherever it is."""
+
+    _PACKAGE = {"version": "1.0.0", "license": "MIT", "dependencies": {"b": "1"}}
+    _FILE = {"packagetype": "bdist_wheel", "url": "https://example.org/a.whl", "yanked": False}
+    _RUNTIME = {"dependencies": {"runtime": [{"name": "b", "requirements": ">= 1"}]}}
+
+    @pytest.mark.parametrize(
+        ("url", "document"),
+        [
+            (
+                "https://pypi.org/pypi/pkg-a/json",
+                {
+                    "info": {"version": "1.0.0", "classifiers": ["a"], "requires_dist": ["b"]},
+                    "releases": {"1.0.0": [_FILE]},
+                    "urls": [_FILE],
+                },
+            ),
+            (
+                "https://registry.npmjs.org/pkg-a",
+                {"versions": {"1.0.0": _PACKAGE}, "dist-tags": {"latest": "1.0.0"}},
+            ),
+            ("https://registry.npmjs.org/pkg-a/1.0.0", _PACKAGE | {"versions": {"a": "b"}}),
+            (
+                "https://crates.io/api/v1/crates/pkg-a",
+                {"crate": {"newest_version": "1.0.0"}, "versions": [{"num": "1.0.0"}]},
+            ),
+            (
+                "https://api.deps.dev/v3/systems/MAVEN/packages/a%3Ab/versions/1:dependencies",
+                {
+                    "nodes": [{"versionKey": {"name": "a:b", "version": "1"}, "relation": "SELF"}],
+                    "edges": [{"fromNode": 0, "toNode": 0}],
+                    "error": "",
+                },
+            ),
+            (
+                "https://api.deps.dev/v3/systems/GO/packages/a/versions/v1.0.0",
+                {
+                    "versionKey": {"version": "v1.0.0"},
+                    "licenses": ["MIT"],
+                    "links": [{"label": "SOURCE_REPO", "url": "https://example.org"}],
+                },
+            ),
+            (
+                "https://repo.packagist.org/p2/a/b.json",
+                {"packages": {"a/b": [{"version": "1", "require": {}}]}, "minified": "composer"},
+            ),
+            ("https://rubygems.org/api/v2/rubygems/a/versions/1.json", _RUNTIME),
+            ("https://rubygems.org/api/v1/gems/a.json", _RUNTIME),
+            (
+                "https://hex.pm/api/packages/a",
+                {
+                    "meta": {"licenses": ["MIT"], "links": {}},
+                    "releases": [{"version": "1", "inserted_at": "2024-01-01"}],
+                },
+            ),
+            (
+                "https://hex.pm/api/packages/a/releases/1.0.0",
+                {"requirements": {"b": {"requirement": "~> 1.0", "optional": False}}},
+            ),
+        ],
+        ids=lambda value: value if isinstance(value, str) else "",
+    )
+    def test_json_document(self, url, document):
+        for changed in _with_one_wrong_value(document):
+            # The JSON fetchers return an object or nothing.
+            if isinstance(changed, dict):
+                assert isinstance(_trim_for_cache(url, changed), dict)
+
+    def test_gem_version_number_that_is_not_a_string_is_not_written_back(self):
+        # A nested value the parser still takes can be too deep to write.
+        text = '[{"number": [[[]]]}, {"number": "1.0.0", "summary": "a"}]'
+        trimmed = _trim_for_cache("https://rubygems.org/api/v1/versions/a.json", {"text": text})
+        assert trimmed == {"text": '[{}, {"number": "1.0.0"}]'}
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://repo.maven.apache.org/maven2/g/a/1.0/a-1.0.pom",
+            "https://repo.maven.apache.org/maven2/g/a/maven-metadata.xml",
+            "https://api.nuget.org/v3-flatcontainer/a/1.0/a.nuspec",
+            "https://rubygems.org/api/v1/versions/a.json",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "text",
+        [
+            None,
+            5,
+            "",
+            "text",
+            "\x00",
+            "\ud800",
+            "<a>\ud800</a>",
+            "<a",
+            "<!DOCTYPE a [<!ENTITY b 'c'>]><a>&b;</a>",
+            "[]",
+            "null",
+            "[5, null, [], {}]",
+            '[{"number": 5}, {"number": ["1.0.0"]}, {"number": null}]',
+            '[{"number": "\\ud800"}]',
+        ],
+    )
+    def test_text_document(self, url, text):
+        assert isinstance(_trim_for_cache(url, {"text": text}), dict)
 
 
 class TestCoordinateWithAControlCharacter:

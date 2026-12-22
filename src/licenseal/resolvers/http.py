@@ -1209,7 +1209,9 @@ def _trim_rubygems_versions(data: dict) -> dict:
     Takes and returns the ``{"text": "<JSON array>"}`` shape of
     :func:`fetch_registry_text`: the endpoint answers with an array, which
     the JSON fetcher does not take. A body that is not a JSON array is cached
-    as it is, and the resolver reads it as a gem with no version list.
+    as it is, and the resolver reads it as a gem with no version list. Only a
+    string is written back: a value nested as deep as the parser goes is
+    deeper than the encoder does.
     """
     try:
         entries = json.loads(data.get("text", ""))
@@ -1218,7 +1220,7 @@ def _trim_rubygems_versions(data: dict) -> dict:
     if not isinstance(entries, list):
         return data
     kept = [
-        {k: v for k, v in entry.items() if k in _RUBYGEMS_VERSIONS_KEEP}
+        {k: v for k, v in entry.items() if k in _RUBYGEMS_VERSIONS_KEEP and isinstance(v, str)}
         for entry in entries
         if isinstance(entry, dict)
     ]
