@@ -342,8 +342,11 @@ class TestRMemberNamedByTheCranIndex:
     @respx.mock
     def test_member_that_a_cran_package_depends_on_is_not_a_row(self, tmp_path):
         # The package the project imports depends, by the index, on a name
-        # that is a package of the scanned tree, spelled in another case.
-        _write(tmp_path / "DESCRIPTION", "Package: app\nLicense: MIT\nImports: published\n")
+        # that the project has from the scanned tree, spelled in another case.
+        _write(
+            tmp_path / "DESCRIPTION",
+            "Package: app\nLicense: MIT\nImports: published, corelib\n",
+        )
         _write(tmp_path / "pkgs" / "corelib" / "DESCRIPTION", "Package: corelib\nVersion: 0.1\n")
         self._mock_index(
             "Package: published\nVersion: 1.0.0\nLicense: MIT\nImports: CoreLib, leaf\n\n"

@@ -630,20 +630,10 @@ def resolve_transitive(
         """Split ``seeds`` by the ``origins`` that :func:`_walk_registry` is to apply to them."""
         if ecosystem == Ecosystem.RUST:
             return cargo.scopes(seeds)
-        if ecosystem == Ecosystem.RUBY:
-            own = workspace_gemspec_names(project_path, exclude_paths=exclude_paths)
-        elif ecosystem == Ecosystem.HEX:
-            own = workspace_hex_names(project_path, exclude_paths=exclude_paths)
-        elif ecosystem == Ecosystem.R:
-            own = workspace_r_names(project_path, exclude_paths=exclude_paths)
-        else:
-            return [(seeds, {})]
-        # What a published package requires is a name that states no source:
-        # the project's own package of that name, unless a manifest takes the
-        # name from the registry.
-        stated = {d.identity for d in direct_deps if d.ecosystem == ecosystem and not d.origin}
-        origins: dict[str, str | None] = dict.fromkeys(own - stated)
-        return [(seeds, origins)]
+        parts: dict[frozenset[str], list[Dependency]] = {}
+        for seed in seeds:
+            parts.setdefault(seed.off_registry_names, []).append(seed)
+        return [(part, dict.fromkeys(names)) for names, part in parts.items()]
 
     def _walk(ecosystem: Ecosystem, seeds: list[Dependency]) -> list[Dependency]:
         """Walk the registry from ``seeds``."""

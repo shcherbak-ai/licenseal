@@ -34,8 +34,8 @@ from licenseal.discovery._origin import (
     UNRECORDED,
     git_origin,
     hosted_git_origin,
-    is_own_by_name,
     path_origin,
+    without_own,
 )
 from licenseal.discovery._read import decode_text, record_unread_declaration
 from licenseal.discovery._tokens import UNENDED, UNPAIRED, Kind, Range
@@ -271,11 +271,10 @@ def discover_mix_exs_dependencies(
         filtered += sum(_key(name) in workspace_names for name in mix.own)
         for what in mix.unread:
             record_unread_declaration(mix_exs, what, all_named=what == _UNREAD_ARGUMENT)
-        for dep in mix.deps:
-            if is_own_by_name(dep.identity, dep.origin, workspace_names):
-                filtered += 1
-                continue
-            out.append(dep)
+        own = map(_key, (_app_name(mix.module), *mix.own))
+        kept, by_name = without_own(mix.deps, workspace_names, own)
+        out.extend(kept)
+        filtered += by_name
     return out, filtered
 
 
@@ -312,6 +311,13 @@ def detect_project_license_mix_exs(mix_exs: Path) -> str:
     return "" if "" in licenses else " OR ".join(licenses)
 
 
+def _app_name(module: Module) -> str:
+    """The ``app: :name`` atom of a project, or an empty string."""
+    # ``app: false`` is an option of a dependency.
+    apps = (module.literal(*at) for at in module.labelled("app"))
+    return next(filter(None, apps), "")
+
+
 def workspace_mix_names(
     project_path: Path,
     *,
@@ -327,8 +333,5 @@ def workspace_mix_names(
         text = decode_text(mix_exs)
         if text is None:
             continue
-        module = Module(text)
-        # ``app: false`` is an option of a dependency.
-        apps = (module.literal(*at) for at in module.labelled("app"))
-        names.add(_key(next(filter(None, apps), "")))
+        names.add(_key(_app_name(Module(text))))
     return frozenset(names - {""})

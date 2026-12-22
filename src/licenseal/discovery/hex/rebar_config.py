@@ -38,7 +38,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from pathlib import Path
 
-from licenseal.discovery._origin import UNRECORDED, is_own_by_name
+from licenseal.discovery._origin import UNRECORDED, without_own
 from licenseal.discovery._read import (
     decode_text,
     partly_read_files,
@@ -199,11 +199,9 @@ def discover_rebar_config_dependencies(
         filtered += sum(_key(name) in workspace_names for name in config.own)
         for what in config.unread:
             record_unread_declaration(rebar_config, what)
-        for dep in config.deps:
-            if is_own_by_name(dep.identity, dep.origin, workspace_names):
-                filtered += 1
-                continue
-            out.append(dep)
+        kept, by_name = without_own(config.deps, workspace_names, map(_key, config.own))
+        out.extend(kept)
+        filtered += by_name
     for script, locked in _scripts(project_path, exclude_paths):
         if not (locked and lockfiles_read):
             record_unread_declaration(script, _COMPUTED)

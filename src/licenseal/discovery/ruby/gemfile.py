@@ -39,6 +39,8 @@ reverse-BFS group propagation.
 
 from __future__ import annotations
 
+import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -47,6 +49,7 @@ from licenseal.discovery._origin import (
     git_origin,
     hosted_git_origin,
     is_own_by_name,
+    off_registry_names,
     path_origin,
 )
 from licenseal.discovery._paths import static_path
@@ -61,6 +64,7 @@ from licenseal.discovery.ruby._code import (
     read_string,
     read_strings,
 )
+from licenseal.discovery.ruby.gemspec import read_gemspecs
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Key of a gem name in the name sets and graphs below. Gem names are compared
@@ -163,6 +167,9 @@ class _GemfileReader:
         # The names of the ``path:`` gems inside the scanned directory, which
         # are the project's own code.
         self.own: list[str] = []
+        # The directories they are in, and those of the ``gemspec`` calls, each
+        # with whether every gemspec there is used, which ``glob:`` can narrow.
+        self.own_directories: list[tuple[Path, bool]] = []
         # What could not be read, in the words of a gap.
         self.unread: list[str] = []
         # The sources ``git_source`` defines, each with the text its URL has
@@ -305,7 +312,10 @@ class _GemfileReader:
                 self.unread.append(f"a `{kind}` source that is not a literal")
             return UNRECORDED
         if kind == "path":
-            return path_origin(written, self.gemfile_dir, self.scan_root)
+            origin = path_origin(written, self.gemfile_dir, self.scan_root)
+            if origin is None:
+                self._own_directory(written, call)
+            return origin
         revisions = (self._string(call.options.get(option)) for option in ("ref", "tag", "branch"))
         revision = next(filter(None, revisions), "")
         host = _HOSTED_GIT_OPTIONS.get(kind)
@@ -339,10 +349,17 @@ class _GemfileReader:
 
     def _gemspec(self, call: Call) -> None:
         """``gemspec path: "…"``: the gemspecs of the tree are read, and no others."""
+        directory = "."
         if "path" in call.options:
             directory = self._path(call.options["path"])
             if not directory or path_origin(directory, self.gemfile_dir, self.scan_root):
                 self.unread.append("a `gemspec` call for a directory that is not scanned")
+                return
+        self._own_directory(directory, call)
+
+    def _own_directory(self, written: str, call: Call) -> None:
+        directory = Path(os.path.normpath(self.gemfile_dir / written))
+        self.own_directories.append((directory, "glob" not in call.options))
 
 
 def _parse_gemfile_text(
@@ -357,6 +374,57 @@ def _parse_gemfile_text(
     reader = _GemfileReader(text, source, gemfile_dir, scan_root)
     reader.read()
     return reader
+
+
+def _read_gemfiles(
+    project_path: Path, exclude_paths: frozenset[Path]
+) -> Iterator[tuple[Path, _GemfileReader]]:
+    """Read every ``Gemfile`` and ``gems.rb`` of the tree."""
+    for gemfile in walk_project_files_matching(
+        project_path, lambda name: name in ("Gemfile", "gems.rb"), exclude_paths=exclude_paths
+    ):
+        text = decode_text(gemfile)
+        if text is None:
+            continue
+        source = gemfile.relative_to(project_path).as_posix()
+        gems = _parse_gemfile_text(text, source, gemfile.parent, project_path)
+        if gemfile.name == "Gemfile" or gems.is_gemfile():
+            yield gemfile, gems
+
+
+def off_registry_gems(
+    project_path: Path, *, exclude_paths: frozenset[Path] = frozenset()
+) -> dict[str, frozenset[str]]:
+    """The ``off_registry_names`` of each Gemfile and gemspec, by its ``source``.
+
+    Bundler looks for a gem at the paths of the Gemfile before it asks a
+    server, whoever requires the gem. A path has the gems of each gemspec there
+    and up to two directories below. A gemspec has its own gem, those of the
+    tree that it requires, and what every Gemfile has that takes its gem from a
+    path.
+    """
+    gemspecs = read_gemspecs(project_path, exclude_paths=exclude_paths)
+    in_tree = frozenset(gem.name for gem in gemspecs.values())
+    names: dict[Path, frozenset[str]] = {}
+    bundles: dict[Path, list[frozenset[str]]] = {}
+    for gemfile, gems in _read_gemfiles(project_path, exclude_paths):
+        own = set(map(_key, gems.own))
+        at_paths: set[Path] = set()
+        for gemspec, gem in gemspecs.items():
+            used = [every for path, every in gems.own_directories if path in gemspec.parents[:3]]
+            if used:
+                at_paths.add(gemspec)
+            if any(used):
+                own.add(gem.name)
+        others = [d for d in gems.deps if not is_own_by_name(d.identity, d.origin, in_tree)]
+        own |= {d.identity for d in gems.deps} - {d.identity for d in others}
+        names[gemfile] = off_registry_names(own, others)
+        for gemspec in at_paths:
+            bundles.setdefault(gemspec, []).append(names[gemfile])
+    for gemspec, gem in gemspecs.items():
+        in_every_bundle = frozenset.intersection(*bundles.get(gemspec, [frozenset()]))
+        names[gemspec] = in_every_bundle | {gem.name} | (gem.required & in_tree)
+    return {path.relative_to(project_path).as_posix(): found for path, found in names.items()}
 
 
 def discover_gemfile_dependencies(
@@ -376,16 +444,7 @@ def discover_gemfile_dependencies(
     """
     out: list[Dependency] = []
     filtered = 0
-    for gemfile in walk_project_files_matching(
-        project_path, lambda name: name in ("Gemfile", "gems.rb"), exclude_paths=exclude_paths
-    ):
-        text = decode_text(gemfile)
-        if text is None:
-            continue
-        source = gemfile.relative_to(project_path).as_posix()
-        gems = _parse_gemfile_text(text, source, gemfile.parent, project_path)
-        if gemfile.name == "gems.rb" and not gems.is_gemfile():
-            continue
+    for gemfile, gems in _read_gemfiles(project_path, exclude_paths):
         filtered += sum(_key(name) in workspace_names for name in gems.own)
         for dep in gems.deps:
             if is_own_by_name(dep.identity, dep.origin, workspace_names):

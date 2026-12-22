@@ -28,12 +28,13 @@ from __future__ import annotations
 
 import posixpath
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
+from dataclasses import replace
 from pathlib import Path
 
 from licenseal.discovery._read import followed_inside
 from licenseal.discovery._walk import is_walked_directory
-from licenseal.models import strip_url_credentials
+from licenseal.models import Dependency, DependencyGroup, strip_url_credentials
 
 # What an origin reads when a lockfile marks a package as not coming from the
 # registry and records nothing that locates it.
@@ -165,6 +166,43 @@ def is_own_by_name(
         return False
     location = _location(origin, labels)
     return location is None or (location[0] == "path" and is_rooted(location[1]))
+
+
+def without_own(
+    deps: Iterable[Dependency], packages: Collection[str], own: Iterable[str]
+) -> tuple[list[Dependency], int]:
+    """Leave the project's own packages out of what one manifest declares.
+
+    ``packages`` holds the identity keys of the packages in the scanned tree,
+    and ``own`` those that the manifest is known to take from it: its own
+    package, and the paths that the scan reads. A dependency that only its name
+    shows to be one more (:func:`is_own_by_name`) is left out and counted. Each
+    of the others gets the ``off_registry_names`` of the manifest.
+    """
+    kept: list[Dependency] = []
+    left_out: list[Dependency] = []
+    for dep in deps:
+        by_name = is_own_by_name(dep.identity, dep.origin, packages)
+        (left_out if by_name else kept).append(dep)
+    names = off_registry_names({*own, *(dep.identity for dep in left_out)}, kept)
+    return [replace(dep, off_registry_names=names) for dep in kept], len(left_out)
+
+
+def off_registry_names(own: Collection[str], deps: Iterable[Dependency]) -> frozenset[str]:
+    """The names that a project does not take from the registry, whoever requires them.
+
+    ``own`` holds the identity keys of its own packages, and ``deps`` the other
+    dependencies it declares. One of those that comes from a repository, a URL,
+    or a path has a row of its own, and stands for the name in production when
+    it is a production dependency. Any other declaration leaves the name to
+    the registry, whatever ``own`` says of it.
+    """
+    declared: dict[str, bool] = {}
+    for dep in deps:
+        stands_in = dep.origin not in ("", UNRECORDED) and dep.group == DependencyGroup.PROD
+        declared[dep.identity] = declared.get(dep.identity, True) and stands_in
+    located = {name for name, stands_in in declared.items() if stands_in}
+    return frozenset((set(own) - declared.keys()) | located)
 
 
 def _is_archive_of(url: str, repository: str) -> bool:

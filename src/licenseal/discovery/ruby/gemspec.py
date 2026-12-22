@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import NamedTuple
 
 from licenseal.discovery._read import decode_text, record_unread_declaration
 from licenseal.discovery._tokens import UNENDED, Code, Range
@@ -180,6 +181,27 @@ def workspace_gemspec_names(
             continue
         names.add(_gem_key(gemspec, text))
     return frozenset(names)
+
+
+class Gem(NamedTuple):
+    """The gem that a gemspec builds, and what it requires, as identity keys."""
+
+    name: str
+    required: frozenset[str]
+
+
+def read_gemspecs(
+    project_path: Path, *, exclude_paths: frozenset[Path] = frozenset()
+) -> dict[Path, Gem]:
+    """The gem of each gemspec in the tree."""
+    gems: dict[Path, Gem] = {}
+    for gemspec in _walk_gemspecs(project_path, exclude_paths=exclude_paths):
+        text = decode_text(gemspec)
+        if text is None:
+            continue
+        deps, _, _ = _parse_gemspec_text(text, "")
+        gems[gemspec] = Gem(_gem_key(gemspec, text), frozenset(dep.identity for dep in deps))
+    return gems
 
 
 def _gem_key(gemspec: Path, text: str) -> str:

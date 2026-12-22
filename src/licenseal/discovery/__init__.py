@@ -69,6 +69,7 @@ from licenseal.discovery.ruby import (
     detect_project_license_gemspec,
     discover_gemfile_dependencies,
     discover_gemspec_dependencies,
+    off_registry_gems,
     workspace_gemspec_names,
 )
 from licenseal.discovery.rust.cargo_toml import (
@@ -305,13 +306,18 @@ def _discover_all_dependencies(
         workspace_names=ruby_workspace_names,
         lockfiles_read=lockfiles_read,
     )
-    deps.extend(gemspec_deps)
     gemfile_deps, gemfile_filtered = discover_gemfile_dependencies(
         project_path,
         exclude_paths=exclude_paths,
         workspace_names=ruby_workspace_names,
     )
-    deps.extend(gemfile_deps)
+    # Which gems do not come from the registry is known of a Gemfile and its
+    # gemspecs together.
+    off_registry = off_registry_gems(project_path, exclude_paths=exclude_paths)
+    deps.extend(
+        replace(dep, off_registry_names=off_registry.get(dep.source, frozenset()))
+        for dep in (*gemspec_deps, *gemfile_deps)
+    )
     ruby_filtered = gemspec_filtered + gemfile_filtered
 
     # Hex sources (Elixir Mix + Erlang rebar3 + erlang.mk; one hex.pm registry).
@@ -379,12 +385,17 @@ def _discover_all_dependencies(
 
         # The same requirement, declared twice. Every extra either
         # declaration asks for is needed. It ships when either declaration
-        # does, and a production declaration is then the one reported.
+        # does, and a production declaration is then the one reported. A name
+        # is taken from the registry when one of their projects does so.
         existing = unique[existing_index]
         kept = existing
         if existing.group == DependencyGroup.DEV and dep.group == DependencyGroup.PROD:
             kept = dep
-        unique[existing_index] = replace(kept, extras=existing.extras | dep.extras)
+        unique[existing_index] = replace(
+            kept,
+            extras=existing.extras | dep.extras,
+            off_registry_names=existing.off_registry_names & dep.off_registry_names,
+        )
 
     local_filter_counts = {
         "python": py_filtered,

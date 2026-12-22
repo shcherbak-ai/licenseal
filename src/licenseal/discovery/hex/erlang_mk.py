@@ -34,7 +34,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from licenseal.discovery._origin import UNRECORDED, git_origin, is_own_by_name, path_origin
+from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin, without_own
 from licenseal.discovery._read import decode_text, record_unread_declaration
 from licenseal.discovery._tokens import LONGEST_NAMED_VALUE, Code, Kind, Scanner
 from licenseal.discovery._walk import walk_project_files
@@ -143,6 +143,12 @@ class _Makefile:
                 self.values.setdefault(name, []).append(value)
             elif line.strip() and not _CONDITIONAL_RE.match(line):
                 in_rule = ":" in line
+
+    @property
+    def project(self) -> str:
+        """The name of the application, or an empty string."""
+        words, _ = self.words(("PROJECT",))
+        return next(iter(words), "")
 
     def words(self, names: tuple[str, ...]) -> tuple[list[str], bool]:
         """The words of the values of some variables, and whether these are all.
@@ -322,11 +328,10 @@ def discover_erlang_mk_dependencies(
         filtered += sum(_key(name) in workspace_names for name in reader.own)
         for what in reader.unread:
             record_unread_declaration(makefile, what)
-        for dep in reader.deps:
-            if is_own_by_name(dep.identity, dep.origin, workspace_names):
-                filtered += 1
-                continue
-            out.append(dep)
+        own = map(_key, (reader.makefile.project, *reader.own))
+        kept, by_name = without_own(reader.deps, workspace_names, own)
+        out.extend(kept)
+        filtered += by_name
     return out, filtered
 
 
@@ -346,9 +351,8 @@ def workspace_erlang_mk_project_names(
         text = decode_text(makefile)
         if text is None:
             continue
-        words, _ = _Makefile(text).words(("PROJECT",))
-        names.update(_key(name) for name in words[:1])
-    return frozenset(names)
+        names.add(_key(_Makefile(text).project))
+    return frozenset(names - {""})
 
 
 def workspace_hex_names(

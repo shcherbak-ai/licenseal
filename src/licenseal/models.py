@@ -171,6 +171,12 @@ class Dependency:
     # install. Empty for npm/Rust (those ecosystems express opt-in deps via
     # separate fields, not markers).
     extras: frozenset[str] = field(default_factory=frozenset)
+    # The names (identity keys) that the project which declares this dep does
+    # not take from the registry: its own packages, and what it declares from a
+    # repository, a URL, or a path. A registry walk from the dep leaves them out
+    # of what a published package requires. Set for a direct dep of Ruby, Hex,
+    # and R, where a project installs one package of a name, whoever requires it.
+    off_registry_names: frozenset[str] = field(default_factory=frozenset, compare=False, repr=False)
     # True when the reported version was chosen by licenseal from a registry:
     # no lockfile entry and no exact pin in a manifest fixes it. Set by the
     # registry walks and for a direct dep declared with a range or with no

@@ -9487,7 +9487,7 @@ class TestCranIndexWalk:
 
     @respx.mock
     def test_own_package_named_by_the_index_is_no_row(self, tmp_path):
-        _write(tmp_path / "DESCRIPTION", "Package: app\nImports: host\n")
+        _write(tmp_path / "DESCRIPTION", "Package: app\nImports: host, own\n")
         _write(tmp_path / "pkgs" / "own" / "DESCRIPTION", "Package: Own\nImports: other\n")
         self._index(("host", "1.0", "own"), ("own", "1.0", "below"), ("other", "1.0", ""))
 
@@ -9505,62 +9505,6 @@ class TestCranIndexWalk:
             )
         assert [d.name for d in deps] == ["a", "b"]
         assert "hit max-depth=1" in capsys.readouterr().err
-
-
-class TestOwnPackageNameInTheRegistryWalk:
-    """What a published package requires is a name that states no source.
-
-    It is the project's own package of that name, unless a manifest takes the
-    name from the registry.
-    """
-
-    @staticmethod
-    def _publish(ecosystem: str, name: str, requires: list[str]) -> None:
-        if ecosystem == "ruby":
-            runtime = [{"name": child, "requirements": ">= 0"} for child in requires]
-            release = {"licenses": ["MIT"], "dependencies": {"runtime": runtime}}
-            base = "https://rubygems.org/api"
-            answers = {
-                f"{base}/v1/gems/{name}.json": {"version": "1.0.0", **release},
-                f"{base}/v2/rubygems/{name}/versions/1.0.0.json": {"number": "1.0.0", **release},
-            }
-        else:
-            base = f"https://hex.pm/api/packages/{name}"
-            answers = {
-                base: {"latest_stable_version": "1.0.0", "releases": [{"version": "1.0.0"}]},
-                f"{base}/releases/1.0.0": {
-                    "requirements": {child: {"requirement": ">= 0.0.0"} for child in requires}
-                },
-            }
-        for url, answer in answers.items():
-            respx.get(url).mock(return_value=httpx.Response(200, json=answer))
-
-    @respx.mock
-    @pytest.mark.parametrize("ecosystem", ["ruby", "hex"])
-    @pytest.mark.parametrize("stated", [False, True], ids=["only-required", "from-the-registry"])
-    def test_own_package_that_a_published_one_requires(self, tmp_path, ecosystem, stated):
-        if ecosystem == "ruby":
-            _write(tmp_path / "own.gemspec", 'Gem::Specification.new { |s| s.name = "own" }\n')
-            gems = ["host"] + ["own"] * stated
-            _write(
-                tmp_path / "Gemfile",
-                'source "https://rubygems.org"\n' + "".join(f'gem "{gem}"\n' for gem in gems),
-            )
-        else:
-            _write(tmp_path / "own" / "mix.exs", "def project, do: [app: :own]\n")
-            deps = '{:host, "~> 1.0"}' + ', {:own, "~> 1.0"}' * stated
-            _write(
-                tmp_path / "mix.exs",
-                f"def project, do: [app: :app, deps: deps()]\ndefp deps, do: [{deps}]\n",
-            )
-        self._publish(ecosystem, "host", ["own"])
-        self._publish(ecosystem, "own", ["below"])
-        self._publish(ecosystem, "below", [])
-
-        rows = {(d.name, d.depth) for d in _resolve_tree(tmp_path, include_dev=False)}
-
-        assert rows == {("host", 0)} | ({("own", 0), ("below", 1)} if stated else set())
-        assert any("/own" in str(call.request.url) for call in respx.calls) is stated
 
 
 class TestMavenModules:

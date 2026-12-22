@@ -21,9 +21,10 @@ when a lockfile holds it, and is a gap and a row of its own otherwise.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
-from licenseal.discovery._origin import is_own_by_name
+from licenseal.discovery._origin import is_own_by_name, off_registry_names
 from licenseal.discovery._read import decode_text, record_unread_declaration
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.r._dcf import parse_dcf, parse_package_list
@@ -150,6 +151,7 @@ def _parse_description_deps(
         record_unread_declaration(desc, "a `Remotes` entry that is not a package reference")
     out: list[Dependency] = []
     filtered = 0
+    own = {_key(record.get("Package", "").strip())}
     for (key, group), (name, constraint) in declared.items():
         origin = remotes.origins.get(key, "")
         is_unsourced = key not in remotes.origins and key in workspace_names
@@ -159,6 +161,7 @@ def _parse_description_deps(
             or is_own_by_name(key, origin, workspace_names, labels=True)
         ):
             filtered += key in workspace_names
+            own.add(key)
             continue
         out.append(
             Dependency(
@@ -176,6 +179,7 @@ def _parse_description_deps(
         record_unread_declaration(desc, "a `Remotes` entry that cannot be matched to a dependency")
         if is_own_by_name(_key(name), origin, workspace_names, labels=True):
             filtered += 1
+            own.add(_key(name))
             continue
         out.append(
             Dependency(
@@ -187,7 +191,8 @@ def _parse_description_deps(
                 origin=origin,
             )
         )
-    return out, filtered
+    names = off_registry_names(own, out)
+    return [replace(dep, off_registry_names=names) for dep in out], filtered
 
 
 def discover_description_dependencies(
