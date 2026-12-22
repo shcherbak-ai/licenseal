@@ -511,6 +511,73 @@ class TestParsePackratLock:
         assert find_packrat_lockfiles(tmp_path) == [tmp_path / "packrat" / "packrat.lock"]
 
 
+class TestLockfileThatListsNoRequirements:
+    """``a`` is a production dependency, ``b`` a dev one, and no manifest declares ``c``."""
+
+    @staticmethod
+    def _rows(root: Path, name: str, requirements: dict[str, object], *, include_dev: bool):
+        """``(name, group, depth, ancestors)`` of each row of a lockfile of ``a``, ``b``, and ``c``.
+
+        ``requirements`` holds the field of each package that has one.
+        """
+        names = {"direct_names": {"a", "b"}, "dev_direct_names": {"b"}}
+        path = root / name
+        if name == "renv.lock":
+            packages = {
+                n: {"Package": n, "Version": "1.0", "Source": "Repository", **fields}
+                for n in "abc"
+                for fields in [requirements.get(n, {})]
+            }
+            path.write_text(json.dumps({"Packages": packages}))
+            deps = parse_renv_lock(path, **names, include_dev=include_dev)
+        else:
+            records = [
+                f"Package: {n}\nSource: CRAN\nVersion: 1.0\n{requirements.get(n, '')}"
+                for n in "abc"
+            ]
+            path.write_text("PackratFormat: 1.4\n\n" + "\n".join(records))
+            deps = parse_packrat_lock(path, **names, include_dev=include_dev)
+        return [(d.name, d.group.value, d.depth, d.direct_ancestors) for d in deps]
+
+    @pytest.mark.parametrize("include_dev", [True, False])
+    @pytest.mark.parametrize(
+        ("name", "requirements"),
+        [
+            ("renv.lock", {}),
+            # A field that could not be read says nothing.
+            ("renv.lock", {"a": {"Requirements": "c"}}),
+            ("renv.lock", {"a": {"Suggests": ["c"]}}),
+            ("packrat.lock", {}),
+        ],
+    )
+    def test_nothing_in_it_is_dev(self, tmp_path, name, requirements, include_dev):
+        assert self._rows(tmp_path, name, requirements, include_dev=include_dev) == [
+            ("a", "prod", 0, ()),
+            ("b", "prod", 0, ()),
+            ("c", "prod", 1, ()),
+        ]
+
+    @pytest.mark.parametrize(
+        ("name", "requirements"),
+        [
+            ("renv.lock", {"b": {"Requirements": ["c"]}}),
+            ("renv.lock", {"b": {"LinkingTo": ["c (>= 0.5)"]}}),
+            ("packrat.lock", {"b": "Requires: c\n"}),
+        ],
+    )
+    def test_one_field_tells_that_the_others_would_be_there(self, tmp_path, name, requirements):
+        assert self._rows(tmp_path, name, requirements, include_dev=False) == [("a", "prod", 0, ())]
+        assert self._rows(tmp_path, name, requirements, include_dev=True) == [
+            ("a", "prod", 0, ()),
+            ("b", "dev", 0, ()),
+            ("c", "dev", 1, ("b",)),
+        ]
+
+    def test_an_empty_list_is_a_list(self, tmp_path):
+        rows = self._rows(tmp_path, "renv.lock", {"a": {"Requirements": []}}, include_dev=False)
+        assert [name for name, *_ in rows] == ["a", "c"]
+
+
 class TestBuildLockDependencies:
     def test_what_an_own_package_requires_is_a_production_dependency(self):
         # Discovery found the test tool only: the own package's DESCRIPTION
@@ -525,6 +592,7 @@ class TestBuildLockDependencies:
         deps = build_lock_dependencies(
             specs,
             edges,
+            lists_requirements=True,
             direct_names={"tool", "runtime"},
             dev_direct_names={"tool", "runtime"},
             include_dev=True,
@@ -543,7 +611,12 @@ class TestBuildLockDependencies:
             ("a", "2.0", "git+https://git.example.org/team/a.git"),
         ]
         deps = build_lock_dependencies(
-            specs, {"a": set()}, direct_names={"a"}, dev_direct_names=set(), include_dev=False
+            specs,
+            {"a": set()},
+            lists_requirements=True,
+            direct_names={"a"},
+            dev_direct_names=set(),
+            include_dev=False,
         )
         assert [(d.version_constraint, d.origin) for d in deps] == [
             ("==1.0", ""),
@@ -554,7 +627,12 @@ class TestBuildLockDependencies:
     def test_no_specs(self):
         assert (
             build_lock_dependencies(
-                [], {}, direct_names=set(), dev_direct_names=set(), include_dev=True
+                [],
+                {},
+                lists_requirements=False,
+                direct_names=set(),
+                dev_direct_names=set(),
+                include_dev=True,
             )
             == []
         )
@@ -566,7 +644,12 @@ class TestBuildLockDependencies:
         edges = {"a": {"b", "c"}, "b": {"d"}, "c": {"d"}, "d": set()}
         deps = _by_name(
             build_lock_dependencies(
-                specs, edges, direct_names={"a"}, dev_direct_names=set(), include_dev=True
+                specs,
+                edges,
+                lists_requirements=True,
+                direct_names={"a"},
+                dev_direct_names=set(),
+                include_dev=True,
             )
         )
         assert set(deps) == {"a", "b", "c", "d"}
@@ -585,7 +668,12 @@ class TestBuildLockDependencies:
         edges = {"app": {"helper"}, "helper": {"leaf"}, "leaf": set()}
         deps = _by_name(
             build_lock_dependencies(
-                specs, edges, direct_names=set(), dev_direct_names=set(), include_dev=True
+                specs,
+                edges,
+                lists_requirements=True,
+                direct_names=set(),
+                dev_direct_names=set(),
+                include_dev=True,
             )
         )
         assert set(deps) == {"app", "helper", "leaf"}

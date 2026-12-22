@@ -54,6 +54,7 @@ def build_lock_dependencies(
     specs: Iterable[LockSpec],
     edges: dict[str, set[str]],
     *,
+    lists_requirements: bool,
     direct_names: set[str],
     dev_direct_names: set[str],
     include_dev: bool,
@@ -66,6 +67,10 @@ def build_lock_dependencies(
     PROD; otherwise from a DEV root is DEV; an orphan (no path from any root)
     is PROD by conservative default, and so is what it requires. With
     ``include_dev=False`` the DEV-attributed entries are filtered out.
+
+    ``lists_requirements`` is whether any entry of the lockfile says what its
+    package requires. In a lockfile where none does, what production requires is
+    not told from the rest, and every package is PROD.
 
     A package that ``specs`` holds at two versions or from two sources has a
     row for each.
@@ -89,6 +94,9 @@ def build_lock_dependencies(
         own_requirements = {child for name in own for child in edges[name]}
         direct_names = direct_names | own_requirements
         dev_direct_names = dev_direct_names - own_requirements
+
+    if not lists_requirements:
+        dev_direct_names = set()
 
     production = production_nodes(
         edges, name_case, direct_names - dev_direct_names, dev_direct_names

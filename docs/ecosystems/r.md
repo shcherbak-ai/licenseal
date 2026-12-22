@@ -18,7 +18,7 @@ What licenseal reads in an R package. The rules that hold for every ecosystem ar
 
 ## Dev dependencies
 
-`Suggests` and `Enhances` in `DESCRIPTION` are dev dependencies.
+`Suggests` and `Enhances` in `DESCRIPTION` are dev dependencies. In a lockfile where no entry lists what its package requires, every package is production.
 
 ## Off-registry dependencies
 

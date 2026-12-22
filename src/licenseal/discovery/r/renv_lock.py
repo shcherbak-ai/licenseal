@@ -80,7 +80,8 @@ _ENTRY_STRINGS = (
 )
 
 
-# The fields of an entry that say what the package requires.
+# The fields of an entry that say what the package requires. renv leaves out a
+# field that would be empty.
 _ENTRY_REQUIREMENTS = ("Requirements", "Depends", "Imports", "LinkingTo")
 
 
@@ -151,6 +152,7 @@ def parse_renv_lock(
 
     specs: list[LockSpec] = []
     edges: dict[str, set[str]] = {}
+    lists_requirements = False
     for key, entry in packages.items():
         if not isinstance(entry, dict):
             record_unexpected_type(path, _PACKAGES_ENTRY)
@@ -167,11 +169,15 @@ def parse_renv_lock(
         origin = _entry_origin(strings, path.parent, scan_root)
         specs.append((name, version, origin))
         edges.setdefault(normalized, set()).update(_required_names(path, entry))
+        lists_requirements |= any(
+            isinstance(entry.get(field), list) for field in _ENTRY_REQUIREMENTS
+        )
     record_unread_entries(path, len(packages), len(specs))
 
     return build_lock_dependencies(
         specs,
         edges,
+        lists_requirements=lists_requirements,
         direct_names=direct_names,
         dev_direct_names=dev_direct_names,
         include_dev=include_dev,

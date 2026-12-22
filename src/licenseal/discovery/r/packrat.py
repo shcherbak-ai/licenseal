@@ -129,6 +129,7 @@ def parse_packrat_lock(
     return build_lock_dependencies(
         specs,
         edges,
+        lists_requirements=any("Requires" in record for record in records),
         direct_names=direct_names,
         dev_direct_names=dev_direct_names,
         include_dev=include_dev,
