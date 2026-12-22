@@ -303,21 +303,24 @@ def _read_capped_bytes(response: httpx.Response) -> bytes | None:
 def _read_capped_text(response: httpx.Response) -> str | None:
     """Read a response body as text, or ``None`` if it is too large or undecodable.
 
-    The capped bytes are decoded with the response's charset (UTF-8 when the
-    ``Content-Type`` names none, or one Python doesn't know), malformed
-    sequences replaced: the same text ``response.text`` gives for an in-bounds
-    body. A ``Content-Type`` whose charset names a codec that can't decode text
-    yields ``None`` rather than an error from the codec.
+    A body whose ``Content-Type`` names a charset must decode in it. One that
+    names none, or one Python doesn't know, is read as UTF-8 with malformed
+    sequences replaced. A lone surrogate, which a few codecs decode to, has no
+    UTF-8 encoding, so no parser or report could take the text.
     """
     raw = _read_capped_bytes(response)
     if raw is None:
         return None
+    encoding = response.encoding or "utf-8"
     try:
-        return raw.decode(response.encoding or "utf-8", errors="replace")
+        text = raw.decode(
+            encoding, errors="strict" if encoding == response.charset_encoding else "replace"
+        )
     except (LookupError, ValueError):
         # LookupError: a registered codec that is not a text encoding.
-        # ValueError: a codec that does not support replacing malformed input.
+        # ValueError: a body the declared charset does not decode.
         return None
+    return text if has_utf8_encoding(text) else None
 
 
 def _decode_json_object(raw: bytes) -> dict | None:
@@ -1042,11 +1045,11 @@ def _trim_maven_central_pom(data: dict) -> dict:
         # avoids re-fetching on subsequent siblings that reference the same
         # bad parent.
         return data
-    except DefusedET.EntitiesForbidden:
-        # Entity bomb — never cache the raw body (an attacker-controlled POM
-        # could otherwise consume per-scan memory at full size). Cache a
-        # small sentinel; the resolver's own defusedxml parse rejects it
-        # independently and emits UNKNOWN.
+    except ValueError:
+        # Refused by defusedxml (an entity bomb), or text the parser cannot
+        # encode — never cache the raw body (an attacker-controlled POM could
+        # otherwise consume per-scan memory at full size). Cache a small
+        # sentinel; the resolver reads it as UNKNOWN.
         return {"text": ""}
 
     # Walk direct children of <project> only. Heavy blocks are always
@@ -1094,7 +1097,7 @@ def _trim_maven_metadata(data: dict) -> dict:
         root = DefusedET.fromstring(text)
     except DefusedET.ParseError:
         return data
-    except DefusedET.EntitiesForbidden:
+    except ValueError:
         return {"text": ""}
 
     for child in list(root):
@@ -1131,7 +1134,7 @@ def _trim_nuspec(data: dict) -> dict:
         root = DefusedET.fromstring(text)
     except DefusedET.ParseError:
         return data
-    except DefusedET.EntitiesForbidden:
+    except ValueError:
         return {"text": ""}
 
     # Some nuspec schemas declare a namespace

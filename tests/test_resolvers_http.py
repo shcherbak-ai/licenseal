@@ -743,15 +743,15 @@ class TestRetryAfterThatIsNotANumber:
 
 
 class TestTextBodyCharset:
-    """The text fetchers decode with the charset the response declares. One
-    that names a codec which can't decode text is a failed lookup.
+    """The text fetchers decode with the charset the response declares. A
+    body that does not decode in it is a failed lookup.
     """
 
     _POM_URL = "https://repo.maven.apache.org/maven2/g/pkg-a/1.0.0/pkg-a-1.0.0.pom"
 
     @respx.mock
     @pytest.mark.parametrize(
-        "charset", ["zlib", "hex", "rot13", "base64", "bz2", "quopri", "idna", "undefined"]
+        "charset", ["zlib", "hex", "rot13", "base64", "bz2", "quopri", "undefined"]
     )
     def test_charset_that_cannot_decode_text_is_a_failed_lookup(self, charset):
         headers = {"Content-Type": f"text/xml; charset={charset}"}
@@ -818,6 +818,43 @@ class TestTextBodyCharset:
         )
         with httpx.Client() as client:
             assert registry_http.fetch_registry_text(url, client) == {"text": text}
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("charset", "content"),
+        [
+            # UTF-7 spells any UTF-16 code unit, half of a surrogate pair too.
+            pytest.param("utf-7", b"<project>+2AA-</project>", id="lone-surrogate"),
+            pytest.param("utf-8", b"<name>caf\xe9</name>", id="not-utf8"),
+            pytest.param("us-ascii", "<name>caf\u00e9</name>".encode(), id="not-ascii"),
+            pytest.param("utf-16", b"<project/", id="odd-number-of-bytes"),
+        ],
+    )
+    def test_body_the_declared_charset_does_not_decode_is_a_failed_lookup(self, charset, content):
+        headers = {"Content-Type": f"text/xml; charset={charset}"}
+        sidecar = "https://files.pythonhosted.org/packages/pkg_a-1.0.0-py3-none-any.whl.metadata"
+        nuspec = "https://api.nuget.org/v3-flatcontainer/pkg-a/1.0.0/pkg-a.nuspec"
+        for url in (self._POM_URL, sidecar, nuspec):
+            respx.get(url).mock(return_value=httpx.Response(200, content=content, headers=headers))
+        cache = registry_http.RegistryCache()
+        with httpx.Client() as client:
+            assert cache.fetch_text(self._POM_URL, client) is None
+            assert cache.fetch_text(nuspec, client) is None
+            assert cache.fetch_pep658(sidecar, client) is None
+        assert (cache.fetches_attempted, cache.fetches_succeeded) == (2, 0)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://repo.maven.apache.org/maven2/g/pkg-a/1.0.0/pkg-a-1.0.0.pom",
+        "https://repo.maven.apache.org/maven2/g/pkg-a/maven-metadata.xml",
+        "https://api.nuget.org/v3-flatcontainer/pkg-a/1.0.0/pkg-a.nuspec",
+    ],
+)
+def test_text_the_xml_parser_cannot_encode_is_cached_as_an_empty_body(url):
+    text = "<project><name>\ud800</name></project>"
+    assert registry_http._trim_for_cache(url, {"text": text}) == {"text": ""}  # noqa: SLF001
 
 
 class TestXmlTooDeepToSerialize:
