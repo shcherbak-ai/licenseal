@@ -336,7 +336,7 @@ class TestResponseSizeCap:
     @respx.mock
     def test_pep658_over_cap_returns_none(self):
         respx.get("https://example.com/pkg.whl.metadata").mock(
-            return_value=httpx.Response(200, text="License-Expression: MIT")
+            return_value=httpx.Response(200, text="Metadata-Version: 2.4\nLicense-Expression: MIT")
         )
         with (
             patch("licenseal.resolvers.http._MAX_RESPONSE_BYTES", 4),
@@ -3832,10 +3832,7 @@ class TestPep658FetcherAndHeaders:
             result = fetch_pep658_metadata(
                 "https://files.pythonhosted.org/test.whl.metadata", client
             )
-        assert result == {
-            "Metadata-Version": "2.4",
-            "License-Expression": "MIT",
-        }
+        assert result == {"metadata-version": ["2.4"], "license-expression": ["MIT"]}
 
     @respx.mock
     def test_fetch_metadata_request_error_then_succeeds(self):
@@ -3846,14 +3843,14 @@ class TestPep658FetcherAndHeaders:
             attempts += 1
             if attempts < 2:
                 raise httpx.ConnectError("boom")
-            return httpx.Response(200, text="License-Expression: ISC\n\n")
+            return httpx.Response(200, text="Metadata-Version: 2.4\nLicense-Expression: ISC\n\n")
 
         respx.get("https://files.pythonhosted.org/test.whl.metadata").mock(side_effect=handler)
         with httpx.Client() as client:
             result = fetch_pep658_metadata(
                 "https://files.pythonhosted.org/test.whl.metadata", client
             )
-        assert result == {"License-Expression": "ISC"}
+        assert result == {"metadata-version": ["2.4"], "license-expression": ["ISC"]}
 
     @respx.mock
     def test_fetch_metadata_request_error_exhausts_returns_none(self):
@@ -3890,25 +3887,32 @@ class TestPep658FetcherAndHeaders:
             "License-Expression: SHOULD-BE-IGNORED\n"
         )
         headers = _parse_pep658_headers(text)
-        assert headers == {"Metadata-Version": "2.4", "License-Expression": "MIT"}
+        assert headers == {"metadata-version": ["2.4"], "license-expression": ["MIT"]}
 
-    def test_parse_headers_folds_continuation_and_skips_no_colon_lines(self):
+    def test_parse_headers_continues_a_value_on_a_line_that_is_no_header(self):
         # Continuation (space-indented) lines extend the prior header in RFC 5322.
         # They are kept, newline-marked, so the caller sees the whole value and
         # can tell a folded field from a single-line one — returning only the
         # first line would pass a license body's heading off as an identifier.
-        # No-colon lines aren't headers — dropped.
+        # A line of the value written without its indent is one of them: it has
+        # no colon, or words before the first one.
         text = (
+            "Metadata-Version: 2.1\n"
             "License: MIT License\n"
             "  continuation of the value\n"
-            "Junk-no-colon-line\n"
+            "not indented\n"
+            "with one condition: ask first\n"
             "Author: somebody\n"
             "\n"
         )
         headers = _parse_pep658_headers(text)
         assert headers == {
-            "License": "MIT License\ncontinuation of the value",
-            "Author": "somebody",
+            "metadata-version": ["2.1"],
+            "license": [
+                "MIT License\ncontinuation of the value\nnot indented\n"
+                "with one condition: ask first"
+            ],
+            "author": ["somebody"],
         }
 
     def test_parse_headers_indented_blank_line_is_a_continuation(self):
@@ -3916,6 +3920,7 @@ class TestPep658FetcherAndHeaders:
         # paragraphs. Such a line continues the value; it is not the empty
         # line that ends the headers, so the fields after it are still read.
         text = (
+            "Metadata-Version: 2.4\n"
             "License: Heading\n"
             "        \n"
             "\t\n"
@@ -3926,45 +3931,71 @@ class TestPep658FetcherAndHeaders:
         )
         headers = _parse_pep658_headers(text)
         assert headers == {
-            "License": "Heading\n\n\nSecond paragraph",
-            "License-Expression": "Apache-2.0",
+            "metadata-version": ["2.4"],
+            "license": ["Heading\n\n\nSecond paragraph"],
+            "license-expression": ["Apache-2.0"],
         }
 
-    def test_parse_headers_first_occurrence_of_duplicate_wins(self):
-        # Same answer as the standard library's message lookup: the first
-        # occurrence. A later duplicate is dropped with its continuation
-        # lines, which must not leak into the retained value.
+    def test_parse_headers_keeps_each_occurrence_with_its_own_lines(self):
         text = (
+            "Metadata-Version: 2.4\n"
             "License-Expression: MIT\n"
             "License-Expression: GPL-3.0-only\n"
             " WITH Classpath-exception-2.0\n"
-            "Name: pkg\n"
             "\n"
         )
         headers = _parse_pep658_headers(text)
-        assert headers == {"License-Expression": "MIT", "Name": "pkg"}
+        assert headers == {
+            "metadata-version": ["2.4"],
+            "license-expression": ["MIT", "GPL-3.0-only\nWITH Classpath-exception-2.0"],
+        }
+
+    @pytest.mark.parametrize("name", ["License", "license", "LICENSE", "License "])
+    def test_parse_headers_reads_a_name_in_any_case(self, name):
+        headers = _parse_pep658_headers(f"METADATA-VERSION: 2.1\n{name}: MIT\n\n")
+        assert headers == {"metadata-version": ["2.1"], "license": ["MIT"]}
 
     def test_parse_headers_leading_continuation_line_ignored(self):
         # A continuation with no header before it has nothing to extend.
-        headers = _parse_pep658_headers("  orphan\nName: pkg\n\n")
-        assert headers == {"Name": "pkg"}
+        headers = _parse_pep658_headers("  orphan\nMetadata-Version: 2.1\n\n")
+        assert headers == {"metadata-version": ["2.1"]}
 
-    @pytest.mark.parametrize("separator", _LINE_SEPARATORS)
+    @pytest.mark.parametrize("separator", [mark for mark in _LINE_SEPARATORS if mark != "\r"])
     def test_parse_headers_ends_a_line_at_a_line_feed_only(self, separator):
-        text = f"Summary: one{separator}Name: two\nName: pkg\n\n"
+        text = f"Metadata-Version: 2.1\nSummary: one{separator}Name: two\nName: pkg\n\n"
         headers = _parse_pep658_headers(text)
-        assert headers == {"Summary": f"one{separator}Name: two", "Name": "pkg"}
+        assert headers == {
+            "metadata-version": ["2.1"],
+            "summary": [f"one{separator}Name: two"],
+            "name": ["pkg"],
+        }
 
     def test_parse_headers_cost_of_a_long_folded_value_is_linear(self):
-        text = "Description: x\n" + " a line of the description\n" * 200_000 + "\n"
+        text = "Metadata-Version: 2.1\nDescription: x\n" + " a line of the description\n" * 200_000
         started = time.process_time()
         headers = _parse_pep658_headers(text)
         assert time.process_time() - started < 2.0
-        assert headers["Description"].count("\n") == 200_000
+        assert headers is not None
+        assert headers["description"][0].count("\n") == 200_000
 
-    def test_parse_headers_empty_text(self):
-        # Empty input: loop iterates zero times; returns empty dict.
-        assert _parse_pep658_headers("") == {}
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("\nMetadata-Version: 2.1\nLicense: MIT\n", id="blank-first-line"),
+            pytest.param("<html><body>License: MIT</body></html>\n", id="html"),
+            pytest.param('{"Metadata-Version": "2.1", "License": "MIT"}', id="json"),
+            pytest.param("Name: pkg\nLicense: MIT\n\n", id="no-metadata-version"),
+            pytest.param("Metadata-Version: soon\nLicense: MIT\n\n", id="not-a-version"),
+            pytest.param("M\x00e\x00t\x00a\x00:\x00 \x002\x00", id="other-encoding"),
+            pytest.param("Metadata-Version: 2.1\rName: pkg\rLicense: MIT\r\r", id="cr-line-ends"),
+            pytest.param(
+                "Metadata-Version: 2.1\nName: pkg\rLicense: MIT\n\n", id="mixed-line-ends"
+            ),
+        ],
+    )
+    def test_parse_headers_of_text_that_is_not_core_metadata(self, text):
+        assert _parse_pep658_headers(text) is None
 
     def test_fetch_metadata_zero_attempts_returns_none(self, monkeypatch):
         # Force the retry loop to skip every iteration so execution falls

@@ -3976,7 +3976,9 @@ class TestRegistryEgress:
             )
         )
         sidecar = respx.get(wheel_url + ".metadata").mock(
-            return_value=httpx.Response(200, text="License-Expression: MIT\n\n")
+            return_value=httpx.Response(
+                200, text="Metadata-Version: 2.4\nLicense-Expression: MIT\n\n"
+            )
         )
 
         result = CliRunner().invoke(

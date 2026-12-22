@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import threading
 import time
 from collections import Counter
@@ -543,20 +544,21 @@ def fetch_registry_json_post(url: str, body: dict, client: httpx.Client) -> dict
 
 def fetch_pep658_metadata(
     url: str, client: httpx.Client, *, not_found: set[str] | None = None
-) -> dict[str, str] | None:
+) -> dict[str, list[str]] | None:
     """Fetch a wheel's PEP 658 .metadata sidecar; return parsed headers.
 
-    Headers stop at the first empty line. RFC 5322 continuation lines (lines
-    starting with whitespace) are folded into the header they continue, each
+    Headers stop at the first empty line, and are named in lower case. RFC
+    5322 continuation lines are folded into the header they continue, each
     one marked by a newline in the returned value (see
     :func:`_parse_pep658_headers`). The caller needs the whole value to decide:
     a folded ``License-Expression`` is unfolded, and a legacy ``License:``
     value is judged with all of its lines — per the no-prose-extraction rule,
     the first line of a license text must never become the identifier.
 
-    Returns ``None`` for every failed lookup. As in :func:`fetch_registry_json`,
-    ``url`` is added to ``not_found`` when the lookup ends on a 404: the wheel
-    has no sidecar, which a sidecar that could not be read does not say.
+    Returns ``None`` for every failed lookup, and a body that is not core
+    metadata is one. As in :func:`fetch_registry_json`, ``url`` is added to
+    ``not_found`` when the lookup ends on a 404: the wheel has no sidecar,
+    which a sidecar that could not be read does not say.
     """
     if not _is_sendable(url):
         return None
@@ -596,8 +598,16 @@ def fetch_pep658_metadata(
     return None
 
 
-def _parse_pep658_headers(text: str) -> dict[str, str]:
-    """Parse RFC 5322-style PEP 658 metadata headers into ``{name: value}``.
+# A header line of core metadata. A name has no space in it, so a line of prose
+# with a colon is none.
+_METADATA_HEADER_RE = re.compile(r"([!-9;-~]+)[ \t]*:(.*)", re.DOTALL)
+# A header behind a carriage return that ends no line of the file.
+_HIDDEN_HEADER_RE = re.compile(r"\r[!-9;-~]+[ \t]*:")
+_METADATA_VERSION_RE = re.compile(r"\s*\d+\.\d+\s*")
+
+
+def _parse_pep658_headers(text: str) -> dict[str, list[str]] | None:
+    """Parse the headers of core metadata into ``{lower-case name: values}``.
 
     A line ends at ``\\n`` or ``\\r\\n`` and nowhere else. ``str.splitlines``
     also ends one at a form feed, U+2028 and others, which in this format are
@@ -607,31 +617,41 @@ def _parse_pep658_headers(text: str) -> dict[str, str]:
     A line starting with a space or tab continues the preceding header, even
     when it is otherwise blank: multi-line values are written with indented
     blank lines between paragraphs, so such a line is part of the value, not
-    the end of the headers. Each continuation line is appended as ``"\\n"`` plus
-    its text without the spaces and tabs around it, so a value contains a
-    newline exactly when it was folded. Callers must look at the whole value —
-    never just its first line.
+    the end of the headers. A line that is neither a header nor indented is
+    the rest of a value written without its indent, and continues it as well.
+    Each continuation line is appended as ``"\\n"`` plus its text without the
+    spaces and tabs around it, so a value contains a newline exactly when it
+    has several lines. Callers must look at the whole value — never just its
+    first line.
 
-    The first occurrence of a repeated header wins; later occurrences are
-    dropped together with their continuation lines.
+    A repeated header has a value for each occurrence, in order.
+
+    ``None`` for text that is not core metadata, which always states its
+    ``Metadata-Version``: an error page, an empty body, a blank first line.
+    So it is for a file in which a bare carriage return precedes a header:
+    its headers cannot be told from its values. Neither says that the
+    release declares nothing.
     """
-    headers: dict[str, list[str]] = {}
-    # The header that continuation lines extend. A dropped duplicate, and a
-    # continuation line before the first header, extend a list no one reads.
+    headers: dict[str, list[list[str]]] = {}
+    # The value that continuation lines extend. One before the first header
+    # extends a list no one reads.
     current: list[str] = []
     for raw_line in text.split("\n"):
         line = raw_line.removesuffix("\r")
         if not line:
             break
-        if line.startswith((" ", "\t")):
+        if _HIDDEN_HEADER_RE.search(line):
+            return None
+        header = _METADATA_HEADER_RE.fullmatch(line)
+        if header is None:
             current.append(line.strip(" \t"))
             continue
-        name, colon, value = line.partition(":")
-        if not colon:
-            continue
-        current = [value.strip(" \t")]
-        headers.setdefault(name.strip(), current)
-    return {name: "\n".join(lines) for name, lines in headers.items()}
+        current = [header[2].strip(" \t")]
+        headers.setdefault(header[1].lower(), []).append(current)
+    found = {name: ["\n".join(lines) for lines in values] for name, values in headers.items()}
+    if not _METADATA_VERSION_RE.fullmatch(found.get("metadata-version", [""])[0]):
+        return None
+    return found
 
 
 # Go module proxy (``proxy.golang.org``) serves the raw ``go.mod`` text for
@@ -1486,7 +1506,7 @@ class RegistryCache:
         """
         return url in self._not_found
 
-    def fetch_pep658(self, url: str, client: httpx.Client) -> dict[str, str] | None:
+    def fetch_pep658(self, url: str, client: httpx.Client) -> dict[str, list[str]] | None:
         """Fetch a wheel's PEP 658 sidecar, keeping a 404 for :meth:`not_found`.
 
         Not cached, and outside the fetch tallies: a sidecar is read once, by

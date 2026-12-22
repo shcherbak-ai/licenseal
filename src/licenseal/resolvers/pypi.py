@@ -335,7 +335,7 @@ def _same_release(described: object, reported: str) -> bool:
 def _license_from_pep658(
     data: dict,
     client: httpx.Client,
-    fetcher_text: Callable[[str, httpx.Client], dict[str, str] | None],
+    fetcher_text: Callable[[str, httpx.Client], dict[str, list[str]] | None],
     not_found: Callable[[str], bool],
 ) -> tuple[list[list[str]], str] | None:
     """The license sources of a wheel's PEP 658 ``.metadata`` sidecar.
@@ -357,7 +357,8 @@ def _license_from_pep658(
     There are none when the release declares nothing there: it has no wheel,
     the wheel has no sidecar (``not_found`` says the lookup ended on a 404),
     or the sidecar holds none. Returns ``None`` when the sidecar lookup
-    failed, so what the release declares is not known.
+    failed or its answer is not core metadata, so what the release declares
+    is not known.
     """
     wheel_url = _extract_wheel_url(data)
     if not wheel_url:
@@ -366,11 +367,14 @@ def _license_from_pep658(
     headers = fetcher_text(sidecar_url, client)
     if headers is None:
         return ([], "") if not_found(sidecar_url) else None
+    # RFC 5322 unfolding: the continuation lines are part of one value.
+    expression, *_ = headers.get("license-expression", [""])
+    legacy, *_ = headers.get("license", [""])
     return _license_sources(
         {
-            # RFC 5322 unfolding: the continuation lines are part of one value.
-            "license_expression": headers.get("License-Expression", "").replace("\n", " "),
-            "license": headers.get("License", "").strip(),
+            "license_expression": expression.replace("\n", " "),
+            "license": legacy.strip(),
+            "classifiers": [entry.replace("\n", " ") for entry in headers.get("classifier", [])],
         }
     )
 
@@ -414,7 +418,9 @@ def resolve_python_license(
     client: httpx.Client,
     *,
     fetcher: Fetcher = fetch_registry_json,
-    pep658_fetcher: Callable[[str, httpx.Client], dict[str, str] | None] = fetch_pep658_metadata,
+    pep658_fetcher: Callable[
+        [str, httpx.Client], dict[str, list[str]] | None
+    ] = fetch_pep658_metadata,
     not_found: Callable[[str], bool] = NO_KNOWN_404,
 ) -> LicenseInfo:
     """Resolve license for a Python package from PyPI.

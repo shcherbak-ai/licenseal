@@ -56,10 +56,6 @@ _FAILURES: dict[str, Callable[[], httpx.Response | Exception]] = {
     "read-timeout": lambda: httpx.ReadTimeout("timed out"),
 }
 
-# The ways a sidecar lookup can fail. An answer with a body is not one of
-# them: the wheel then has metadata, whatever it holds.
-_SIDECAR_FAILURES = [name for name in _FAILURES if name not in {"json-array", "not-json"}]
-
 
 def _fail(url: str, failure: str) -> respx.Route:
     """Make every request to ``url`` end the way ``failure`` names."""
@@ -336,7 +332,7 @@ class TestWheelMetadataLookup:
         latest = {**_release("2.0.0", "MIT"), "releases": {"1.0.0": [{}], "2.0.0": [{}]}}
         return _serve(f"{_PYPI}/pkg-a/json", 200, latest)
 
-    @pytest.mark.parametrize("failure", _SIDECAR_FAILURES)
+    @pytest.mark.parametrize("failure", _FAILURES)
     @respx.mock
     def test_failed_lookup_borrows_nothing(self, failure, fake_registry_clock):
         latest = self._registry()
@@ -368,19 +364,58 @@ class TestWheelMetadataLookup:
         _serve(_SIDECAR)
         assert _summary(_resolve("==1.0.0")) == ("MIT", "1.0.0", True, True)
 
+    @respx.mock
+    def test_sidecar_with_no_license_takes_the_latest_license_as_an_estimate(self):
+        self._registry()
+        respx.get(_SIDECAR).mock(
+            return_value=httpx.Response(200, text="Metadata-Version: 2.4\nName: pkg-a\n\n")
+        )
+        assert _summary(_resolve("==1.0.0")) == ("MIT", "1.0.0", True, True)
+
     @pytest.mark.parametrize(
         "body",
         [
-            pytest.param("Metadata-Version: 2.4\nName: pkg-a\n\n", id="no-license-header"),
             pytest.param("\x00\x01 not a metadata file", id="not-metadata"),
             pytest.param("", id="empty"),
+            pytest.param("\nMetadata-Version: 2.4\nName: pkg-a\n", id="blank-first-line"),
+            pytest.param("Metadata-Version: 2.4\rName: pkg-a\rLicense: AGPL\r", id="cr-line-ends"),
         ],
     )
     @respx.mock
-    def test_sidecar_with_no_license_takes_the_latest_license_as_an_estimate(self, body):
-        self._registry()
+    def test_answer_that_is_not_metadata_borrows_nothing(self, body):
+        # It does not say that the release declares no license.
+        latest = self._registry()
         respx.get(_SIDECAR).mock(return_value=httpx.Response(200, text=body))
-        assert _summary(_resolve("==1.0.0")) == ("MIT", "1.0.0", True, True)
+        exact = _serve(f"{_DEPS_DEV}/pkg-a/versions/1.0.0")
+        assert _summary(_resolve("==1.0.0")) == ("UNKNOWN", "1.0.0", False, False)
+        assert not latest.called
+        assert exact.called
+
+    @pytest.mark.parametrize(
+        ("header", "license_id"),
+        [
+            ("license-expression: GPL-3.0-only", "GPL-3.0-only"),
+            ("LICENSE: GPL-3.0-only", "GPL-3.0-only"),
+            ("Classifier: License :: OSI Approved :: MIT License", "MIT"),
+            (
+                "Classifier: Programming Language :: Python\n"
+                "Classifier: License :: OSI Approved :: MIT License\n"
+                "Classifier: License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+                "GPL-3.0-only OR MIT",
+            ),
+            # The rest of the value, written without its indent.
+            ("License: MIT License\nNot for commercial use.", "UNKNOWN"),
+            ("License-Expression: MIT\nAND GPL-3.0-only", "GPL-3.0-only AND MIT"),
+        ],
+    )
+    @respx.mock
+    def test_license_is_read_however_the_header_is_written(self, header, license_id):
+        latest = self._registry()
+        respx.get(_SIDECAR).mock(
+            return_value=httpx.Response(200, text=f"Metadata-Version: 2.1\n{header}\n\n")
+        )
+        assert _summary(_resolve("==1.0.0")) == (license_id, "1.0.0", False, True)
+        assert not latest.called
 
     @respx.mock
     def test_lookup_that_recovers_within_its_retries_is_read_normally(self, fake_registry_clock):
@@ -389,7 +424,7 @@ class TestWheelMetadataLookup:
             side_effect=[
                 httpx.Response(503),
                 httpx.ConnectError("reset"),
-                httpx.Response(200, text="License-Expression: GPL-3.0-only\n\n"),
+                httpx.Response(200, text="Metadata-Version: 2.4\nLicense: GPL-3.0-only\n\n"),
             ]
         )
         assert _summary(_resolve("==1.0.0")) == ("GPL-3.0-only", "1.0.0", False, True)
@@ -495,13 +530,16 @@ class TestRegistryCacheNotFound:
         _serve(sidecars["gone"])
         _serve(sidecars["down"], 503)
         respx.get(sidecars["here"]).mock(
-            return_value=httpx.Response(200, text="License-Expression: MIT\n\n")
+            return_value=httpx.Response(200, text="Metadata-Version: 2.4\nLicense: MIT\n\n")
         )
         cache = RegistryCache()
         with httpx.Client() as client:
             assert cache.fetch_pep658(sidecars["gone"], client) is None
             assert cache.fetch_pep658(sidecars["down"], client) is None
-            assert cache.fetch_pep658(sidecars["here"], client) == {"License-Expression": "MIT"}
+            assert cache.fetch_pep658(sidecars["here"], client) == {
+                "metadata-version": ["2.4"],
+                "license": ["MIT"],
+            }
         assert cache.not_found(sidecars["gone"]) is True
         assert cache.not_found(sidecars["down"]) is False
         assert cache.not_found(sidecars["here"]) is False
@@ -709,7 +747,9 @@ class TestReleaseThatNamesAPlaceholder:
         release = _release_with_a_wheel("1.0.0")
         release["info"] |= info
         _serve(f"{_PYPI}/pkg-a/1.0.0/json", 200, release)
-        respx.get(_SIDECAR).mock(return_value=httpx.Response(200, text=f"{sidecar}\n\n"))
+        respx.get(_SIDECAR).mock(
+            return_value=httpx.Response(200, text=f"Metadata-Version: 2.1\n{sidecar}\n\n")
+        )
         return _serve(
             f"{_PYPI}/pkg-a/json", 200, {"info": {"version": "2.0.0", "requires_dist": []} | latest}
         )

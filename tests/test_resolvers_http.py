@@ -526,6 +526,8 @@ _GET_FETCHERS = {
 }
 # The four fetch helpers every registry request goes through.
 _FETCHERS = {**_GET_FETCHERS, "json-post": _post}
+# What a helper takes for an answer, where a JSON object is none.
+_BODIES = {"pep658": b"Metadata-Version: 2.4\n"}
 
 
 class TestUrlTheClientRefusesToBuild:
@@ -671,7 +673,9 @@ class TestUrlWithADotSegment:
     )
     def test_dots_that_are_not_a_segment_are_sent(self, url):
         route = respx.get(url__regex=r"^https://.*$").mock(
-            return_value=httpx.Response(200, content=b"{}")
+            side_effect=[
+                httpx.Response(200, content=_BODIES.get(name, b"{}")) for name in _GET_FETCHERS
+            ]
         )
         with httpx.Client() as client:
             for name, fetch in _GET_FETCHERS.items():
@@ -743,9 +747,13 @@ class TestRetryAfterThatIsNotANumber:
     def test_fetch_helpers_retry_instead_of_raising(self, fake_registry_clock):
         url = "https://example.com/data"
         answers = [
-            httpx.Response(429, headers={"Retry-After": b"\xb2"}),
-            httpx.Response(200, content=b'{"ok": true}'),
-        ] * len(_FETCHERS)
+            answer
+            for name in _FETCHERS
+            for answer in (
+                httpx.Response(429, headers={"Retry-After": b"\xb2"}),
+                httpx.Response(200, content=_BODIES.get(name, b"{}")),
+            )
+        ]
         route = respx.route(url=url).mock(side_effect=answers)
         with (
             patch("licenseal.resolvers.http.random.uniform", return_value=0.1),
@@ -775,7 +783,9 @@ class TestTextBodyCharset:
         )
         sidecar = "https://files.pythonhosted.org/packages/pkg_a-1.0.0-py3-none-any.whl.metadata"
         respx.get(sidecar).mock(
-            return_value=httpx.Response(200, content=b"License-Expression: MIT\n", headers=headers)
+            return_value=httpx.Response(
+                200, content=b"Metadata-Version: 2.4\nLicense: MIT\n", headers=headers
+            )
         )
         cache = registry_http.RegistryCache()
         with httpx.Client() as client:
