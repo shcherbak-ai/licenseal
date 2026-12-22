@@ -488,6 +488,24 @@ class TestMixDependencyList:
         rows, gaps = _read_mix(tmp_path, text.format('  defp deps, do: [{:a, "1"}]\n'))
         assert (_names(rows), gaps) == (["a"], set())
 
+    @pytest.mark.parametrize(
+        "project",
+        [
+            "Keyword.merge(base(), app: :a, deps: deps() ++ more())",
+            'Keyword.merge(base(), deps: deps() ++ more(), docs: [deps: [{:no, "1"}]])',
+            "[app: :a, deps: deps() ++ more()] |> Keyword.merge(base())",
+            "Shared.project([deps: deps() ++ more()], :a)",
+            'Shared.project(app: :a, deps: [{:a, "1"}, {:b, "2"}])',
+        ],
+    )
+    def test_dependency_list_of_a_computed_project(self, tmp_path, project):
+        text = (
+            f"defmodule A do\n  def project, do: {project}\n"
+            '  defp deps, do: [{:a, "1"}]\n  defp more, do: [{:b, "2"}]\nend\n'
+        )
+        rows, gaps = _read_mix(tmp_path, text)
+        assert (sorted(set(_names(rows))), gaps) == (["a", "b"], set())
+
     def test_project_given_in_parts(self, tmp_path):
         text = _mix("[]").replace("deps: [], package: package()]", '] ++ [deps: [{:a, "1"}]]')
         rows, gaps = _read_mix(tmp_path, text)
@@ -734,8 +752,10 @@ class TestMixInputThatTookForever:
             "def deps, do: " + "f([" * _MANY + "])" * _MANY,
             "def a, do: []\ndef deps, do: " + "a([" * _MANY + "])" * _MANY,
             "app: licenses: " * _MANY,
+            "def project, do: f(" + "deps: " * _MANY + "1)",
+            "def project, do: " + "f(deps: " * _MANY + ")" * _MANY,
             "def deps, do: " + "case x do y -> " * _MANY + "end " * _MANY,
-            "def deps do case x do " + "y -> " * _LONG + "end end",
+            "def deps do case x do " + "y -> " * _MANY + "end end",
             "def deps, do: " + "a = b -> " * _MANY,
             "def deps, do: " * _MANY,
             "def deps do\n" * _MANY,

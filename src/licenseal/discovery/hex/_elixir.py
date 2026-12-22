@@ -310,6 +310,31 @@ class Module:
                 ends = code.kind(end) in (None, Kind.BREAK, Kind.CLOSE) or code.text(end) == ","
                 yield at, end if ends else at
 
+    def values_within(self, places: list[Range], key: str) -> list[Range]:
+        """The value of each ``key: value`` in some code, whatever is done with it there.
+
+        One in a list that another key holds (``docs: [deps: …]``) is left out.
+        """
+        code = self.code
+        found: list[Range] = []
+        for at, end in places:
+            while at < end:
+                if code.kind(at) is Kind.LABEL and code.tokens[at].text == key:
+                    start = at = at + 1
+                    while at < end and code.text(at) != "," and code.kind(at) is not Kind.CLOSE:
+                        at = code.closes[at] + 1
+                    found.append((start, at))
+                elif code.kind(at) is Kind.LABEL and code.text(at + 1) == "[":
+                    at = code.closes[at + 1] + 1
+                else:
+                    at += 1
+        return found
+
+    def start_over(self) -> None:
+        """Let the code that was gone over so far be read again, for other entries."""
+        self._followed.clear()
+        self._searched.clear()
+
     def _branches(self, start: int, end: int) -> list[Range]:
         """The branches of an ``if``, a ``case``, or a ``cond``.
 

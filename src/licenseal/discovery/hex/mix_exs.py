@@ -155,12 +155,18 @@ class _MixExsReader:
             self.unread.append(UNENDED)
         if not code.paired:
             self.unread.append(UNPAIRED)
-        project, project_complete = module.entries(module.follow("project"))
+        configuration = module.follow("project")
+        project, project_complete = module.entries(configuration)
+        # A computed configuration can name the dependency list, which is then
+        # among the code gone over.
+        module.start_over()
         lists = [
             (start + 1, end)
             for start, end in project
             if code.kind(start) is Kind.LABEL and code.tokens[start].text == "deps"
         ]
+        if not project_complete and not lists:
+            lists = module.values_within(configuration, "deps")
         if not project_complete and not lists and "deps" not in module.definitions:
             self.unread.append("a project configuration that is not a literal list")
         # A ``deps`` function is read whether or not a ``deps:`` that names it
