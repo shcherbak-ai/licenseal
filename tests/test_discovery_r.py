@@ -152,15 +152,16 @@ class TestDiscoverDescription:
     def test_remote_outranks_a_package_of_the_tree(self, tmp_path):
         _write(
             tmp_path / "DESCRIPTION",
-            "Package: mypkg\nImports: forked, bioc, somewhere, rooted\n"
-            "Remotes: team/forked, bioc::bioc, other::somewhere, local::/home/dev/rooted\n",
+            "Package: mypkg\nImports: forked, bioc, published, somewhere, rooted\n"
+            "Remotes: team/forked, bioc::bioc, cran::published, other::somewhere,\n"
+            " local::/home/dev/rooted\n",
         )
-        deps, filtered = discover_description_dependencies(
-            tmp_path, workspace_names=frozenset({"forked", "bioc", "somewhere", "rooted"})
-        )
+        own = frozenset({"forked", "bioc", "published", "somewhere", "rooted"})
+        deps, filtered = discover_description_dependencies(tmp_path, workspace_names=own)
         assert {d.name: d.origin for d in deps} == {
             "forked": "git+https://github.com/team/forked",
             "bioc": "Bioconductor",
+            "published": "",
         }
         # What the other remotes say does not tell the package from the tree's.
         assert filtered == 2
@@ -209,6 +210,15 @@ class TestDiscoverDescription:
         assert {d.name: (d.origin, d.group) for d in deps} == rows
         assert [d.is_gap for d in diags] == [True] * bool(gap)
         assert all(gap in d.reason for d in diags)
+
+    def test_remote_without_a_dependency_that_has_the_name_of_a_package_of_the_tree(self, tmp_path):
+        _write(tmp_path / "DESCRIPTION", "Package: x\nImports: cli\nRemotes: other::sibling\n")
+        with collect_read_diagnostics() as diags:
+            deps, filtered = discover_description_dependencies(
+                tmp_path, workspace_names=frozenset({"sibling"})
+            )
+        assert ([d.name for d in deps], filtered) == (["cli"], 1)
+        assert [d.is_gap for d in diags] == [True]
 
     def test_duplicate_in_same_field_deduped(self, tmp_path):
         _write(tmp_path / "DESCRIPTION", "Package: x\nImports: cli, cli\n")

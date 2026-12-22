@@ -348,6 +348,7 @@ def _discover_all_dependencies(
         project_path,
         exclude_paths=exclude_paths,
         workspace_names=r_workspace_names,
+        lockfiles_read=lockfiles_read,
     )
     deps.extend(r_deps)
 

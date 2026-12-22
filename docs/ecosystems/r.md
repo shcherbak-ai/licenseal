@@ -27,9 +27,9 @@ These are reported as [off-registry dependencies](../concepts/off-registry.md):
 - a lockfile package from GitHub, GitLab, Bitbucket, git, a URL, a local path, or Bioconductor;
 - a package named by the `Remotes` field of `DESCRIPTION`.
 
-A `Remotes` entry is matched to a dependency by the name of its repository, directory, or archive. One that matches none is an analysis gap and a row of its own; write it as `package=user/repo` when the package has another name than the repository.
+A `Remotes` entry is matched to a dependency by the name of its repository, directory, or archive. One that matches none, and no package of a lockfile, is an analysis gap and a row of its own; write it as `package=user/repo` when the package has another name than the repository.
 
-A dependency on a package whose `DESCRIPTION` is in the project is the project's own code, unless `Remotes` names another source for it.
+A dependency on a package whose `DESCRIPTION` is in the project is the project's own code, unless `Remotes` names another source for it, CRAN included.
 
 ## Not evaluated
 

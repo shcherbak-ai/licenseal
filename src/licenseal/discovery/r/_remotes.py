@@ -10,7 +10,8 @@ repository.
 R reads the name of the package an entry provides from the DESCRIPTION at that
 place. licenseal fetches nothing from there: it takes the name written before
 ``=``, and otherwise matches the names in the spec (the repository, archive, or
-directory) to the declared dependencies.
+directory) to the declared dependencies, and to the packages of the lockfiles,
+which hold the name and the source of each.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from licenseal.discovery._origin import (
     git_origin,
     hosted_git_origin,
     path_origin,
+    same_source,
     url_origin,
 )
 from licenseal.models import Ecosystem
@@ -62,7 +64,7 @@ _AFFIXES = frozenset({"r", "rpkg", "rpackage", "pkg", "package"})
 class _Remote(NamedTuple):
     # What the package can be named after, the most specific first.
     names: list[str]
-    # None for a path that the scan reads.
+    # Empty for a package from CRAN, None for a path that the scan reads.
     origin: str | None
     # Whether the entry states the name of its package.
     is_named: bool = False
@@ -71,11 +73,11 @@ class _Remote(NamedTuple):
 class Remotes(NamedTuple):
     """What a ``Remotes`` field says about the declared dependencies."""
 
-    # The origin of each dependency an entry provides, by identity key. None
-    # for a path that the scan reads.
+    # The origin of each dependency an entry provides, by identity key. Empty
+    # for a package from CRAN, None for a path that the scan reads.
     origins: dict[str, str | None]
-    # The name and the origin of each entry that matches no dependency, while
-    # there is a dependency that it could be for.
+    # The name and the origin of each entry that matches no dependency and no
+    # package of a lockfile, while there is a dependency that it could be for.
     unmatched: list[tuple[str, str]]
     # Whether each entry has the form of one.
     is_readable: bool
@@ -134,8 +136,8 @@ def _untyped_kind(spec: str) -> str:
     return next((kind for kind, site in _HOSTS.items() if site == host), "git")
 
 
-def _read_entry(entry: str, desc_dir: Path, scan_root: Path) -> _Remote | None:
-    """Read one entry; ``None`` when it takes the package from CRAN."""
+def _read_entry(entry: str, desc_dir: Path, scan_root: Path) -> _Remote:
+    """Read one entry."""
     named = _ENTRY_NAME_RE.match(entry)
     entry = entry[named.end() :] if named else entry
     head, typed, spec = entry.partition("::")
@@ -145,8 +147,8 @@ def _read_entry(entry: str, desc_dir: Path, scan_root: Path) -> _Remote | None:
     else:
         kind, host, spec = _untyped_kind(entry), "", entry
     if kind in _REGISTRY_TYPES:
-        return None
-    if kind in _HOSTS:
+        remote = _Remote(_names(spec.partition("@")[0])[:1], "", is_named=True)
+    elif kind in _HOSTS:
         # The host can be that of the site's API (``github.example.org/api/v3``).
         host = host.rpartition("://")[2].partition("/")[0].removeprefix("api.")
         remote = _hosted(kind, host or _HOSTS[kind], spec)
@@ -180,8 +182,20 @@ def _bare(name: str) -> str:
     return "".join(part for part in parts if part not in _AFFIXES) or "".join(parts)
 
 
-def read_remotes(value: str, declared: Collection[str], desc_dir: Path, scan_root: Path) -> Remotes:
-    """Read a ``Remotes`` field; ``declared`` holds the identity keys of the dependencies."""
+def read_remotes(
+    value: str,
+    declared: Collection[str],
+    desc_dir: Path,
+    scan_root: Path,
+    locked: Collection[tuple[str, str]] = (),
+) -> Remotes:
+    """Read a ``Remotes`` field; ``declared`` holds the identity keys of the dependencies.
+
+    ``locked`` holds the identity key and the origin of each package of the
+    project's lockfiles.
+    """
+    locked_names = {key for key, _origin in locked}
+    declared_dir = desc_dir.relative_to(scan_root).as_posix()
     # The dependency of each bare name; empty when two dependencies share it.
     bare: dict[str, str] = {}
     for key in declared:
@@ -195,8 +209,6 @@ def read_remotes(value: str, declared: Collection[str], desc_dir: Path, scan_roo
         is_readable = is_readable and len(entries) < 2
         for entry in entries:
             remote = _read_entry(entry, desc_dir, scan_root)
-            if remote is None:
-                continue
             keys = [_key(name) for name in remote.names]
             match = next((key for key in keys if key in declared), "")
             if not match and not remote.is_named:
@@ -208,8 +220,17 @@ def read_remotes(value: str, declared: Collection[str], desc_dir: Path, scan_roo
             elif not keys:
                 is_readable = False
             elif not remote.is_named:
-                # The repository, after the directory in it.
-                unmatched.append((remote.names[-1], remote.origin))
+                # What a lockfile takes from this place, under whatever names.
+                taken = {
+                    key
+                    for key, origin in locked
+                    if origin and same_source(origin, remote.origin, declared_dir)
+                }
+                for key in taken.intersection(declared):
+                    origins.setdefault(key, remote.origin)
+                if not taken and locked_names.isdisjoint(keys):
+                    # The repository, after the directory in it.
+                    unmatched.append((remote.names[-1], remote.origin))
     if origins.keys() >= set(declared):
         unmatched = []
     return Remotes(origins, unmatched, is_readable)

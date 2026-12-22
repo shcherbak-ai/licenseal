@@ -435,10 +435,18 @@ class TestRemotesField:
         assert remotes.unmatched == []
 
     @pytest.mark.parametrize(
-        "entry", ["cran::fromcran", "standard::fromcran", "any::fromcran", "fromcran", "a=fromcran"]
+        ("entry", "name"),
+        [
+            ("cran::FromCran", "fromcran"),
+            ("cran::fromcran@1.0.0", "fromcran"),
+            ("standard::fromcran", "fromcran"),
+            ("any::fromcran", "fromcran"),
+            ("fromcran", "fromcran"),
+            ("a=fromcran", "a"),
+        ],
     )
-    def test_entry_for_a_cran_package(self, tmp_path, entry):
-        assert self._read(tmp_path, entry, "fromcran", "a") == ({}, [], True)
+    def test_entry_for_a_cran_package(self, tmp_path, entry, name):
+        assert self._read(tmp_path, entry, "fromcran", "a") == ({name: ""}, [], True)
 
     @pytest.mark.parametrize(
         ("entry", "unmatched"),
@@ -1738,6 +1746,89 @@ class TestROffRegistry:
         # No version comes from the index for a package that is not CRAN's.
         assert rows["edgefork"]["resolved_version"] == ""
         assert rows["devfork"]["group"] == "dev"
+
+    @staticmethod
+    def _locked(name: str, *requires: str, repository: str = "", packrat: bool = False):
+        """An entry of an R lockfile: from CRAN, or from a GitHub repository."""
+        owner, _, repo = repository.partition("/")
+        if packrat:
+            source = f"github\nGithubUsername: {owner}\nGithubRepo: {repo}" if repo else "CRAN"
+            required = f"Requires: {', '.join(requires)}\n" if requires else ""
+            return f"Package: {name}\nSource: {source}\nVersion: 1.0.0\n{required}"
+        source = {"Source": "Repository", "Repository": "CRAN"}
+        if repo:
+            source = {"Source": "GitHub", "RemoteUsername": owner, "RemoteRepo": repo}
+        return {"Package": name, "Version": "1.0.0", "Requirements": list(requires), **source}
+
+    def _write_lock(self, project: Path, packrat: bool, *entries: tuple[str, tuple, str]) -> None:
+        locked = [
+            self._locked(name, *requires, repository=repository, packrat=packrat)
+            for name, requires, repository in entries
+        ]
+        if packrat:
+            text = "\n".join(["PackratFormat: 1.4\n", *locked])
+            _write(project / "packrat" / "packrat.lock", text)
+        else:
+            packages = {entry["Package"]: entry for entry in locked}
+            _write(project / "renv.lock", json.dumps({"Packages": packages}))
+
+    @pytest.mark.parametrize("packrat", [False, True])
+    @pytest.mark.parametrize(
+        ("remote", "repository", "origin"),
+        [
+            ("team/inner", "team/inner", "git+https://github.com/team/inner"),
+            ("team/inner@v1", "", ""),
+            # The lockfile alone says which package the repository holds.
+            ("team/r-tools", "team/r-tools", "git+https://github.com/team/r-tools"),
+        ],
+    )
+    @respx.mock
+    def test_remote_of_a_transitive_package_that_a_lockfile_holds(
+        self, tmp_path, packrat, remote, repository, origin
+    ):
+        _write(
+            tmp_path / "DESCRIPTION",
+            f"Package: proj\nLicense: MIT\nImports: outer\nRemotes: {remote}\n",
+        )
+        self._write_lock(tmp_path, packrat, ("outer", ("inner",), ""), ("inner", (), repository))
+        _mock_cran(("outer", "1.0.0", "MIT"), ("inner", "1.0.0", "MIT"))
+        _, data = _check_json(tmp_path)
+        rows = {name: (row["origin"], row["direct_ancestors"]) for name, row in _rows(data).items()}
+        assert rows == {"outer": ("", []), "inner": (origin, ["outer"])}
+        assert data["diagnostics"] == []
+        # A scan that reads no lockfile cannot tell what the remote is for.
+        _, data = _check_json(tmp_path, "--no-transitive")
+        assert ["cannot be matched" in diag["reason"] for diag in data["diagnostics"]] == [True]
+
+    @respx.mock
+    def test_remote_of_a_declared_package_that_only_a_lockfile_names(self, tmp_path):
+        _write(
+            tmp_path / "DESCRIPTION",
+            "Package: proj\nLicense: MIT\nImports: outer, other\nRemotes: team/analysis\n",
+        )
+        self._write_lock(tmp_path, False, ("outer", (), "team/analysis"), ("other", (), ""))
+        _mock_cran(("outer", "1.0.0", "MIT"), ("other", "1.0.0", "MIT"))
+        _, data = _check_json(tmp_path)
+        assert {name: row["origin"] for name, row in _rows(data).items()} == {
+            "outer": "git+https://github.com/team/analysis",
+            "other": "",
+        }
+        assert data["diagnostics"] == []
+
+    @respx.mock
+    def test_remote_that_the_lockfile_does_not_hold_is_a_gap(self, tmp_path):
+        _write(
+            tmp_path / "DESCRIPTION",
+            "Package: proj\nLicense: MIT\nImports: outer\nRemotes: team/inner\n",
+        )
+        self._write_lock(tmp_path, False, ("outer", (), ""))
+        _mock_cran(("outer", "1.0.0", "MIT"))
+        _, data = _check_json(tmp_path)
+        assert {name: row["origin"] for name, row in _rows(data).items()} == {
+            "outer": "",
+            "inner": "git+https://github.com/team/inner",
+        }
+        assert any("cannot be matched" in diag["reason"] for diag in data["diagnostics"])
 
     @respx.mock
     def test_remote_that_is_a_workspace_package_still_counts_as_filtered(self, tmp_path):

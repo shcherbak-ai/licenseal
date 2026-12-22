@@ -15,7 +15,8 @@ The ``Remotes`` field says where a dependency is installed from when that is
 not CRAN (``_remotes.py`` reads it). A dependency it names is emitted with an
 ``origin`` and is never looked up in the CRAN index; a ``local::`` path that
 the scan reads is the project's own code and is not a dependency. An entry that
-matches none of the dependencies is a gap, and a row of its own.
+matches none of the dependencies is for a package that one of them requires
+when a lockfile holds it, and is a gap and a row of its own otherwise.
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ from licenseal.discovery._read import decode_text, record_unread_declaration
 from licenseal.discovery._walk import walk_project_files
 from licenseal.discovery.r._dcf import parse_dcf, parse_package_list
 from licenseal.discovery.r._remotes import read_remotes
+from licenseal.discovery.r.packrat import find_packrat_lockfiles, parse_packrat_lock
+from licenseal.discovery.r.renv_lock import find_renv_lockfiles, parse_renv_lock
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Key of a package name in the name sets and graphs below (see
@@ -90,15 +93,42 @@ def _is_r_description(record: dict[str, str]) -> bool:
     return any(marker in record for marker in _R_DESCRIPTION_MARKERS)
 
 
+def _locked_packages(
+    project_path: Path, exclude_paths: frozenset[Path]
+) -> frozenset[tuple[str, str]]:
+    """The identity key and the origin of each package that the R lockfiles hold."""
+    return frozenset(
+        (dep.identity, dep.origin)
+        for find, parse in (
+            (find_renv_lockfiles, parse_renv_lock),
+            (find_packrat_lockfiles, parse_packrat_lock),
+        )
+        for lock in find(project_path, exclude_paths=exclude_paths)
+        for dep in parse(
+            lock,
+            direct_names=set(),
+            dev_direct_names=set(),
+            include_dev=True,
+            scan_root=project_path,
+        )
+    )
+
+
 def _parse_description_deps(
-    record: dict[str, str], desc: Path, source: str, scan_root: Path
-) -> tuple[list[Dependency], list[str]]:
+    record: dict[str, str],
+    desc: Path,
+    scan_root: Path,
+    workspace_names: frozenset[str],
+    locked: frozenset[tuple[str, str]],
+) -> tuple[list[Dependency], int]:
     """Read the dependency fields of a DESCRIPTION record.
 
-    Returns ``(deps, own)``: ``own`` names the dependencies a ``Remotes``
-    entry places at a path that the scan reads, which are the project's own
-    code.
+    Returns the dependencies and the number of those left out as packages of
+    the tree. A dependency states its name and nothing about where the
+    package is, so one that no remote names is taken for the package of the
+    tree, and so is one that a remote places at a path that the scan reads.
     """
+    source = desc.relative_to(scan_root).as_posix()
     declared: dict[tuple[str, DependencyGroup], tuple[str, str]] = {}
     for fields, group in (
         (_PROD_FIELDS, DependencyGroup.PROD),
@@ -110,16 +140,25 @@ def _parse_description_deps(
                     declared.setdefault((_key(name), group), (name, constraint))
 
     remotes = read_remotes(
-        record.get("Remotes", ""), {key for key, _group in declared}, desc.parent, scan_root
+        record.get("Remotes", ""),
+        {key for key, _group in declared},
+        desc.parent,
+        scan_root,
+        locked,
     )
     if not remotes.is_readable:
         record_unread_declaration(desc, "a `Remotes` entry that is not a package reference")
     out: list[Dependency] = []
-    own: list[str] = []
+    filtered = 0
     for (key, group), (name, constraint) in declared.items():
         origin = remotes.origins.get(key, "")
-        if origin is None:
-            own.append(name)
+        is_unsourced = key not in remotes.origins and key in workspace_names
+        if (
+            origin is None
+            or is_unsourced
+            or is_own_by_name(key, origin, workspace_names, labels=True)
+        ):
+            filtered += key in workspace_names
             continue
         out.append(
             Dependency(
@@ -135,6 +174,9 @@ def _parse_description_deps(
         # One of the dependencies above may be this one, under a name that
         # only the repository states.
         record_unread_declaration(desc, "a `Remotes` entry that cannot be matched to a dependency")
+        if is_own_by_name(_key(name), origin, workspace_names, labels=True):
+            filtered += 1
+            continue
         out.append(
             Dependency(
                 name=name,
@@ -145,7 +187,7 @@ def _parse_description_deps(
                 origin=origin,
             )
         )
-    return out, own
+    return out, filtered
 
 
 def discover_description_dependencies(
@@ -153,35 +195,35 @@ def discover_description_dependencies(
     *,
     exclude_paths: frozenset[Path] = frozenset(),
     workspace_names: frozenset[str] = frozenset(),
+    lockfiles_read: bool = True,
 ) -> tuple[list[Dependency], int]:
     """Discover direct deps from every ``DESCRIPTION`` in the tree.
 
     ``workspace_names`` is the lowercased set of in-tree package names; sibling
     references (multi-package R repos) are filtered before any registry lookup.
-    A dependency states its name and nothing about where the package is, so
-    one that no remote names is taken for the package of the tree. The filter
-    count is returned alongside.
+    The filter count is returned alongside. ``lockfiles_read`` says whether the
+    scan reads R lockfiles.
     """
     out: list[Dependency] = []
     filtered = 0
+    records_by_file: dict[Path, dict[str, str]] = {}
     for desc in walk_project_files(project_path, "DESCRIPTION", exclude_paths=exclude_paths):
         text = decode_text(desc)
         if text is None:
             continue
         records = parse_dcf(text)
-        if not records or not _is_r_description(records[0]):
-            continue
-        source = desc.relative_to(project_path).as_posix()
-        deps, own = _parse_description_deps(records[0], desc, source, project_path)
-        filtered += sum(_key(name) in workspace_names for name in own)
-        for dep in deps:
-            is_unsourced = not dep.origin and dep.identity in workspace_names
-            if is_unsourced or is_own_by_name(
-                dep.identity, dep.origin, workspace_names, labels=True
-            ):
-                filtered += 1
-                continue
-            out.append(dep)
+        if records and _is_r_description(records[0]):
+            records_by_file[desc] = records[0]
+    has_remotes = any("Remotes" in record for record in records_by_file.values())
+    locked = (
+        _locked_packages(project_path, exclude_paths)
+        if lockfiles_read and has_remotes
+        else frozenset()
+    )
+    for desc, record in records_by_file.items():
+        deps, own = _parse_description_deps(record, desc, project_path, workspace_names, locked)
+        out.extend(deps)
+        filtered += own
     return out, filtered
 
 
