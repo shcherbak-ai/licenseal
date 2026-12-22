@@ -55,6 +55,7 @@ import httpx
 
 from licenseal.analysis.spdx import (
     all_apply_reading,
+    declares_unlisted_license,
     normalize_license,
     spdx_from_license_url,
 )
@@ -76,6 +77,7 @@ from licenseal.resolvers.version_selection import parse_nuget_range, select_vers
 _key = Ecosystem.DOTNET.identity
 
 _NUGET_FLATCONTAINER_URL = "https://api.nuget.org/v3-flatcontainer/{name}/{version}/{name}.nuspec"
+_LONGEST_PLACEHOLDER = 60
 # The flatcontainer's list of a package's published versions.
 _NUGET_INDEX_URL = "https://api.nuget.org/v3-flatcontainer/{name}/index.json"
 
@@ -306,7 +308,7 @@ def _license_from_nuspec(text: str) -> tuple[str, str]:
         tag = _local(child.tag)
         if tag == "license":
             license_type = (child.get("type") or "").strip().lower()
-            content = (child.text or "").strip()
+            content = " ".join((child.text or "").split())
             if license_type == "expression" and content:
                 expression = content
         elif tag == "licenseUrl":
@@ -415,7 +417,14 @@ def resolve_nuget_license(
         expression, license_url = _license_from_nuspec(nuspec_text)
         if expression:
             normalized = normalize_license(expression)
-            if normalized and normalized != "UNKNOWN":
+            # An expression that cannot be read is the declaration all the
+            # same: the URL or a scan may name the very license it restricts.
+            # Only a placeholder leaves the answer to them, and none is long.
+            if (
+                normalized != "UNKNOWN"
+                or len(expression) > _LONGEST_PLACEHOLDER
+                or declares_unlisted_license(expression)
+            ):
                 return LicenseInfo(
                     dependency=dep,
                     license_id=normalized,

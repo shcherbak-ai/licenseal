@@ -392,16 +392,17 @@ class TestResolveNugetLicense:
         assert info.from_registry is False
 
     @respx.mock
-    def test_expression_normalizes_to_unknown_falls_through(self):
-        text = """<package><metadata>
+    @pytest.mark.parametrize("placeholder", ["UNKNOWN", "N/A", "None"])
+    def test_expression_that_is_a_placeholder_falls_through(self, placeholder):
+        text = f"""<package><metadata>
   <id>UnknownExpr</id>
-  <license type="expression">UNKNOWN</license>
+  <license type="expression">{placeholder}</license>
   <licenseUrl>https://www.apache.org/licenses/LICENSE-2.0</licenseUrl>
 </metadata></package>"""
         respx.get(_nuspec_url("UnknownExpr", "1.0.0")).respond(text=text)
         with httpx.Client() as client:
             info = resolve_nuget_license(_dotnet_dep("UnknownExpr", "1.0.0"), client)
-        # Expression was UNKNOWN, but licenseUrl mapped to Apache-2.0.
+        # The expression declares nothing, and licenseUrl maps to Apache-2.0.
         assert info.license_id == "Apache-2.0"
 
     def test_unparseable_version_skips_all_tiers(self):

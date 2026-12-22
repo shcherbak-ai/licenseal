@@ -976,8 +976,19 @@ class TestDeclaredProprietaryLicense:
         assert exit_code == 1
         assert (dep["license"], dep["license_raw"]) == ("Proprietary", "Commercial License")
 
+    @pytest.mark.parametrize(
+        ("declared", "license_id"),
+        [
+            ("Commercial License", "Proprietary"),
+            ("MIT AND house terms", "UNKNOWN"),
+            ("MIT AND\n  house terms", "UNKNOWN"),
+            # Longer than a value a person types, and no license text either:
+            # the field holds an expression.
+            (" AND ".join(["MIT", "Apache-2.0"] * 6) + " AND house terms", "UNKNOWN"),
+        ],
+    )
     @respx.mock
-    def test_nuget_license_is_not_replaced_by_its_license_url(self, tmp_path):
+    def test_nuget_license_is_not_replaced_by_its_license_url(self, tmp_path, declared, license_id):
         _declare_project_license(tmp_path, "MIT")
         (tmp_path / "app.csproj").write_text(
             '<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>'
@@ -989,15 +1000,16 @@ class TestDeclaredProprietaryLicense:
                 200,
                 text=(
                     "<package><metadata><id>Dep</id>"
-                    '<license type="expression">Commercial License</license>'
+                    f'<license type="expression">{declared}</license>'
                     f"<licenseUrl>{_APACHE_URL}</licenseUrl>"
                     "</metadata></package>"
                 ),
             )
         )
+        # Nor by a deps.dev scan: only the batch is mocked, without an answer.
         exit_code, dep = _check(tmp_path)
         assert exit_code == 1
-        assert (dep["license"], dep["license_raw"]) == ("Proprietary", "Commercial License")
+        assert (dep["license"], dep["license_raw"]) == (license_id, " ".join(declared.split()))
 
     @respx.mock
     def test_npm_license_is_not_replaced_by_the_legacy_licenses_field(self, tmp_path):
