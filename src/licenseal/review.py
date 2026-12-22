@@ -230,25 +230,35 @@ def _normalize_reviewed_license(raw_license: str, label: str) -> str:
     return normalized
 
 
+def _parse_problem(exc: ValueError | RecursionError) -> str:
+    """What stopped a TOML or JSON parser, for an error message.
+
+    A parse error can quote what it found in the file, so it is escaped. A
+    bare ``ValueError`` is Python refusing a number of thousands of digits,
+    in words that are for a programmer.
+    """
+    if type(exc) is ValueError:
+        return "a number in it has too many digits"
+    return _printable(str(exc))
+
+
 def load_review_file(project_path: Path) -> ReviewFileContents:
     """Load reviewed license overrides from `licenseal.review.toml` when present."""
     review_file = project_path / REVIEW_FILE_NAME
-    if not review_file.exists():
-        return ReviewFileContents()
-
     try:
         with open(review_file, "rb") as f:
             data = tomllib.load(f)
+    except FileNotFoundError:
+        return ReviewFileContents()
     except OSError as exc:
         raise click.ClickException(f"Could not read {REVIEW_FILE_NAME}: {exc}.") from exc
     except UnicodeDecodeError as exc:
         raise click.ClickException(
             f"Invalid {REVIEW_FILE_NAME}: the file must be UTF-8 ({exc})."
         ) from exc
-    except (tomllib.TOMLDecodeError, RecursionError) as exc:
-        # RecursionError: tables or arrays nested too deeply to parse. A parse
-        # error can quote what it found in the file.
-        raise click.ClickException(f"Invalid {REVIEW_FILE_NAME}: {_printable(str(exc))}.") from exc
+    except (ValueError, RecursionError) as exc:
+        # RecursionError: tables or arrays nested too deeply to parse.
+        raise click.ClickException(f"Invalid {REVIEW_FILE_NAME}: {_parse_problem(exc)}.") from exc
 
     entries = data.get("review", [])
     if not isinstance(entries, list):
@@ -479,9 +489,13 @@ def flagged_entries_from_json_report(
             f"Invalid JSON report at {json_path}: the file must be UTF-8 ({exc}). "
             "`licenseal check -f json -o FILE` writes UTF-8."
         ) from exc
-    except (OSError, json.JSONDecodeError, RecursionError) as exc:
-        # RecursionError: a document nested too deeply to parse.
+    except OSError as exc:
         raise click.ClickException(f"Invalid JSON report at {json_path}: {exc}.") from exc
+    except (ValueError, RecursionError) as exc:
+        # RecursionError: a document nested too deeply to parse.
+        raise click.ClickException(
+            f"Invalid JSON report at {json_path}: {_parse_problem(exc)}."
+        ) from exc
     if not isinstance(data, dict):
         raise click.ClickException(f"Invalid JSON report at {json_path}: expected a JSON object.")
     deps = data.get("dependencies", [])
@@ -667,7 +681,8 @@ def merge_review_template(
 ) -> tuple[str, int]:
     """Append flagged entries that no existing one applies to.
 
-    Returns the merged text and the number of stanzas appended.
+    Returns the merged text and the number of stanzas appended. The existing
+    text is kept as it is, and what is appended takes its line ending.
     """
     pending = [e for e in new_entries if existing_keys.isdisjoint(_entry_review_keys(e))]
     if not pending:
@@ -675,6 +690,17 @@ def merge_review_template(
     appended = render_review_template(pending, include_header=False)
     if not existing_text:
         return appended, len(pending)
-    if not existing_text.endswith("\n"):
-        existing_text += "\n"
-    return existing_text + "\n" + appended, len(pending)
+    newline = "\r\n" if existing_text.partition("\n")[0].endswith("\r") else "\n"
+    separator = newline if existing_text.endswith("\n") else newline * 2
+    merged = existing_text + separator + appended.replace("\n", newline)
+    try:
+        tomllib.loads(merged)
+    except tomllib.TOMLDecodeError as exc:
+        # Both parts are TOML by themselves: the existing one has loaded.
+        raise click.ClickException(
+            f"Cannot add to {REVIEW_FILE_NAME}: it holds its entries in an inline array "
+            "(`review = [ ... ]`), which no `[[review]]` table can follow. Write each entry as a "
+            "`[[review]]` table of its own, with one `field = value` line for each field, and run "
+            "the command again. The file was not changed."
+        ) from exc
+    return merged, len(pending)

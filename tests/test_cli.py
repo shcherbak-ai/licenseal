@@ -19,7 +19,7 @@ import httpx
 import pytest
 import respx
 import tethered
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 from rich.console import Console
 
 from licenseal import __version__
@@ -2339,7 +2339,7 @@ class TestCheckCommand:
             note = "verified manually"
             """)
         review_path = tmp_path / "licenseal.review.toml"
-        review_path.write_text(original)
+        review_path.write_text(original, encoding="utf-8", newline="\n")
         _mock_pypi("mystery-lib", "Unknown", version="1.0.0")
         _mock_pypi("lgpl-lib", "LGPL-3.0-only", version="2.0.0")
 
@@ -2353,7 +2353,7 @@ class TestCheckCommand:
         # New flagged entry appended.
         assert 'package = "lgpl-lib"' in text
         assert "Appended 1 review entry" in result.output
-        # LF line endings on every platform (text mode would write CRLF on Windows).
+        # The line endings of the file, on every platform (text mode would write CRLF on Windows).
         assert b"\r\n" not in review_path.read_bytes()
 
     @respx.mock
@@ -2554,6 +2554,11 @@ class TestCheckCommand:
                 "while decoding a JSON array",
                 id="nested-too-deeply",
             ),
+            pytest.param(
+                b'{"dependencies": [], "elapsed_seconds": ' + b"9" * 5000 + b"}",
+                "report.json: a number in it has too many digits.",
+                id="number-too-long",
+            ),
         ],
     )
     def test_init_review_file_from_report_rejects_an_unreadable_report(
@@ -2633,6 +2638,49 @@ class TestCheckCommand:
         assert isinstance(result.exception, SystemExit)
         assert result.exit_code == 1
         assert "Error: Invalid licenseal.review.toml: the file must be UTF-8" in result.output
+        assert review_file.read_bytes() == original
+
+    @staticmethod
+    def _merge(project: Path) -> Result:
+        """``init-review-file --merge`` from a report with one flagged dependency, ``pkg-b``."""
+        row = {
+            "ecosystem": "python",
+            "name": "pkg-b",
+            "resolved_version": "2.0.0",
+            "verdict": "unknown",
+        }
+        report = project / "report.json"
+        report.write_text(json.dumps({"dependencies": [row]}), encoding="utf-8")
+        return CliRunner().invoke(
+            main,
+            ["init-review-file", "--path", str(project), "--from-report", str(report), "--merge"],
+        )
+
+    def test_init_review_file_merge_keeps_the_bytes_of_the_file(self, tmp_path):
+        review_file = tmp_path / "licenseal.review.toml"
+        original = ("# José\n" + _REVIEW_STANZA).replace("\n", "\r\n").encode("utf-8")
+        review_file.write_bytes(original)
+        result = self._merge(tmp_path)
+        assert result.exit_code == 0
+        merged = review_file.read_bytes()
+        assert merged.startswith(original + b"\r\n# detected: UNKNOWN\r\n")
+        assert merged.count(b"\n") == merged.count(b"\r\n")
+        contents = load_review_file(tmp_path)
+        assert contents.licenses == {"python:pkg-a@1.0.0": "MIT"}
+        assert contents.incomplete == ["python:pkg-b@2.0.0"]
+
+    def test_init_review_file_merge_leaves_an_inline_array_alone(self, tmp_path):
+        review_file = tmp_path / "licenseal.review.toml"
+        original = (
+            b'review = [\r\n  { ecosystem = "python", package = "pkg-a", version = "1.0.0", '
+            b'license = "MIT" },\r\n]\r\n'
+        )
+        review_file.write_bytes(original)
+        result = self._merge(tmp_path)
+        assert isinstance(result.exception, SystemExit)
+        assert result.exit_code == 1
+        assert "Error: Cannot add to licenseal.review.toml" in result.output
+        assert "`[[review]]` table" in result.output
         assert review_file.read_bytes() == original
 
     def test_init_review_file_handles_no_dependencies(self, tmp_path):
@@ -2816,8 +2864,7 @@ class TestCheckCommand:
 
     @pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])
     def test_init_review_file_from_report_merge_appends_only_blank_stanzas(self, tmp_path, newline):
-        # ``--merge`` re-reads the file in text mode before appending, where a
-        # bare carriage return left in a comment would turn into a line break.
+        # A line break of any kind in a value would end the comment it is in.
         forged = newline.join(
             [
                 "Custom terms",

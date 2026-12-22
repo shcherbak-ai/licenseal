@@ -30,6 +30,8 @@ from licenseal.review import (
     apply_reviewed_licenses,
     flagged_entries_from_json_report,
     flagged_entries_from_results,
+    info_review_keys,
+    load_review_file,
     merge_review_template,
     render_review_template,
 )
@@ -228,6 +230,68 @@ class TestReviewModuleEdgeCases:
         # ``noversion`` was flagged but had no resolved version → unscaffoldable.
         # ``alien`` (invalid ecosystem) and the row without a name are dropped entirely.
         assert unscaffoldable == ["python:noversion"]
+
+    def test_merge_keeps_the_line_endings_of_the_file(self):
+        existing = (
+            '[[review]]\r\necosystem = "npm"\r\npackage = "old"\r\nversion = "1.0.0"\r\n'
+            'license = "MIT"\r\n'
+        )
+        for text in (existing, existing.removesuffix("\r\n")):
+            merged, count = merge_review_template(text, [_entry("new")], {"npm:old@1.0.0"})
+            assert count == 1
+            assert merged.startswith(existing + "\r\n# detected: UNKNOWN\r\n")
+            assert merged.endswith('note = ""\r\n')
+            assert merged.count("\n") == merged.count("\r\n")
+            assert [entry["package"] for entry in tomllib.loads(merged)["review"]] == ["old", "new"]
+
+    @pytest.mark.parametrize(
+        "existing",
+        [
+            'review = [{ecosystem = "npm", package = "old", version = "1.0.0", license = "MIT"}]\n',
+            "# nothing yet\nreview = []\n",
+        ],
+    )
+    def test_merge_refuses_a_file_that_nothing_can_be_appended_to(self, existing):
+        keys = {"npm:old@1.0.0"}
+        with pytest.raises(click.ClickException) as raised:
+            merge_review_template(existing, [_entry("new")], keys)
+        assert raised.value.message.startswith(
+            "Cannot add to licenseal.review.toml: it holds its entries in an inline array"
+        )
+        assert "`[[review]]` table of its own" in raised.value.message
+        # Nothing to add is no reason to refuse.
+        assert merge_review_template(existing, [_entry("old")], keys) == (existing, 0)
+
+    def test_number_of_too_many_digits_is_an_error_message(self, tmp_path):
+        (tmp_path / "licenseal.review.toml").write_text(
+            f"schema = {'9' * 5000}\n", encoding="utf-8"
+        )
+        with pytest.raises(click.ClickException) as raised:
+            load_review_file(tmp_path)
+        assert raised.value.message == (
+            "Invalid licenseal.review.toml: a number in it has too many digits."
+        )
+
+    def test_names_that_differ_by_a_space_are_two_packages(self, tmp_path):
+        infos = [
+            LicenseInfo(
+                dependency=Dependency(name, "==1.0.0", Ecosystem.NPM),
+                license_id="UNKNOWN",
+                license_raw="",
+                resolved_version="1.0.0",
+            )
+            for name in ("leaf", "leaf ")
+        ]
+        (tmp_path / "licenseal.review.toml").write_text(
+            '[[review]]\necosystem = "npm"\npackage = "leaf "\nversion = "1.0.0"\n'
+            'license = "MIT"\n',
+            encoding="utf-8",
+        )
+        contents = load_review_file(tmp_path)
+        assert contents.licenses == {"npm:leaf @1.0.0": "MIT"}
+        flagged = {key for info in infos for key in info_review_keys(info)}
+        apply_reviewed_licenses(infos, contents, flagged)
+        assert [info.reviewed for info in infos] == [False, True]
 
     def test_flagged_entries_from_json_rejects_non_object_root(self, tmp_path):
 

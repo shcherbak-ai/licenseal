@@ -1527,7 +1527,8 @@ def init_review_file(
 
     if review_file.exists():
         existing_contents = load_review_file(project_path)
-        existing_text = review_file.read_text(encoding="utf-8")
+        # As bytes, in and out: what the file holds, its line endings included, is kept.
+        existing_text = review_file.read_bytes().decode("utf-8")
         merged_text, appended = merge_review_template(
             existing_text, flagged, existing_contents.all_keys
         )
@@ -1535,7 +1536,7 @@ def init_review_file(
             click.echo("No new flagged dependencies to add.", err=True)
             _warn_unscaffoldable(unscaffoldable, unwritable)
             return
-        review_file.write_text(merged_text, encoding="utf-8", newline="\n")
+        review_file.write_bytes(merged_text.encode("utf-8"))
         suffix = "y" if appended == 1 else "ies"
         click.echo(f"Appended {appended} review entr{suffix} to {REVIEW_FILE_NAME}.")
     else:
