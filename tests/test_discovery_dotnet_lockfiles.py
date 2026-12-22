@@ -606,9 +606,8 @@ class TestNugetLockfileAttribution:
             "ProdGrandchild": (DependencyGroup.PROD, 1, ("ProdLib",)),
             "DevTool": (DependencyGroup.DEV, 0, ()),
             "DevChild": (DependencyGroup.DEV, 1, ("DevTool",)),
-            # Reached from both roots: production wins, and only the
-            # production root is listed.
-            "Shared": (DependencyGroup.PROD, 1, ("ProdLib",)),
+            # Reached from both roots: production wins, and both are listed.
+            "Shared": (DependencyGroup.PROD, 1, ("DevTool", "ProdLib")),
         }
 
     def test_dev_only_chain_dropped_without_dev(self, tmp_path):
@@ -620,6 +619,8 @@ class TestNugetLockfileAttribution:
         )
         assert set(deps) == {"ProdLib", "ProdChild", "ProdGrandchild", "Shared"}
         assert {d.group for d in deps.values()} == {DependencyGroup.PROD}
+        # A root that is not in the report is no row's ancestor.
+        assert deps["Shared"].direct_ancestors == ("ProdLib",)
 
     def test_dev_root_reached_from_prod_root_is_prod(self, tmp_path):
         # DevTool is declared dev, but the production ProdLib depends on it.
@@ -631,8 +632,8 @@ class TestNugetLockfileAttribution:
             "ProdLib": (DependencyGroup.PROD, 0, ()),
             # Still a direct dependency: depth 0, no ancestors.
             "DevTool": (DependencyGroup.PROD, 0, ()),
-            "DevChild": (DependencyGroup.PROD, 1, ("ProdLib",)),
-            "Shared": (DependencyGroup.PROD, 1, ("ProdLib",)),
+            "DevChild": (DependencyGroup.PROD, 1, ("DevTool", "ProdLib")),
+            "Shared": (DependencyGroup.PROD, 1, ("DevTool", "ProdLib")),
             # No root reaches these any more: kept as PROD, no ancestors.
             "ProdChild": (DependencyGroup.PROD, 1, ()),
             "ProdGrandchild": (DependencyGroup.PROD, 1, ()),

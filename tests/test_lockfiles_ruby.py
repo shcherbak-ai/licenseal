@@ -302,7 +302,8 @@ class TestOwnGemOfTheLockfile:
         assert rows == {
             "runtime-gem": ("prod", 0, ()),
             "core-gem": ("prod", 0, ()),
-            "child-gem": ("prod", 1, ("runtime-gem", "test-tool")),
+            # The test tool is named where it has a row.
+            "child-gem": ("prod", 1, ("runtime-gem", "test-tool")[: 1 + include_dev]),
             **(dev_rows if include_dev else {}),
         }
 

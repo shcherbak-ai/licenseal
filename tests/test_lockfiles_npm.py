@@ -2829,15 +2829,17 @@ class TestWholeProject:
         },
         "devDependencies": {"tool": "^1.0.0"},
     }
+    _SHARED = [
+        # The versions of a package share its group and ancestors.
+        _Row("shared", "==1.0.0", ancestors=("top",)),
+        _Row("shared", "==2.0.0", ancestors=("top",)),
+    ]
     _PROD = [
         _Row("bundler", "==5.0.0", ancestors=("top",)),
         _Row("bundler-fork", "==1.0.0"),
         _Row("fork-core", "==1.0.0", ancestors=("bundler-fork",)),
         _Row("inner", "==1.0.0", ancestors=("top",)),
         _Row("native-core", "==1.0.0", ancestors=("top",)),
-        _Row("shared", "==1.0.0", ancestors=("top",)),
-        # The versions of a package share its group and ancestors.
-        _Row("shared", "==2.0.0", ancestors=("top",)),
         _Row("strings", "==4.0.0", ancestors=("top",)),
         _Row("top", "==1.0.0"),
         _Row("via-git", "==1.0.0", ancestors=("top",)),
@@ -2895,8 +2897,9 @@ class TestWholeProject:
             _Row("forked", *forked, ancestors=("top",)),
             _Row("linked", linked, "../linked"),
         ]
-        assert _scan(project, include_dev=False) == (sorted(prod), [])
-        assert _scan(project, include_dev=True) == (sorted(prod + self._DEV), [])
+        assert _scan(project, include_dev=False) == (sorted(prod + self._SHARED), [])
+        shared = [row._replace(ancestors=("tool", "top")) for row in self._SHARED]
+        assert _scan(project, include_dev=True) == (sorted(prod + shared + self._DEV), [])
 
 
 _UNLISTED_ALIAS = (

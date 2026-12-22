@@ -5235,7 +5235,7 @@ class TestDotnetEcosystem:
             assert exit_code == 1
             assert {name: (d["group"], d["verdict"]) for name, d in rows.items()} == expected
             assert rows["SharedGpl"]["source"] == "App.csproj"
-            assert rows["SharedChild"]["direct_ancestors"] == ["ProdLib"]
+            assert rows["SharedChild"]["direct_ancestors"] == ["ProdLib", "SharedGpl"]
 
         # Control: the same graph without the lockfile, read from the
         # registry, gives the same answer in both modes.

@@ -67,6 +67,7 @@ def _attribute(
     name_case: dict[str, str],
     prod_root_names: set[str],
     dev_root_names: set[str],
+    include_dev: bool,
 ) -> tuple[
     dict[str, DependencyGroup],
     dict[str, tuple[str, ...]],
@@ -78,6 +79,9 @@ def _attribute(
 
     When no root is in the lockfile at all, reachability says nothing about
     it: every package is PROD with no ancestors.
+
+    A package names every root in the report that reaches it: without
+    ``include_dev``, a dev root only when a prod root reaches it too.
     """
     if name_case.keys().isdisjoint(prod_root_names | dev_root_names):
         # None of the direct deps discovery found is in this lockfile: its
@@ -86,8 +90,10 @@ def _attribute(
         # report nothing, so keep them all, conservatively as PROD.
         return dict.fromkeys(name_case, DependencyGroup.PROD), {}
     prod_roots = {n: name_case[n] for n in prod_root_names if n in name_case}
-    dev_roots = {n: name_case[n] for n in dev_root_names if n in name_case}
     prod_anc = compute_direct_ancestors(edges, prod_roots)
+    dev_roots = {
+        n: name_case[n] for n in dev_root_names if n in name_case and (include_dev or n in prod_anc)
+    }
     dev_anc = compute_direct_ancestors(edges, dev_roots)
 
     group_by_name: dict[str, DependencyGroup] = {}
@@ -107,6 +113,8 @@ def _attribute(
         if n not in group_by_name:
             group_by_name[n] = DependencyGroup.DEV
             ancestors_by_name[n] = ancestors
+        else:
+            ancestors_by_name[n] = tuple(sorted({*ancestors_by_name[n], *ancestors}))
     return group_by_name, ancestors_by_name
 
 
@@ -211,7 +219,9 @@ def parse_cargo_lock(
                 record_unexpected_type(path, "an entry of package")
     record_unread_entries(path, len(packages), len(seen))
 
-    group_by_name, ancestors_by_name = _attribute(edges, name_case, prod_root_names, dev_root_names)
+    group_by_name, ancestors_by_name = _attribute(
+        edges, name_case, prod_root_names, dev_root_names, include_dev
+    )
 
     out: list[Dependency] = []
     for name, version, origin in raw_pkgs:

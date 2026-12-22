@@ -1413,6 +1413,13 @@ def _promote_directs_reached_from_prod(
             out[index] = replace(dep, group=DependencyGroup.PROD)
 
 
+def _ancestors_of(
+    key: tuple[str, str], *owners: dict[tuple[str, str], set[str]]
+) -> tuple[str, ...]:
+    """Every direct dep that pulls in ``key``, whichever group it is in."""
+    return tuple(sorted(set().union(*(owner.get(key, ()) for owner in owners))))
+
+
 _dotnet_key = Ecosystem.DOTNET.identity
 
 
@@ -1451,7 +1458,7 @@ def _resolve_dotnet_transitive(
        parallelized across directs. Each node of a direct's subgraph is
        attributed, by ``(identity, version)``, to the directs whose
        subgraph lists it: PROD when a PROD direct's does, otherwise DEV,
-       with the listing directs as its ancestors.
+       with all the listing directs as its ancestors.
 
     Every distinct version is a row, in both paths. A ``paket.lock`` entry
     is a row at its pinned version in each group that lists it; a package
@@ -1616,10 +1623,6 @@ def _resolve_dotnet_transitive(
         if key in direct_keys:
             # The row of the direct pinned to this version stands for the node.
             continue
-        if key in prod_owners:
-            group, owners = DependencyGroup.PROD, prod_owners[key]
-        else:
-            group, owners = DependencyGroup.DEV, dev_owners[key]
         node_version = key[1]
         out.append(
             Dependency(
@@ -1628,9 +1631,9 @@ def _resolve_dotnet_transitive(
                 # no version that can be pinned: reported, resolved UNKNOWN.
                 version_constraint=f"=={node_version}" if node_version else "",
                 ecosystem=Ecosystem.DOTNET,
-                group=group,
+                group=DependencyGroup.PROD if key in prod_owners else DependencyGroup.DEV,
                 depth=1,
-                direct_ancestors=tuple(sorted(owners)),
+                direct_ancestors=_ancestors_of(key, prod_owners, dev_owners),
                 version_estimated=True,
             )
         )
@@ -2129,7 +2132,7 @@ def _resolve_java_transitive(
        endpoint per direct dep, in parallel. The response is the
        fully-resolved subgraph rooted at that dep, so each of its nodes
        is attributed, by ``(name, version)``, to that direct: PROD when
-       a PROD direct's subgraph lists it, otherwise DEV, with the
+       a PROD direct's subgraph lists it, otherwise DEV, with all the
        listing directs as its ancestors. A DEV direct is PROD when a
        PROD direct's subgraph lists it at the version it declares. The
        PROD rows of a walk that includes the DEV directs are therefore
@@ -2280,12 +2283,12 @@ def _resolve_java_transitive(
             # declares (promoted above when a PROD direct pulls that in).
             continue
         if key in prod_owners:
-            group, owners = DependencyGroup.PROD, prod_owners[key]
+            group = DependencyGroup.PROD
         elif identity in dev_direct_names:
             # Another version of a DEV direct, pulled in by DEV directs only.
             continue
         else:
-            group, owners = DependencyGroup.DEV, dev_owners[key]
+            group = DependencyGroup.DEV
 
         # No emission-time ``include_dev`` filter here: DEV direct deps
         # are already filtered out of ``direct_uncovered`` upstream, so
@@ -2299,7 +2302,7 @@ def _resolve_java_transitive(
                 ecosystem=Ecosystem.JAVA,
                 group=group,
                 depth=1,
-                direct_ancestors=tuple(sorted(owners)),
+                direct_ancestors=_ancestors_of(key, prod_owners, dev_owners),
                 version_estimated=True,
             )
         )

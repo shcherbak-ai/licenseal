@@ -309,7 +309,13 @@ def parse_composer_lockfile(
     production = prod_root_names | {entry.key for entry in entries if not entry.dev}
     reached = compute_direct_ancestors({**edges, "": production}, {"": ""})
     ancestors = compute_direct_ancestors(
-        edges, {entry.key: entry.name for entry in entries if entry.key in direct}
+        edges,
+        # Every root with a row in the report.
+        {
+            entry.key: entry.name
+            for entry in entries
+            if entry.key in direct and (include_dev or entry.key in reached)
+        },
     )
 
     rows: list[Dependency] = []

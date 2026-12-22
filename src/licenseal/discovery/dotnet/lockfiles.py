@@ -332,7 +332,7 @@ def parse_nuget_lockfile(
       default.
 
     A root is depth 0 with no ancestors. Any other package is depth 1 and
-    lists the roots of its own group that reach it. Edges are keyed by name,
+    lists every root in the report that reaches it. Edges are keyed by name,
     so they are unioned across the versions of a package the lockfile holds.
 
     An unreadable file yields nothing; an unparseable one is also recorded
@@ -368,6 +368,14 @@ def parse_nuget_lockfile(
     )
     beyond_dev = {name: to for name, to in edges.items() if name not in dev_root_names}
     shipped = compute_direct_ancestors({**beyond_dev, "": other_projects}, {"": ""})
+    # Without the DEV dependencies, a DEV root is in the report only when a
+    # PROD root reaches it.
+    reported_roots = prod_root_names | (
+        dev_root_names if include_dev else dev_root_names & prod_anc.keys()
+    )
+    ancestors = compute_direct_ancestors(
+        edges, {n: name_case[n] for n in reported_roots if n in name_case}
+    )
 
     out: list[Dependency] = []
     for entry in entries:
@@ -377,13 +385,10 @@ def parse_nuget_lockfile(
         is_root = lower in prod_root_names or lower in dev_root_names
         if lower in prod_root_names or lower in prod_anc:
             group = DependencyGroup.PROD
-            ancestors = prod_anc.get(lower, ())
         elif is_root or (lower in dev_anc and lower not in shipped):
             group = DependencyGroup.DEV
-            ancestors = dev_anc.get(lower, ())
         else:
             group = DependencyGroup.PROD
-            ancestors = ()
 
         if group == DependencyGroup.DEV and not include_dev:
             continue
@@ -395,7 +400,7 @@ def parse_nuget_lockfile(
                 ecosystem=Ecosystem.DOTNET,
                 group=group,
                 depth=0 if is_root else 1,
-                direct_ancestors=() if is_root else ancestors,
+                direct_ancestors=() if is_root else ancestors.get(lower, ()),
             )
         )
     return out

@@ -256,7 +256,10 @@ def parse_mix_lock(
     prod_reachable = _reachable(edges, prod_root_names)
     dev_reachable = _reachable(edges, dev_root_names) - prod_reachable
 
-    roots_for_attribution = {n: name_case[n] for n in direct_names if n in name_case}
+    # Every root with a row in the report: without the dev dependencies, none
+    # that only they need.
+    reported_roots = direct_names if include_dev else direct_names - dev_reachable
+    roots_for_attribution = {n: name_case[n] for n in reported_roots if n in name_case}
     ancestors = compute_direct_ancestors(edges, roots_for_attribution)
 
     out: list[Dependency] = []

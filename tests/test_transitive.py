@@ -1459,13 +1459,14 @@ class TestCargoOffRegistryDependencyClosure:
             ),
             encoding="utf-8",
         )
-        production = {
-            ("runtime", "==1.0.0", self.PROD, 0, (), "Cargo.toml"),
+        runtime = ("runtime", "==1.0.0", self.PROD, 0, (), "Cargo.toml")
+        assert self._rows(_resolve_tree(tmp_path, include_dev=False)) == {
+            runtime,
             ("runtime-child", "==1.0.0", self.PROD, 1, ("runtime",), ""),
         }
-        assert self._rows(_resolve_tree(tmp_path, include_dev=False)) == production
         assert self._rows(_resolve_tree(tmp_path, include_dev=True)) == {
-            *production,
+            runtime,
+            ("runtime-child", "==1.0.0", self.PROD, 1, ("runtime", "test-fork"), ""),
             ("test-fork", "==0.3.0", self.DEV, 0, (), "Cargo.toml"),
             ("test-dep", "==1.0.0", self.DEV, 1, ("test-fork",), ""),
         }
@@ -2746,9 +2747,11 @@ class TestDevScanKeepsProductionRows:
         assert ancestors["org.example:shared", "==1.0"] == ("org.example:runtime-lib",)
         assert ancestors["org.example:shared", "==2.0"] == ("org.example:test-tool",)
         assert ancestors["org.example:only-two", "==1.0"] == ("org.example:test-tool",)
-        # Control: the version both subgraphs list is PROD, under the
-        # production direct.
-        assert ancestors["org.example:both", "==1.0"] == ("org.example:runtime-lib",)
+        # Control: the version both subgraphs list is PROD, and names both.
+        assert ancestors["org.example:both", "==1.0"] == (
+            "org.example:runtime-lib",
+            "org.example:test-tool",
+        )
 
     @respx.mock
     def test_maven_test_direct_at_another_version_than_production_pulls_in(self, tmp_path):
@@ -7628,7 +7631,7 @@ class TestNugetLockfileGraph:
         expected = {
             "ProdLib": (DependencyGroup.PROD, 0, ()),
             "SharedLib": (DependencyGroup.PROD, 0, ()),
-            "SharedChild": (DependencyGroup.PROD, 1, ("ProdLib",)),
+            "SharedChild": (DependencyGroup.PROD, 1, ("ProdLib", "SharedLib")),
         }
         for include_dev in (False, True):
             deps = self._resolve(tmp_path, include_dev=include_dev)
@@ -9014,7 +9017,7 @@ class TestRLockfileFirstPath:
 
 
 class TestRIndexClosure:
-    """Direct unit tests for the CRAN-index transitive closure walk."""
+    """Direct unit tests for the walk over the CRAN index."""
 
     def test_diamond_and_off_index_node(self):
         from licenseal.transitive import _r_index_closure
@@ -9313,3 +9316,164 @@ class TestOwnPackageNameInALockfile:
         rows, diags = _resolve(tmp_path)
         assert {(name.rstrip("1"), version) for name, version, _ in rows} == {("base", "==1.0.0")}
         assert diags == []
+
+
+class TestCranIndexWalk:
+    """A project with a DESCRIPTION and no lockfile, against the CRAN index."""
+
+    PROD = DependencyGroup.PROD
+    DEV = DependencyGroup.DEV
+
+    @staticmethod
+    def _index(*records: tuple[str, str, str]) -> None:
+        """Serve an index of ``(package, version, Imports)`` records."""
+        text = "\n".join(
+            f"Package: {name}\nVersion: {version}\nImports: {imports}\nLicense: MIT\n"
+            for name, version, imports in records
+        )
+        respx.get("https://cran.r-project.org/src/contrib/PACKAGES").mock(
+            return_value=httpx.Response(200, text=text)
+        )
+
+    @staticmethod
+    def _rows(project, *, include_dev: bool) -> set[tuple]:
+        return {
+            (d.name, d.version_constraint, d.group, d.depth, d.direct_ancestors)
+            for d in _resolve_tree(project, include_dev=include_dev)
+        }
+
+
+class TestOwnPackageNameInTheRegistryWalk:
+    """What a published package requires is a name that states no source.
+
+    It is the project's own package of that name, unless a manifest takes the
+    name from the registry.
+    """
+
+    @staticmethod
+    def _publish(ecosystem: str, name: str, requires: list[str]) -> None:
+        if ecosystem == "ruby":
+            runtime = [{"name": child, "requirements": ">= 0"} for child in requires]
+            release = {"licenses": ["MIT"], "dependencies": {"runtime": runtime}}
+            base = "https://rubygems.org/api"
+            answers = {
+                f"{base}/v1/gems/{name}.json": {"version": "1.0.0", **release},
+                f"{base}/v2/rubygems/{name}/versions/1.0.0.json": {"number": "1.0.0", **release},
+            }
+        else:
+            base = f"https://hex.pm/api/packages/{name}"
+            answers = {
+                base: {"latest_stable_version": "1.0.0", "releases": [{"version": "1.0.0"}]},
+                f"{base}/releases/1.0.0": {
+                    "requirements": {child: {"requirement": ">= 0.0.0"} for child in requires}
+                },
+            }
+        for url, answer in answers.items():
+            respx.get(url).mock(return_value=httpx.Response(200, json=answer))
+
+
+class TestMavenModules:
+    """What one module declares takes no precedence in the build of another."""
+
+    PROD = DependencyGroup.PROD
+    DEV = DependencyGroup.DEV
+
+    @staticmethod
+    def _pom(artifact: str, *deps: tuple[str, str, str], parent: str = "") -> str:
+        """A POM that declares ``(artifact, version, scope)`` dependencies of ``org.example``."""
+        head = f"<artifactId>{artifact}</artifactId>"
+        if parent:
+            head += (
+                f"<parent><groupId>net.example</groupId><artifactId>{parent}</artifactId>"
+                "<version>1</version></parent>"
+            )
+        else:
+            head += "<groupId>net.example</groupId><version>1</version>"
+        rows = "".join(
+            f"<dependency><groupId>org.example</groupId><artifactId>{name}</artifactId>"
+            + (f"<version>{version}</version>" if version else "")
+            + f"<scope>{scope}</scope></dependency>"
+            for name, version, scope in deps
+        )
+        return f"<project>{head}<dependencies>{rows}</dependencies></project>"
+
+    @staticmethod
+    def _publish(name: str, version: str, *requires: tuple[str, str]) -> None:
+        nodes = [(name, version, "SELF"), *((n, v, "DIRECT") for n, v in requires)]
+        respx.get(
+            "https://api.deps.dev/v3/systems/MAVEN/packages/"
+            f"org.example%3A{name}/versions/{version}:dependencies"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "nodes": [
+                        {
+                            "versionKey": {"name": f"org.example:{n}", "version": v},
+                            "relation": relation,
+                        }
+                        for n, v, relation in nodes
+                    ]
+                },
+            )
+        )
+
+    @staticmethod
+    def _rows(project, *, include_dev: bool) -> dict[tuple[str, str], tuple]:
+        return {
+            (d.name.removeprefix("org.example:"), d.version_constraint.removeprefix("==")): (
+                d.group,
+                d.depth,
+                d.direct_ancestors,
+                d.source,
+            )
+            for d in _resolve_tree(project, include_dev=include_dev)
+        }
+
+
+class TestRenamedHexPackage:
+    """A dependency renamed with ``hex:`` and the package of its local name are two."""
+
+    @staticmethod
+    def _mix(app: str, deps: str) -> str:
+        return (
+            f"defmodule {app.title()}.MixProject do\n  use Mix.Project\n\n"
+            f"  def project do\n    [app: :{app}, deps: deps()]\n  end\n\n"
+            f"  defp deps do\n    [{deps}]\n  end\nend\n"
+        )
+
+    @staticmethod
+    def _publish(name: str, license_id: str, requires: dict[str, str] | None = None) -> None:
+        base = f"https://hex.pm/api/packages/{name}"
+        answers = {
+            base: {
+                "meta": {"licenses": [license_id], "links": {}},
+                "latest_stable_version": "2.0.1",
+                "releases": [{"version": "2.0.1"}],
+            },
+            f"{base}/releases/2.0.1": {
+                "requirements": {n: {"requirement": r} for n, r in (requires or {}).items()}
+            },
+        }
+        for url, answer in answers.items():
+            respx.get(url).mock(return_value=httpx.Response(200, json=answer))
+
+
+class TestGoToolsAndUnreadModules:
+    """A module is dev only when it is known that nothing in production requires it."""
+
+    PROD = DependencyGroup.PROD
+    DEV = DependencyGroup.DEV
+
+    @staticmethod
+    def _go_mod(*requires: str, more: str = "", go: str = "1.24") -> str:
+        lines = "".join(f"require example.org/{name} v1.0.0\n" for name in requires)
+        return (
+            f"module example.com/app\n\ngo {go}\n\ntool example.org/tool/cmd/gen\n\n{lines}\n{more}"
+        )
+
+    @staticmethod
+    def _groups(project, *, include_dev: bool) -> tuple[dict[str, DependencyGroup], list]:
+        with collect_read_diagnostics() as diags:
+            deps = _resolve_tree(project, include_dev=include_dev)
+        return {d.name.removeprefix("example.org/"): d.group for d in deps}, diags
