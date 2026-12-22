@@ -28,7 +28,7 @@ _INCLUDE_RE = re.compile(r"^(?:-r\s*|--requirement(?:\s+|=))(?P<target>\S.*)$")
 
 # ``-e <target>`` / ``--editable <target>``: an editable install of a path or
 # a VCS URL. The target is read like any other requirement.
-_EDITABLE_RE = re.compile(r"^(?:-e\s*|--editable(?:\s+|=))(?P<target>\S.*)$")
+EDITABLE_RE = re.compile(r"^(?:-e\s*|--editable(?:\s+|=))(?P<target>\S.*)$")
 
 # Where the options of a requirement start on its line (``--hash=sha256:…``,
 # ``--config-settings …``): pip ends the requirement at the first word that
@@ -161,7 +161,7 @@ class RequirementsFiles:
                 if included is not None:
                     includes.append(included)
                 continue
-            editable = _EDITABLE_RE.match(line)
+            editable = EDITABLE_RE.match(line)
             if editable:
                 line = editable.group("target").strip()
             # Skip every other option line

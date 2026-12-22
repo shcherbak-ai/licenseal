@@ -1845,6 +1845,52 @@ class TestPyprojectOlderSections:
         ]
         assert gaps == []
 
+    def test_pdm_dev_dependencies(self, tmp_path):
+        """Every group of the table is for development, whatever its name."""
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": """\
+                    [project]
+                    name = "app"
+                    dependencies = ["alpha"]
+                    [project.optional-dependencies]
+                    fast = ["orjson"]
+                    [tool.pdm.dev-dependencies]
+                    workflow = ["alpha", "pdm-bump>=0.7", "app[fast]"]
+                    local = [
+                        "-e file:./packages/member#egg=member",
+                        "--editable git+https://example.org/team/forked@v1#egg=forked",
+                    ]
+                    """,
+                "packages/member/pyproject.toml": "[project]\nname = 'member'\n",
+            },
+        )
+        assert rows == [
+            ("alpha", "", "prod"),
+            ("forked", "git+https://example.org/team/forked@v1", "dev"),
+            ("orjson", "", "prod"),
+            ("pdm-bump", ">=0.7", "dev"),
+        ]
+        assert gaps == []
+
+    @pytest.mark.parametrize(
+        ("table", "expected", "what"),
+        [
+            ("dev-dependencies = ['pytest']", [], "tool.pdm.dev-dependencies"),
+            ("dev-dependencies.dev = 'pytest'", [], "an entry of tool.pdm.dev-dependencies"),
+            (
+                "dev-dependencies.dev = ['pytest', 1]",
+                [("pytest", "", "dev")],
+                "an entry of tool.pdm.dev-dependencies",
+            ),
+        ],
+    )
+    def test_pdm_table_of_another_type_is_a_gap(self, tmp_path, table, expected, what):
+        rows, gaps = _scan(tmp_path, {"pyproject.toml": f"[tool.pdm]\n{table}\n"})
+        assert rows == expected
+        assert set(gaps) == {f"{what} has an unexpected type; ignored"}
+
 
 class TestPyprojectGroupNames:
     def test_group_names_compare_under_pep_503(self, tmp_path):
@@ -1856,13 +1902,43 @@ class TestPyprojectGroupNames:
                     name = "app"
                     [dependency-groups]
                     Dev = [{ include-group = "type_stubs" }]
-                    type-stubs = ["mypy", { include-group = "missing" }]
+                    type-stubs = ["mypy", { include-group = "EXTRA" }]
                     Extra = ["alpha"]
                     extra = ["beta"]
                     """
             },
         )
-        assert rows == [("alpha", "", "prod"), ("beta", "", "prod"), ("mypy", "", "dev")]
+        assert rows == [("alpha", "", "dev"), ("beta", "", "dev"), ("mypy", "", "dev")]
+        assert gaps == []
+
+    @pytest.mark.parametrize("group", ["dev", "serve"])
+    def test_include_of_a_group_that_is_declared_nowhere_is_a_gap(self, tmp_path, group):
+        rows, gaps = _scan(
+            tmp_path,
+            {
+                "pyproject.toml": f"""\
+                    [project]
+                    name = "app"
+                    [dependency-groups]
+                    {group} = ["alpha", {{ include-group = "gone" }}, {{ include-group = "gone" }}]
+                    """
+            },
+        )
+        assert rows == [("alpha", "", "dev" if group == "dev" else "prod")]
+        assert gaps == [_unread("an include of a dependency group that it does not declare")]
+
+    @pytest.mark.parametrize(
+        "elsewhere",
+        [
+            "[tool.poetry.group.Type_Stubs.dependencies]\nalpha = '*'",
+            "[tool.pdm.dev-dependencies]\nType_Stubs = ['alpha']",
+        ],
+    )
+    def test_include_of_a_group_of_a_tool_table(self, tmp_path, elsewhere):
+        """Poetry and PDM add the groups of their own tables to the standard ones."""
+        declared = "[dependency-groups]\ndev = [{ include-group = 'type-stubs' }]\n"
+        rows, gaps = _scan(tmp_path, {"pyproject.toml": f"{declared}{elsewhere}\n"})
+        assert [name for name, _, _ in rows] == ["alpha"]
         assert gaps == []
 
 

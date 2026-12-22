@@ -26,7 +26,7 @@ from licenseal.discovery.python import (
     table_spec,
     with_own_extras,
 )
-from licenseal.discovery.python.requirements import RequirementsFiles
+from licenseal.discovery.python.requirements import EDITABLE_RE, RequirementsFiles
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # PEP 503: collapse runs of `-`, `_`, `.` to a single `-` and lowercase.
@@ -323,17 +323,26 @@ def _workspace_sources(
     return workspace.sources
 
 
+def _pdm_groups(filepath: Path, data: dict) -> dict:
+    """The ``[tool.pdm.dev-dependencies]`` table: a list of requirements for each group."""
+    section = "dev-dependencies"
+    pdm = _tool_table(filepath, data, "pdm")
+    return typed_field(filepath, pdm, section, dict, f"tool.pdm.{section}") or {}
+
+
 def _group_entries(filepath: Path, data: dict) -> tuple[dict[str, list[str]], dict[str, set[str]]]:
     """What each PEP 735 ``[dependency-groups]`` group holds, by its identity.
 
     Returns the requirement strings of each group, and the groups each one
     includes (``{ include-group = "<other>" }``). Names are compared under
-    PEP 503, and two spellings of one name are one group.
+    PEP 503, and two spellings of one name are one group. An included group
+    that neither this table nor the one of Poetry or PDM declares is a gap.
     """
     strings: dict[str, list[str]] = {}
     includes: dict[str, set[str]] = {}
     section = "dependency-groups"
-    for name, entries in (typed_field(filepath, data, section, dict) or {}).items():
+    table = typed_field(filepath, data, section, dict) or {}
+    for name, entries in table.items():
         if not isinstance(entries, list):
             record_unexpected_type(filepath, f"an entry of {section}")
             continue
@@ -347,6 +356,13 @@ def _group_entries(filepath: Path, data: dict) -> tuple[dict[str, list[str]], di
                 included.add(_pep503_normalize(include))
             else:
                 record_unexpected_type(filepath, f"an entry of {section}")
+    poetry = _tool_table(filepath, data, "poetry")
+    poetry_groups = typed_field(filepath, poetry, "group", dict, "tool.poetry.group") or {}
+    declared = map(_pep503_normalize, (*table, *poetry_groups, *_pdm_groups(filepath, data)))
+    if not set().union(*includes.values()) <= set(declared):
+        record_unread_declaration(
+            filepath, "an include of a dependency group that it does not declare"
+        )
     return strings, includes
 
 
@@ -507,14 +523,18 @@ def _parse_pyproject_deps(
     for extra, lists in dynamic_extras.items():
         extras.setdefault(_pep503_normalize(extra), []).extend(lists)
 
-    # PEP 735: [dependency-groups] (uv, pdm), and uv's older list of the
-    # development dependencies.
+    # PEP 735: [dependency-groups] (uv, pdm), and the older lists of uv and PDM,
+    # which hold development dependencies only.
     groups = _dependency_groups(filepath, data, source, scan_root)
     uv = _tool_table(filepath, data, "uv")
     uv_section = "tool.uv.dev-dependencies"
-    uv_dev = _string_list(filepath, uv.get("dev-dependencies"), uv_section)
+    older = _string_list(filepath, uv.get("dev-dependencies"), uv_section)
+    for listed in _pdm_groups(filepath, data).values():
+        for line in _string_list(filepath, listed, "tool.pdm.dev-dependencies", entry=True):
+            editable = EDITABLE_RE.match(line)
+            older.append(editable.group("target") if editable else line)
     groups.setdefault("dev", []).extend(
-        _extract_deps(uv_dev, DependencyGroup.DEV, source, filepath, scan_root)
+        _extract_deps(older, DependencyGroup.DEV, source, filepath, scan_root)
     )
 
     own: list[str] = []
