@@ -14,9 +14,10 @@ The two relevant files are:
       source https://api.nuget.org/v3/index.json
 
       nuget Newtonsoft.Json ~> 13.0
-      nuget Serilog >= 3.1
+      nuget Serilog >= 3.1 copy_local: true
+      clitool dotnet-fable 1.0.0
 
-      group Test
+      group Test // unit tests
           source https://api.nuget.org/v3/index.json
           nuget xunit
           nuget FsCheck
@@ -83,12 +84,12 @@ from licenseal.models import Dependency, DependencyGroup, Ecosystem
 _DEPENDENCIES_FILENAME = "paket.dependencies"
 _LOCK_FILENAME = "paket.lock"
 
-# Matches ``nuget <PackageName> [<VersionConstraint>]`` lines. Version
-# constraint is optional — Paket allows ``nuget X`` to mean "any version"
-# (Paket's resolver picks the latest, but for license-discovery the
-# missing-version handling is the same as elsewhere: emit empty, let the
-# resolver UNKNOWN).
-_NUGET_LINE_RE = re.compile(r"^\s*nuget\s+(\S+)(?:\s+(.+))?$", re.IGNORECASE)
+# The lines of ``paket.dependencies`` that name a NuGet package. A command-line
+# tool (``clitool``) is one like any other.
+_PACKAGE_KEYWORDS = frozenset({"nuget", "clitool"})
+
+# A comment, on a line of its own or after something else.
+_COMMENT_RE = re.compile(r"//|(?:^|\s)#")
 
 # Matches a Paket lockfile entry: ``    Package.Name (version)`` or
 # ``      Sub.Dep (>= 1.0)``. The leading whitespace is captured because the
@@ -97,14 +98,12 @@ _NUGET_LINE_RE = re.compile(r"^\s*nuget\s+(\S+)(?:\s+(.+))?$", re.IGNORECASE)
 # (rare) yield empty version. The pattern is not anchored at the end of the
 # line: either kind of line can carry trailing options after the version
 # (`` - restriction: >= netstandard2.0``, `` - framework: …``,
-# `` - copy_local: true``).
-_LOCK_ENTRY_RE = re.compile(r"^(\s+)(\S+)\s*\(([^)]*)\)")
+# `` - copy_local: true``). A name holds no parenthesis, so a line has one
+# reading and is never tried again from another position.
+_LOCK_ENTRY_RE = re.compile(r"^(\s+)([^\s(]+)\s*\(([^)]*)\)")
 
-# Group-line shapes:
-# In paket.dependencies: ``group <name>`` (lowercase ``group`` keyword).
-# In paket.lock: ``GROUP <name>`` (uppercase).
-_GROUP_DEPS_RE = re.compile(r"^\s*group\s+(\S+)\s*$", re.IGNORECASE)
-_GROUP_LOCK_RE = re.compile(r"^GROUP\s+(\S+)\s*$")
+# A group line of paket.lock: ``GROUP <name>``, in uppercase.
+_GROUP_LOCK_RE = re.compile(r"^GROUP\s+(\S.*)$")
 
 # Source-line markers in the lockfile. Each source-section header
 # changes how we treat following entries. Only NUGET sections are
@@ -131,35 +130,34 @@ def _group_to_dependency_group(group_name: str) -> DependencyGroup:
 def _parse_paket_dependencies_text(text: str) -> list[tuple[str, str, DependencyGroup]]:
     """Parse ``paket.dependencies`` text into ``(name, version_constraint, group)`` tuples.
 
-    Only ``nuget`` source lines are emitted; ``git``, ``github``, ``http``
-    sources are silently skipped (out of registry-only scope). Group
+    Only ``nuget`` and ``clitool`` lines are emitted; ``git``, ``github``,
+    ``http`` sources are silently skipped (out of registry-only scope). Group
     membership is tracked via the running-group state; the implicit
     pre-group section is PROD.
 
-    Version constraints (``~> 13.0``, ``>= 3.1``, etc.) are kept as-is —
-    the resolver's version-extraction logic in :mod:`.resolvers.nuget`
-    handles range constraints by picking a conservative pinned version.
+    A version constraint (``~> 13.0``, ``>= 3.1``, or none) is kept as
+    written. The options after it (``copy_local: true``, ``framework: net48``)
+    and a comment are not part of it.
     """
     out: list[tuple[str, str, DependencyGroup]] = []
     current_group = DependencyGroup.PROD
     for raw_line in text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("//") or stripped.startswith("#"):
+        words = _COMMENT_RE.split(raw_line, maxsplit=1)[0].split()
+        if len(words) < 2:
             continue
-        group_match = _GROUP_DEPS_RE.match(raw_line)
-        if group_match:
-            current_group = _group_to_dependency_group(group_match.group(1))
-            continue
-        nuget_match = _NUGET_LINE_RE.match(raw_line)
-        if not nuget_match:
-            continue
-        name = nuget_match.group(1).strip()
-        constraint_raw = (nuget_match.group(2) or "").strip()
-        # Strip trailing inline ``// comment`` if present.
-        if "//" in constraint_raw:
-            constraint_raw = constraint_raw.split("//", 1)[0].strip()
-        out.append((name, constraint_raw, current_group))
+        keyword = words[0].lower()
+        if keyword == "group":
+            current_group = _group_to_dependency_group(" ".join(words[1:]))
+        elif keyword in _PACKAGE_KEYWORDS:
+            constraint = _without_options(" ".join(words[2:]))
+            out.append((words[1], constraint, current_group))
     return out
+
+
+def _without_options(constraint: str) -> str:
+    """Cut the options off a constraint: from the word before the first colon to the end."""
+    before, colon, _ = constraint.partition(":")
+    return " ".join(before.split()[:-1]) if colon else constraint
 
 
 def _parse_paket_lock_text(text: str) -> list[tuple[str, str, DependencyGroup]]:

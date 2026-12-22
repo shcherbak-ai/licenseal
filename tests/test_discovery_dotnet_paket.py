@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from licenseal.discovery.dotnet.paket import (
     _group_to_dependency_group,
     _parse_paket_dependencies_text,
@@ -131,6 +133,51 @@ nuget RealOne ~> 1.0
         text = "nuget Lib ~> 1.0 // pinned to 1.x for now\n"
         entries = _parse_paket_dependencies_text(text)
         assert entries[0][1] == "~> 1.0"
+
+    @pytest.mark.parametrize(
+        ("line", "constraint"),
+        [
+            ("nuget Lib 1.0.0 copy_local: true", "1.0.0"),
+            ("nuget Lib 1.0.0 copy_local:true", "1.0.0"),
+            ("nuget Lib 1.0.0 copy_local : true", "1.0.0"),
+            ("nuget Lib >= 1.0 < 2.0 import_targets: false, content: none", ">= 1.0 < 2.0"),
+            ("nuget Lib ~> 1.0 beta restriction: >= netstandard2.0", "~> 1.0 beta"),
+            ("nuget Lib framework: net48, net472", ""),
+            ("nuget Lib strategy: min // the lowest", ""),
+            ("nuget Lib # any", ""),
+            ("nuget Lib 1.0.0//exact", "1.0.0"),
+        ],
+    )
+    def test_options_and_comments_are_not_part_of_the_constraint(self, line, constraint):
+        assert _parse_paket_dependencies_text(line) == [("Lib", constraint, DependencyGroup.PROD)]
+
+    @pytest.mark.parametrize(
+        ("line", "group"),
+        [
+            ("group Test // unit tests", DependencyGroup.DEV),
+            ("group Test # unit tests", DependencyGroup.DEV),
+            ("Group  Unit Test", DependencyGroup.DEV),
+            ("group Main // not a test", DependencyGroup.PROD),
+            ("group Test Data", DependencyGroup.PROD),
+        ],
+    )
+    def test_a_group_is_named_by_its_line_without_the_comment(self, line, group):
+        text = f"group Build\n{line}\n    nuget Lib 1.0.0\n"
+        assert _parse_paket_dependencies_text(text) == [("Lib", "1.0.0", group)]
+
+    def test_a_cli_tool_is_a_package(self):
+        text = "clitool Tool.One 1.0.0\ngroup Build\n    clitool Tool.Two\n"
+        assert _parse_paket_dependencies_text(text) == [
+            ("Tool.One", "1.0.0", DependencyGroup.PROD),
+            ("Tool.Two", "", DependencyGroup.DEV),
+        ]
+
+    def test_a_directive_without_a_name_is_nothing(self):
+        assert _parse_paket_dependencies_text("nuget\ngroup\nclitool // which?\n") == []
+
+    def test_a_long_run_of_one_character_is_read_in_one_pass(self):
+        for run in (" ", "a", ":", "/", "#", " #", "a:", "a "):
+            assert len(_parse_paket_dependencies_text(f"nuget Lib {run * 50_000}")) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +314,17 @@ HTTP
         entries = _parse_paket_lock_text(text)
         names = {e[0] for e in entries}
         assert names == {"KeepMe"}
+
+    def test_a_group_name_can_hold_a_space(self):
+        text = (
+            "GROUP Unit Test\nNUGET\n  remote: https://api.nuget.org/v3/index.json\n    Lib (1.0)\n"
+        )
+        assert _parse_paket_lock_text(text) == [("Lib", "1.0", DependencyGroup.DEV)]
+
+    def test_a_long_run_of_one_character_is_read_in_one_pass(self):
+        for run in ("(", " ", "a", "a(", " (", "(a", ")"):
+            text = f"NUGET\n    {run * 50_000}\n    Lib (1.0)\n"
+            assert _parse_paket_lock_text(text) == [("Lib", "1.0", DependencyGroup.PROD)]
 
     def test_specs_marker_skipped(self):
         # Some Paket lockfile dialects include a ``specs:`` line; it's
