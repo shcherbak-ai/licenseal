@@ -455,6 +455,20 @@ _LOCKED_AT_1_0_0: dict[str, tuple] = {
         "pyproject.toml",
         ("==1.0.0", ">=2.0"),
     ),
+    "python-poetry-table": (
+        lambda c: {
+            "pyproject.toml": (
+                '[tool.poetry]\nname = "app"\n\n'
+                f'[tool.poetry.dependencies]\npython = "^3.11"\nshared = "{c}"\n'
+            ),
+            "poetry.lock": (
+                '[[package]]\nname = "shared"\nversion = "1.0.0"\n\n'
+                '[metadata]\nlock-version = "2.0"\n'
+            ),
+        },
+        "pyproject.toml",
+        ("^1.0", "^2.0"),
+    ),
     "rust": (
         lambda c: {
             "Cargo.toml": (

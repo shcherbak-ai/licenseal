@@ -401,13 +401,32 @@ class TestVersionSelection:
         assert selected == "2.4"
 
     def test_select_python_version_invalid_spec_returns_none(self):
-        assert select_python_version("^1.0", ["1.0", "2.0"]) is None
+        assert select_python_version("=>1.0", ["1.0", "2.0"]) is None
 
     def test_select_python_version_empty_constraint_returns_none(self):
         assert select_python_version("", ["1.0"]) is None
 
     def test_select_python_version_direct_url_returns_none(self):
         assert select_python_version("https://example.com/pkg.whl", ["1.0"]) is None
+
+    @pytest.mark.parametrize(
+        ("spec", "expected"),
+        [
+            ("^1.0", "1.5"),
+            ("~1.0", "1.0.2"),
+            ("1.0.*", "1.0.2"),
+            (">=1.0 <1.5", "1.0.2"),
+            ("^1.0 || ^2.0", "2.0"),
+            # The prerelease that is all one alternative holds comes after a
+            # release of another one.
+            ("^1.0 || ^3.0", "1.5"),
+            ("^3.0", "3.1b1"),
+            ("^1.0 || >=3.1b1", "3.1b1"),
+        ],
+    )
+    def test_select_python_version_reads_poetry_constraints(self, spec, expected):
+        published = ["0.9", "1.0.2", "1.5", "2.0", "3.1b1"]
+        assert select_python_version(spec, published) == expected
 
     def test_select_python_version_prefers_stable_over_prerelease(self):
         selected = select_python_version(">=0.27", ["0.28.1", "1.0.dev3"])
@@ -458,7 +477,7 @@ class TestVersionSelection:
     def test_select_npm_version_reads_a_version_with_build_metadata(self):
         assert select_npm_version("1.2.3", ["1.2.2", "v1.2.3+build.5"]) == "v1.2.3+build.5"
 
-    @pytest.mark.parametrize("spec", ["one - two", "v1.0.0 - v2.0.0", ">=1.0.0 - 2.0.0"])
+    @pytest.mark.parametrize("spec", ["one - two", "v1.0.0 -v2.0.0", ">=1.0.0 - 2.0.0"])
     def test_select_npm_version_malformed_hyphen_range_returns_none(self, spec):
         assert select_npm_version(spec, ["1.0.0", "1.5.0"]) is None
 
@@ -836,7 +855,7 @@ class TestPyPIResolver:
                 },
             )
         )
-        dep = _python_dep(version="^2.28")
+        dep = _python_dep(version="=>2.28")
         with httpx.Client() as client:
             li = resolve_python_license(dep, client)
         assert li.license_id == "UNKNOWN"

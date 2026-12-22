@@ -77,12 +77,8 @@ def _has_oversized_number(text: str) -> bool:
 
 def select_python_version(version_constraint: str, published_versions: list[str]) -> str | None:
     """Select the highest published Python version that matches the constraint."""
-    spec = version_constraint.strip()
-    if not spec or any(marker in spec for marker in _UNSUPPORTED_PYTHON_MARKERS):
-        return None
-
-    specifier = _python_specifier(spec)
-    if specifier is None:
+    specifiers = _python_specifiers(version_constraint)
+    if specifiers is None:
         return None
     candidates: dict[PackagingVersion, str] = {}
     for raw_version in published_versions:
@@ -90,10 +86,17 @@ def select_python_version(version_constraint: str, published_versions: list[str]
         if parsed is not None:
             candidates[parsed] = raw_version
 
-    allowed = list(specifier.filter(candidates, prereleases=None))
+    # Each set answers with prereleases only when it names one or holds no
+    # release. Of several sets, one that holds a release comes first.
+    allowed = {
+        version
+        for specifier in specifiers
+        for version in specifier.filter(candidates, prereleases=None)
+    }
     if not allowed:
         return None
-    return candidates[max(allowed)]
+    named = any(specifier.prereleases for specifier in specifiers)
+    return candidates[max(allowed, key=lambda v: (named or not v.is_prerelease, v))]
 
 
 def _semver_floor(major: int, minor: int, patch: int) -> SemVer:
@@ -283,7 +286,9 @@ def _any_of(alternatives: list[list[_Matcher]]) -> _Matcher:
     return lambda version: any(all(test(version) for test in tests) for tests in alternatives)
 
 
-# PEP 440 (Python).
+# PEP 440 (Python), and Poetry's operators.
+
+_PYTHON_OPERATOR_SPACE_RE = re.compile(r"(===|==|~=|!=|<=|>=|<|>|\^|~)\s+")
 
 
 def _python_version(text: str) -> PackagingVersion | None:
@@ -295,31 +300,66 @@ def _python_version(text: str) -> PackagingVersion | None:
         return None
 
 
-def _python_specifier(spec: str) -> SpecifierSet | None:
-    if _has_oversized_number(spec):
-        return None
-    try:
-        return SpecifierSet(spec)
-    except InvalidSpecifier:
-        return None
-
-
 def _python_is_prerelease(version: PackagingVersion) -> bool:
     return version.is_prerelease
 
 
+def _python_term(term: str) -> str:
+    """One requirement as PEP 440 writes it.
+
+    A bare version pins it. ``*``, ``^`` and ``~`` are Poetry's: ``^`` keeps
+    the first segment that is not zero, and ``~`` the minor, or the major when
+    no minor is stated.
+    """
+    if term == "*":
+        return ""
+    if term[0].isdigit():
+        return f"=={term}"
+    if term[0] not in "^~" or term.startswith("~="):
+        return term
+    version = _python_version(term[1:])
+    if version is None:
+        return term
+    release = version.release[:3]
+    if term[0] == "^":
+        index = next((i for i, number in enumerate(release) if number), len(release) - 1)
+    else:
+        index = min(len(release), 2) - 1
+    upper = ".".join(map(str, (*release[:index], release[index] + 1)))
+    return f">={version},<{version.epoch}!{upper}"
+
+
+def _python_specifiers(constraint: str) -> list[SpecifierSet] | None:
+    """Read a constraint as specifier sets, of which a version has to meet one.
+
+    PEP 440, and what Poetry adds to it: its own operators
+    (:func:`_python_term`), a space for a comma, and ``|`` or ``||`` between
+    alternatives.
+    """
+    if _has_oversized_number(constraint) or any(
+        marker in constraint for marker in _UNSUPPORTED_PYTHON_MARKERS
+    ):
+        return None
+    specifiers: list[SpecifierSet] = []
+    for alternative in re.split(r"\|\|?", constraint):
+        terms = _PYTHON_OPERATOR_SPACE_RE.sub(r"\1", alternative.replace(",", " ")).split()
+        if not terms:
+            return None
+        try:
+            specifiers.append(SpecifierSet(",".join(map(_python_term, terms))))
+        except InvalidSpecifier:
+            return None
+    return specifiers
+
+
 def _python_matcher(constraint: str) -> _Matcher | None:
-    spec = constraint.strip()
-    if any(marker in spec for marker in _UNSUPPORTED_PYTHON_MARKERS):
+    specifiers = _python_specifiers(constraint)
+    if specifiers is None:
         return None
-    if spec[0].isdigit():
-        # A bare version pins it.
-        spec = f"=={spec}"
-    specifier = _python_specifier(spec)
-    if specifier is None:
-        return None
-    prereleases = bool(specifier.prereleases)
-    return lambda version: specifier.contains(version, prereleases=prereleases)
+    return lambda version: any(
+        specifier.contains(version, prereleases=bool(specifier.prereleases))
+        for specifier in specifiers
+    )
 
 
 # Semantic Versioning: npm, Cargo, Hex, Go.

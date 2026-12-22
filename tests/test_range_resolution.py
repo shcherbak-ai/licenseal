@@ -1,11 +1,11 @@
 """A declared version range resolves to a version inside it.
 
-A Rust, Ruby, Hex, PHP, .NET, or npm manifest with no lockfile declares each
-dependency with a range. The scan reports the version the range selects among
-those the registry publishes, with that version's license. It never reports
-the registry's latest release when the range excludes it. A range that no
-published version satisfies, and a constraint that cannot be read, are UNKNOWN
-with no version.
+A Poetry, Rust, Ruby, Hex, PHP, .NET, or npm manifest with no lockfile
+declares each dependency with a range. The scan reports the version the range
+selects among those the registry publishes, with that version's license. It
+never reports the registry's latest release when the range excludes it. A
+range that no published version satisfies, and a constraint that cannot be
+read, are UNKNOWN with no version.
 
 Every scan here reads a project from disk against mocked registries, once with
 ``--transitive`` and once with ``--no-transitive``: the walk and the license
@@ -57,6 +57,76 @@ def _json(url: str, payload: object) -> respx.Route:
 
 def _text(url: str, body: str) -> respx.Route:
     return respx.get(url).mock(return_value=httpx.Response(200, text=body))
+
+
+class TestPoetry:
+    _PROJECT = "https://pypi.org/pypi/lib"
+    _LICENSES = {
+        "0.9.0": "ISC",
+        "1.2.0": "BSD-3-Clause",
+        "1.2.7": "Zlib",
+        "1.4.0": "MIT",
+        "2.0.0": "Apache-2.0",
+    }
+
+    @staticmethod
+    def _project(tmp_path: Path, constraint: str) -> None:
+        _write(
+            tmp_path / "pyproject.toml",
+            f"""\
+            [tool.poetry]
+            name = "app"
+
+            [tool.poetry.dependencies]
+            python = "^3.11"
+            lib = "{constraint}"
+            """,
+        )
+
+    def _registry(self) -> None:
+        for version, license_id in self._LICENSES.items():
+            _json(
+                f"{self._PROJECT}/{version}/json",
+                {"info": {"version": version, "license": license_id, "requires_dist": []}},
+            )
+        _json(
+            f"{self._PROJECT}/json",
+            {
+                "info": {"version": "2.0.0", "license": "Apache-2.0"},
+                "releases": {version: [] for version in [*self._LICENSES, "2.1.0rc1"]},
+            },
+        )
+
+    @pytest.mark.parametrize("mode", _MODES)
+    @pytest.mark.parametrize(
+        ("constraint", "version"),
+        [
+            ("^1.2", "1.4.0"),
+            ("~1.2", "1.2.7"),
+            ("~1.2.0", "1.2.7"),
+            ("1.2.*", "1.2.7"),
+            (">=1.0 <1.3", "1.2.7"),
+            ("^0.9 || ~1.2", "1.2.7"),
+            ("*", "2.0.0"),
+        ],
+    )
+    @respx.mock
+    def test_range_selects_the_highest_version_inside_it(
+        self, tmp_path: Path, mode: str, constraint: str, version: str
+    ):
+        self._project(tmp_path, constraint)
+        self._registry()
+        assert _row(tmp_path, mode) == (version, self._LICENSES[version], _ESTIMATED)
+
+    @pytest.mark.parametrize("mode", _MODES)
+    @pytest.mark.parametrize("constraint", ["^3.0", "~1.3", "not a constraint"])
+    @respx.mock
+    def test_constraint_that_selects_nothing_is_unknown(
+        self, tmp_path: Path, mode: str, constraint: str
+    ):
+        self._project(tmp_path, constraint)
+        self._registry()
+        assert _row(tmp_path, mode) == _UNRESOLVED
 
 
 class TestCargo:
