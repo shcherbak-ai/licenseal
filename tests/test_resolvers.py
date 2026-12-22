@@ -6704,7 +6704,6 @@ class TestPyPILicenseClassifiers:
                     "License :: OSI Approved",
                     "License :: DFSG approved",
                     "Programming Language :: Python :: 3",
-                    7,
                     self._MIT,
                 ]
             }

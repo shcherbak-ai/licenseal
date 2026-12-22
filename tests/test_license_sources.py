@@ -108,9 +108,11 @@ def _mock_pypi(info: dict) -> None:
         respx.get(url).mock(return_value=httpx.Response(200, json=payload))
 
 
-def _mock_npm(license_value: str) -> None:
+def _mock_npm(license_value: object, **fields: object) -> None:
     respx.get("https://registry.npmjs.org/dep/1.0.0").mock(
-        return_value=httpx.Response(200, json={"version": "1.0.0", "license": license_value})
+        return_value=httpx.Response(
+            200, json={"version": "1.0.0", "license": license_value, **fields}
+        )
     )
 
 
@@ -1471,6 +1473,18 @@ class TestSecondSourceBesideAnUnreadableDeclaration:
         _pypi_project(tmp_path)
         _mock_pypi({"license": "Acme terms", "classifiers": [_GPL3_CLASSIFIER]})
         self._assert_violation(tmp_path, "Acme terms")
+
+    @respx.mock
+    def test_pypi_field_beside_a_list(self, tmp_path):
+        _pypi_project(tmp_path)
+        _mock_pypi({"license_expression": ["MIT"], "license": "GPL-3.0-only"})
+        self._assert_violation(tmp_path, "['MIT']")
+
+    @respx.mock
+    def test_npm_field_beside_a_list(self, tmp_path):
+        _npm_project(tmp_path)
+        _mock_npm(["MIT"], licenses=[{"type": "GPL-3.0-only"}])
+        self._assert_violation(tmp_path, "['MIT']")
 
     @respx.mock
     def test_pom_url(self, tmp_path):

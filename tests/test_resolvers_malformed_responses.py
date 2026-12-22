@@ -99,48 +99,93 @@ class TestPyPIFieldOfTheWrongType:
             pytest.param({"license_expression": ["MIT"]}, id="expression-list"),
             pytest.param({"classifiers": 5}, id="classifiers-number"),
             pytest.param({"classifiers": True}, id="classifiers-boolean"),
-            pytest.param({"classifiers": {_MIT_CLASSIFIER: 1}}, id="classifiers-object"),
-            pytest.param({"classifiers": _MIT_CLASSIFIER}, id="classifiers-string"),
+            pytest.param({"classifiers": {"License :: X": 1}}, id="classifiers-object"),
+            pytest.param({"classifiers": "License :: X"}, id="classifiers-string"),
+            pytest.param({"classifiers": ["License :: X", 7]}, id="classifier-number"),
             pytest.param(
                 {"license": {"a": 1}, "license_expression": 2, "classifiers": 3},
                 id="every-license-field",
             ),
         ],
     )
-    def test_malformed_license_field_reads_as_absent(self, client, info):
+    def test_license_field_of_the_wrong_type_is_not_read(self, client, info):
         _json("https://pypi.org/pypi/pkg-a/json", {"info": {"version": "1.0.0", **info}})
         result = _resolve_python(client)
-        assert (result.license_id, result.license_raw) == ("UNKNOWN", "")
-        # The registry answered; it just declared nothing usable.
+        # The report shows what the first field holds.
+        first = info.get("license_expression") or next(iter(info.values()))
+        assert (result.license_id, result.license_raw) == ("UNKNOWN", repr(first))
         assert result.from_registry is True
         assert result.resolved_version == "1.0.0"
 
     @respx.mock
     @pytest.mark.parametrize(
-        ("info", "license_id"),
+        ("info", "license_id", "second"),
         [
+            # A later field is a second source, never the license.
             pytest.param(
                 {"license": {"text": "x"}, "classifiers": [_MIT_CLASSIFIER]},
+                "UNKNOWN",
                 "MIT",
                 id="classifier-beside-a-malformed-license",
             ),
             pytest.param(
                 {"license_expression": 5, "license": "Apache-2.0"},
+                "UNKNOWN",
                 "Apache-2.0",
                 id="license-beside-a-malformed-expression",
             ),
             pytest.param(
+                {"license_expression": [], "license": "Apache-2.0"},
+                "UNKNOWN",
+                "Apache-2.0",
+                id="license-beside-an-empty-list",
+            ),
+            # The first field that says something is the license.
+            pytest.param(
                 {"classifiers": 5, "license_expression": "BSD-3-Clause"},
                 "BSD-3-Clause",
+                "",
                 id="expression-beside-malformed-classifiers",
+            ),
+            # Not stated is not malformed.
+            pytest.param(
+                {"license_expression": None, "license": "", "classifiers": [_MIT_CLASSIFIER]},
+                "MIT",
+                "",
+                id="classifier-beside-fields-not-stated",
             ),
         ],
     )
-    def test_well_formed_field_beside_a_malformed_one_is_still_read(self, client, info, license_id):
+    def test_field_beside_a_malformed_one(self, client, info, license_id, second):
         _json("https://pypi.org/pypi/pkg-a/json", {"info": {"version": "1.0.0", **info}})
         result = _resolve_python(client)
-        assert result.license_id == license_id
+        assert (result.license_id, result.second_readings) == (license_id, (second, ""))
         assert result.from_registry is True
+
+    @respx.mock
+    def test_nothing_is_borrowed_for_a_malformed_field(self, client):
+        # The release does declare a license, so the latest one has no say.
+        _json(
+            "https://pypi.org/pypi/pkg-a/1.0.0/json",
+            {"info": {"version": "1.0.0", "license_expression": ["GPL-3.0-only"]}},
+        )
+        _json("https://pypi.org/pypi/pkg-a/json", {"info": {"version": "2.0.0", "license": "MIT"}})
+        result = _resolve_python(client, "==1.0.0")
+        assert (result.license_id, result.second_readings) == ("UNKNOWN", ("", ""))
+        assert result.license_estimated is False
+
+    @respx.mock
+    def test_value_shown_for_a_malformed_field_is_bounded(self, client):
+        deep: list = ["x" * 100_000]
+        for _ in range(500):
+            deep = [deep, *range(50)]
+        _json(
+            "https://pypi.org/pypi/pkg-a/json",
+            {"info": {"version": "1.0.0", "license_expression": deep}},
+        )
+        result = _resolve_python(client)
+        assert result.license_id == "UNKNOWN"
+        assert len(result.license_raw) < 1000
 
     @respx.mock
     @pytest.mark.parametrize("version", _NOT_A_STRING)
@@ -306,10 +351,10 @@ class TestNpmFieldOfTheWrongType:
             pytest.param(5, id="number"),
             pytest.param(["MIT"], id="list"),
             pytest.param(True, id="boolean"),
-            pytest.param(None, id="null"),
+            pytest.param({"name": "MIT"}, id="object-with-a-name"),
         ],
     )
-    def test_malformed_license_reads_as_absent(self, client, license_value):
+    def test_license_of_the_wrong_type_is_not_read(self, client, license_value):
         payload = {"version": "1.0.0", "license": license_value}
         _json("https://registry.npmjs.org/pkg-a/latest", payload)
         _json("https://registry.npmjs.org/pkg-a/1.0.0", payload)
@@ -318,17 +363,31 @@ class TestNpmFieldOfTheWrongType:
         # different endpoints.
         for spec in ("", "1.0.0", "^1.0.0"):
             result = _resolve_npm(client, version=spec)
-            assert (result.license_id, result.license_raw) == ("UNKNOWN", ""), spec
+            assert (result.license_id, result.license_raw) == ("UNKNOWN", repr(license_value)), spec
             assert result.from_registry is True, spec
             assert result.resolved_version == "1.0.0", spec
 
     @respx.mock
-    def test_legacy_licenses_field_is_still_read_beside_a_malformed_license(self, client):
+    @pytest.mark.parametrize(
+        ("license_value", "read"),
+        [
+            # Not stated: the older field is the license.
+            (None, ("MIT", ("", ""))),
+            ("", ("MIT", ("", ""))),
+            ({"type": ""}, ("MIT", ("", ""))),
+            # Stated in a form nobody can read: the older field is read beside it.
+            ({"type": 5}, ("UNKNOWN", ("MIT", ""))),
+            (["GPL-3.0-only"], ("UNKNOWN", ("MIT", ""))),
+            (False, ("UNKNOWN", ("MIT", ""))),
+        ],
+    )
+    def test_legacy_licenses_field_beside_a_license(self, client, license_value, read):
         _json(
             "https://registry.npmjs.org/pkg-a/latest",
-            {"version": "1.0.0", "license": {"type": 5}, "licenses": [{"type": "MIT"}]},
+            {"version": "1.0.0", "license": license_value, "licenses": [{"type": "MIT"}]},
         )
-        assert _resolve_npm(client).license_id == "MIT"
+        result = _resolve_npm(client)
+        assert (result.license_id, result.second_readings) == read
 
     @respx.mock
     def test_license_object_with_a_string_type_is_read(self, client):

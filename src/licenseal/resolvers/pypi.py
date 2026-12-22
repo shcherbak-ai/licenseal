@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import reprlib
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -183,17 +184,28 @@ def _extract_homepage_url(info: dict) -> str:
     return ""
 
 
-class _Declared(NamedTuple):
-    """The license a release's metadata declares, as published.
+class _Source(NamedTuple):
+    """What one license field of a release's metadata holds, or its trove classifiers.
 
-    ``entries`` is what the source that declares it holds: the value of a
-    license field, or the trove classifiers. ``beside`` holds the entries of
-    each source after it when the license is none licenseal knows. Those are
-    never read in its place: they are handed on as second readings.
+    A field of a type its format does not allow (a list for an expression) is
+    a declaration all the same, but one that cannot be read. ``readable`` is
+    False for it, and ``entries`` holds the value for the report only.
     """
 
     entries: list[str]
-    beside: list[list[str]]
+    readable: bool = True
+
+
+class _Declared(NamedTuple):
+    """The license a release's metadata declares, as published.
+
+    ``source`` is what declares it. ``beside`` holds each source after it when
+    the license is none licenseal knows. Those are never read in its place:
+    they are handed on as second readings.
+    """
+
+    source: _Source
+    beside: list[_Source]
 
 
 def _states_license(value: str) -> bool:
@@ -203,13 +215,13 @@ def _states_license(value: str) -> bool:
     )
 
 
-def _license_sources(info: dict) -> tuple[list[list[str]], str]:
+def _license_sources(info: dict) -> tuple[list[_Source], str]:
     """The sources of a PyPI info dict that declare a license, the first to answer first.
 
     PEP 639's ``license_expression``, the legacy ``license`` field and the
-    license classifiers, each as the list of its entries. A field that
-    declares nothing is left out: a vague marker like ``Dual License``, for
-    which only the classifiers say something, and a pasted license text in the
+    license classifiers. A field that declares nothing is left out: one that is
+    absent, ``null``, or empty, a vague marker like ``Dual License``, for which
+    only the classifiers say something, and a pasted license text in the
     legacy field. An expression is never such a text, however long it is.
     A pointer to a bundled file (``LICENSE``) is left out as well unless it is
     all there is: it reads as Proprietary, which routes to manual review.
@@ -223,25 +235,37 @@ def _license_sources(info: dict) -> tuple[list[list[str]], str]:
     never less. Bodies that don't surface a structured license identifier
     fall through to UNKNOWN and route to manual review.
     """
-    legacy = info.get("license")
-    if isinstance(legacy, str) and _is_license_text(legacy):
-        legacy = ""
-    # A field of another type (an object, a number, a list) carries no license
-    # string: it reads as absent.
-    values = [value for value in (info.get("license_expression"), legacy) if isinstance(value, str)]
+    sources: list[_Source] = []
+    values: list[str] = []
+    for field in ("license_expression", "license"):
+        value = info.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            sources.append(_unreadable(value))
+        elif field == "license_expression" or not _is_license_text(value):
+            values.append(value)
+            if _states_license(value):
+                sources.append(_Source([value]))
     listed = info.get("classifiers")
-    classifiers = license_classifiers(
-        entry for entry in (listed if isinstance(listed, list) else ()) if isinstance(entry, str)
-    )
-    sources = [[value] for value in values if _states_license(value)]
-    if classifiers:
-        sources.append(classifiers)
+    if listed is None:
+        listed = []
+    if not isinstance(listed, list) or not all(isinstance(entry, str) for entry in listed):
+        sources.append(_unreadable(listed))
+    elif classifiers := license_classifiers(listed):
+        sources.append(_Source(classifiers))
     if not sources:
-        sources = [[value] for value in values if is_license_file_pointer(value)]
+        sources = [_Source([value]) for value in values if is_license_file_pointer(value)]
     return sources, next((value for value in values if value), "")
 
 
-def _read_declared(sources: list[list[str]]) -> _Declared:
+def _unreadable(value: object) -> _Source:
+    """The source for a field of a type its format does not allow."""
+    # Bounded in depth and in length, whatever the response holds.
+    return _Source([reprlib.repr(value)], readable=False)
+
+
+def _read_declared(sources: list[_Source]) -> _Declared:
     """The license the first of ``sources`` declares, with what the others hold.
 
     A value that is only the name of a license family (``GPL``) takes its
@@ -251,17 +275,19 @@ def _read_declared(sources: list[list[str]]) -> _Declared:
     the condition.
     """
     if not sources:
-        return _Declared([], [])
+        return _Declared(_Source([]), [])
     declared, *beside = sources
-    versions = versions_stated_beside(", ".join(declared), itertools.chain.from_iterable(beside))
-    if versions:
-        return _Declared(versions, [])
+    if declared.readable:
+        others = itertools.chain.from_iterable(source.entries for source in beside)
+        versions = versions_stated_beside(", ".join(declared.entries), others)
+        if versions:
+            return _Declared(_Source(versions), [])
     read = names_only_listed_licenses(_license_readings(declared)[0])
     return _Declared(declared, [] if read else beside)
 
 
-def _license_readings(entries: list[str]) -> tuple[str, str]:
-    """``(license_id, all_apply_license_id)`` for the entries of one source.
+def _license_readings(source: _Source) -> tuple[str, str]:
+    """``(license_id, all_apply_license_id)`` for one source.
 
     PyPI does not define what several license classifiers on one release
     mean — publishers list them for a choice, for bundled components and
@@ -269,12 +295,14 @@ def _license_readings(entries: list[str]) -> tuple[str, str]:
     between licenses in a license string either. Both are lists that keep
     two readings.
     """
-    if len(entries) == 1:
-        return normalize_license(entries[0]), all_apply_reading(entries[0])
-    return read_license_array(entries)
+    if not source.readable:
+        return "UNKNOWN", ""
+    if len(source.entries) == 1:
+        return normalize_license(source.entries[0]), all_apply_reading(source.entries[0])
+    return read_license_array(source.entries)
 
 
-def _second_readings(beside: list[list[str]]) -> tuple[str, str]:
+def _second_readings(beside: list[_Source]) -> tuple[str, str]:
     """``LicenseInfo.second_readings`` for the sources beside a declared license.
 
     Each source speaks for itself, so what they name binds together: one that
@@ -337,7 +365,7 @@ def _license_from_pep658(
     client: httpx.Client,
     fetcher_text: Callable[[str, httpx.Client], dict[str, list[str]] | None],
     not_found: Callable[[str], bool],
-) -> tuple[list[list[str]], str] | None:
+) -> tuple[list[_Source], str] | None:
     """The license sources of a wheel's PEP 658 ``.metadata`` sidecar.
 
     Used when the PyPI JSON API leaves ``license`` / ``license_expression``
@@ -532,7 +560,7 @@ def resolve_python_license(
     #
     # The sidecar is this release's own metadata, so it is read before the
     # project-level endpoint below, which describes the latest release.
-    reading = _license_readings(declared.entries)[0]
+    reading = _license_readings(declared.source)[0]
     if reading == "UNKNOWN" or is_family_without_version(reading):
         sidecar = _license_from_pep658(data, client, pep658_fetcher, not_found)
         if sidecar is None and not sources:
@@ -572,12 +600,12 @@ def resolve_python_license(
                 homepage_url = _extract_homepage_url(project_info)
 
     declared = _read_declared(sources)
-    license_id, all_apply_license_id = _license_readings(declared.entries)
+    license_id, all_apply_license_id = _license_readings(declared.source)
 
     return LicenseInfo(
         dependency=dep,
         license_id=license_id,
-        license_raw=", ".join(declared.entries) or undeclared,
+        license_raw=", ".join(declared.source.entries) or undeclared,
         repository_url=repository_url,
         homepage_url=homepage_url,
         resolved_version=resolved_version,

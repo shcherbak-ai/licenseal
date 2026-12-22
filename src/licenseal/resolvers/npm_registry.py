@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import reprlib
 from collections.abc import Callable
 
 import httpx
@@ -282,20 +283,25 @@ def resolve_npm_license(
     repository_url = _extract_repository_url(data)
     homepage_url = _extract_homepage_url(data)
 
-    # ``license`` is a string, or the legacy ``{"type": ...}`` object. Any
-    # other shape, at either level, carries no license string.
-    license_val = _license_name(data.get("license", ""))
-    raw_license = license_val if isinstance(license_val, str) else ""
-    license_id = normalize_license(raw_license)
-    # npm defines ``license`` as an SPDX expression: ``,`` and ``/`` between
-    # licenses have no meaning there.
-    all_apply_license_id = all_apply_reading(raw_license)
-
-    # Legacy npm metadata used a `licenses` array (or single dict) instead of
-    # the modern `license` string. Many packages published before the
-    # convention change still ship the plural-form metadata; without this
-    # fallback they classify as UNKNOWN despite declaring a license.
-    if not raw_license:
+    # ``license`` is a string, or the legacy ``{"type": ...}`` object.
+    declared = data.get("license")
+    raw_license = "" if declared is None else _license_name(declared)
+    second_readings = ("", "")
+    if not isinstance(raw_license, str):
+        # A value of another shape declares a license that cannot be read. The
+        # older field is not read in its place, but beside it.
+        raw_license, license_id, all_apply_license_id = reprlib.repr(declared), "UNKNOWN", ""
+        second_readings = _read_legacy_licenses(data.get("licenses"))[1:]
+    elif raw_license:
+        license_id = normalize_license(raw_license)
+        # npm defines ``license`` as an SPDX expression: ``,`` and ``/``
+        # between licenses have no meaning there.
+        all_apply_license_id = all_apply_reading(raw_license)
+    else:
+        # Legacy npm metadata used a `licenses` array (or single dict) instead
+        # of the modern `license` string. Many packages published before the
+        # convention change still ship the plural-form metadata; without this
+        # fallback they classify as UNKNOWN despite declaring a license.
         raw_license, license_id, all_apply_license_id = _read_legacy_licenses(data.get("licenses"))
 
     return LicenseInfo(
@@ -307,6 +313,7 @@ def resolve_npm_license(
         resolved_version=resolved_version,
         from_registry=True,
         all_apply_license_id=all_apply_license_id,
+        second_readings=second_readings,
     )
 
 
