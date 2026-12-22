@@ -15,8 +15,8 @@ What licenseal reads in a Python project. The rules that hold for every ecosyste
 
 - Requirements files are those named `requirements*.txt` or `*-requirements.txt`.
 - A `-r` include is followed inside the scanned directory, and a setuptools `file:` directive (`install_requires = file: reqs.in` in `setup.cfg`, `[tool.setuptools.dynamic]` in `pyproject.toml`) is followed like one.
-- Extras are followed, from the `uv.lock` edges when there is one. A requirement on the project's own extras (`all = ["app[test]"]` in `app`) stands for those extras and is no dependency.
-- `setup.py` is never run. Strings, lists, and dicts written out in it are read, by name and through `+`, `append`, `extend`, and `update`; both branches of an `if` count.
+- Extras are followed, from the `uv.lock` edges when there is one. A requirement on the extras of a project in the scanned directory (`app[test]`) stands for those extras and is no dependency.
+- `setup.py` is never run. Strings, lists, and dicts written out in it are read, by name and through `+`, `append`, `extend`, and `update`; both branches of an `if` count. A call counts when it is setuptools' `setup`, under any name, or passes `install_requires` or `extras_require`.
 
 ## Dev dependencies
 
@@ -24,9 +24,9 @@ These count as dev dependencies:
 
 - an extra, a dependency group, a Poetry group, or a Pipenv package category named `dev`, `test`, `tests`, `testing`, `lint`, `ci`, or `docs`, and a dependency group one of those includes;
 - a requirements file whose name has one of those words set off by `-` or `_` (`requirements-dev.txt`);
-- `Pipfile` `dev-packages`, `[tool.poetry.dev-dependencies]`, and `[tool.uv]` `dev-dependencies`.
+- `Pipfile` `dev-packages`, `tests_require` in `setup.cfg` and `setup.py`, and `dev-dependencies` in `[tool.poetry]`, `[tool.uv]`, and `[tool.pdm]`.
 
-A production group or extra that includes a dev one (`all = [{ include-group = "dev" }]`, `all = ["app[test]"]`) leaves the requirements of the dev one dev.
+A production group or extra that includes a dev one (`all = [{ include-group = "dev" }]`, `all = ["app[test]"]`) leaves the requirements of the dev one dev. A project's `dependencies` make them production.
 
 Included requirements are dev or production by the file the chain starts from, and those of a `file:` directive by the option that names the file.
 
@@ -43,8 +43,8 @@ These are reported as [off-registry dependencies](../concepts/off-registry.md):
 ## Not evaluated
 
 - PEP 508 environment markers (treated as always true) and `Requires-Python`.
-- A requirement that PEP 508 does not allow, and a part of a `setup.py` dependency list that only running the file would give (a file it opens, a loop, an f-string), are [analysis gaps](../concepts/check-failures.md#analysis-gaps).
-- `-c` constraints files are not read, and a requirements file under another name that nothing includes is not scanned.
+- These are [analysis gaps](../concepts/check-failures.md#analysis-gaps): a requirement that PEP 508 does not allow, a part of a `setup.py` list that only running the file would give (a file it opens, a loop, a function that may change the list), a `dynamic` list that no file read holds, and an `include-group` that names no group.
+- Build requirements (`[build-system]` `requires`, `setup_requires`) and `-c` constraints files are not read, and a requirements file under another name that nothing includes is not scanned.
 - `[tool.uv]` `override-dependencies` and `constraint-dependencies` are not read: see [What is not read](../concepts/off-registry.md#what-is-not-read).
 
 ## See also
