@@ -1,21 +1,27 @@
 name: Publish
 
-# Runs after each CI run on a branch named main, a pull request's from a fork
-# whose branch has that name included, with the workflow and the context of
-# the default branch (main). Nothing is checked out from the run or published
-# unless the gate finds a v* tag of this repository on its commit and that
-# commit on main, and the pypi environment accepts deployments from main
-# only: that is why zizmor's dangerous-triggers finding is ignored on the
-# trigger.
+# Runs after each CI run, a fork's pull request's included, with the workflow
+# and the context of the default branch (main). CI holds every check that a
+# release waits for. There is no filter of branches: the run of a tag has the
+# tag's name for its branch. Nothing is checked out from the run or published
+# unless it passed, was not a pull request's, and the gate finds a v* tag of
+# this repository on its commit and that commit on main; and the pypi
+# environment accepts deployments from main only. That is why zizmor's
+# dangerous-triggers finding is ignored on the trigger.
 on:
   workflow_run:  # zizmor: ignore[dangerous-triggers]
     workflows: [CI]
     types: [completed]
-    branches: [main]
 
+# CI runs for the push of main and for that of its tag, so a commit can have
+# several publish runs. They wait for each other, all of them (`queue`): a
+# cancelled one could be uploading, or be the one that finds the tag. A run
+# after the one that published uploads nothing (`skip-existing`) and leaves the
+# GitHub release as it is.
 concurrency:
   group: publish-${{ github.event.workflow_run.head_sha }}
-  cancel-in-progress: true
+  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -30,8 +36,10 @@ env:
   UV_SHA256: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"
 
 jobs:
+  # Not after a pull request's run: that checks a merge commit, not the commit
+  # it is named after.
   publish-gate:
-    if: github.event.workflow_run.conclusion == 'success'
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -148,10 +156,9 @@ jobs:
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
         with:
-          # A tag push and main push at the same SHA produce two CI runs and
-          # thus two publish runs; the concurrency group cancels the duplicate,
-          # but skip-existing makes a same-version re-upload a no-op rather than
-          # a hard failure if the cancelled run already uploaded.
+          # A second run for the commit, or one started again, finds the
+          # files on PyPI: they are left as they are, and the run goes on to
+          # the GitHub release.
           skip-existing: true
 
   # The GitHub release of the tag, named after it, with the notes that the

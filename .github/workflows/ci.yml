@@ -8,10 +8,9 @@ on:
     branches: [main, dev]
   workflow_dispatch:
 
-# Note: the publish workflow (.github/workflows/publish.yml) triggers
-# via workflow_run after CI succeeds. A tag push and main push may both
-# trigger CI; the publish workflow uses a concurrency group to cancel
-# the duplicate.
+# The publish workflow (publish.yml) runs after this one and waits for no
+# other: a check that a release must pass is a job here, not a workflow of its
+# own.
 
 permissions:
   contents: read
@@ -52,6 +51,56 @@ jobs:
         run: uv run pre-commit run --all-files
         env:
           SKIP: advisories
+
+  # The licenses of licenseal's own dependencies.
+  licenseal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Set up Python from .python-version
+        run: uv python install
+
+      # --locked: fail when uv.lock does not match pyproject.toml.
+      - name: Install dependencies
+        run: uv sync --locked
+
+      # Real registry calls catch bugs that mocked tests can hide: response
+      # shape regressions, threading/contextvar issues, and live I/O behavior.
+      - name: licenseal check
+        run: uv run licenseal check --no-dev
+
+      - name: licenseal check --dev
+        run: uv run licenseal check --dev
+
+  # The documentation site, which docs.yml builds again to publish it.
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Set up Python from .python-version
+        run: uv python install
+
+      # --strict fails the build on a link or an anchor that does not resolve.
+      - name: Build the site
+        run: uvx --constraints .github/docs-constraints.txt zensical build --strict --clean
 
   test:
     runs-on: ${{ matrix.os }}
