@@ -94,8 +94,11 @@ class TestLicenseEntries:
     def test_bare_string(self):
         assert _license_entries("MIT") == ["MIT"]
 
-    def test_blank_and_non_string_entries_are_skipped(self):
-        assert _license_entries(["", "  ", 5, None, "MIT"]) == ["MIT"]
+    def test_blank_and_null_entries_are_skipped(self):
+        assert _license_entries(["", "  ", None, "MIT"]) == ["MIT"]
+
+    def test_entry_of_the_wrong_type_is_an_unknown_license(self):
+        assert _license_entries([5, "MIT"]) == ["UNKNOWN", "MIT"]
 
     def test_unsupported_type(self):
         assert _license_entries(None) == []
@@ -378,19 +381,17 @@ class TestFetchHexDependencies:
                     "requirements": {
                         "plug": {"app": "plug", "optional": False, "requirement": ">= 1.0"},
                         "  ": {"requirement": "1.0"},  # blank name
-                        "bare": "not-a-dict",  # spec non-dict → empty constraint
+                        "bare": "not-a-dict",  # no requirement to read
                     }
                 },
             )
         )
         with httpx.Client() as client:
             children, complete = fetch_hex_dependencies("x", "1.0", client, parent_depth=2)
-        # A requirement without a name is one the list could not give.
+        # An entry without a name or without a requirement is one the list
+        # could not give.
         assert complete is False
-        by_name = {c.name: c for c in children}
-        assert set(by_name) == {"plug", "bare"}
-        assert by_name["bare"].version_constraint == ""
-        assert by_name["plug"].depth == 3  # parent_depth + 1
+        assert [(c.name, c.depth) for c in children] == [("plug", 3)]  # parent_depth + 1
 
 
 class TestRegistryCacheTrim:

@@ -112,13 +112,15 @@ def _license_entries(value: object) -> list[str]:
 
     rubygems.org always returns ``licenses`` as an array of strings. A bare
     string is accepted defensively even though the v2/v1 endpoints never
-    emit it.
+    emit it. An entry of another type is a license that could not be read,
+    ``UNKNOWN``; a blank or ``null`` one names none.
     """
     if isinstance(value, str):
         value = [value]
     if not isinstance(value, list):
         return []
-    return [v.strip() for v in value if isinstance(v, str) and v.strip()]
+    entries = [v.strip() if isinstance(v, str) else "UNKNOWN" for v in value if v is not None]
+    return [entry for entry in entries if entry]
 
 
 def _extract_repository_url(entry: dict) -> str:
@@ -328,9 +330,10 @@ def fetch_rubygems_dependencies(
 
     ``complete`` is False when the dependency list could not be determined:
     the fetch failed, ``dependencies`` is not an object, its ``runtime`` is
-    not a list, or an entry is not an object naming a gem. The entries that
-    could be read are returned all the same. A ``dependencies`` or a
-    ``runtime`` that is absent or ``null`` declares nothing.
+    not a list, or an entry is not an object naming a gem and, as a string,
+    its requirements. The entries that could be read are returned all the
+    same. A ``dependencies`` or a ``runtime`` that is absent or ``null``
+    declares nothing.
     """
     data = fetcher(_rubygems_version_url(name, version), client)
     if not isinstance(data, dict):
@@ -353,16 +356,18 @@ def fetch_rubygems_dependencies(
         if not isinstance(child_name, str) or not child_name.strip():
             complete = False
             continue
+        requirements = entry.get("requirements")
+        if not isinstance(requirements, str):
+            complete = False
+            continue
         key = Ecosystem.RUBY.identity(child_name)
         if key in seen:
             continue
         seen.add(key)
-        child_constraint = entry.get("requirements")
-        constraint_str = child_constraint.strip() if isinstance(child_constraint, str) else ""
         out.append(
             Dependency(
                 name=child_name.strip(),
-                version_constraint=constraint_str,
+                version_constraint=requirements.strip(),
                 ecosystem=Ecosystem.RUBY,
                 group=parent_group,
                 depth=parent_depth + 1,

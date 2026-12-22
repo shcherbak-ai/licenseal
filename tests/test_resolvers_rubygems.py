@@ -111,8 +111,11 @@ class TestLicenseEntries:
     def test_empty_array(self):
         assert _license_entries([]) == []
 
-    def test_blank_and_non_string_entries_are_skipped(self):
-        assert _license_entries(["", "  ", 5, None, "MIT"]) == ["MIT"]
+    def test_blank_and_null_entries_are_skipped(self):
+        assert _license_entries(["", "  ", None, "MIT"]) == ["MIT"]
+
+    def test_entry_of_the_wrong_type_is_an_unknown_license(self):
+        assert _license_entries([5, "MIT"]) == ["UNKNOWN", "MIT"]
 
     def test_unsupported_type(self):
         assert _license_entries(None) == []
@@ -485,12 +488,11 @@ class TestFetchRubygemsDependencies:
                 parent_depth=0,
             )
             assert complete is False
-        names = sorted(c.name for c in children)
-        assert names == ["Rack", "no-req", "rack"]
-        rack = next(c for c in children if c.name == "rack")
-        assert rack.version_constraint == ">= 2.0"
-        no_req = next(c for c in children if c.name == "no-req")
-        assert no_req.version_constraint == ""
+        # A gem listed without a requirement says nothing of its version.
+        assert [(c.name, c.version_constraint) for c in children] == [
+            ("rack", ">= 2.0"),
+            ("Rack", ">= 1.0"),
+        ]
 
 
 class TestRegistryCacheTrim:

@@ -336,9 +336,11 @@ def fetch_packagist_dependencies(
     concern, not a transitive one).
 
     ``complete`` is False when the dependency list could not be determined:
-    the fetch failed, the response has no entry for ``version``, or the
-    entry's ``require`` is not a map. A ``require`` that is absent, ``null``,
-    or an empty list (how PHP writes an empty map) declares nothing.
+    the fetch failed, the response has no entry for ``version``, the entry's
+    ``require`` is not a map, or a constraint in it is not a string. The
+    requirements that could be read are returned all the same. A ``require``
+    that is absent, ``null``, or an empty list (how PHP writes an empty map)
+    declares nothing.
 
     Platform pseudo-packages (``php``, ``ext-*``, ``lib-*``, ``hhvm`` — names
     without a ``/``) are filtered out.
@@ -367,6 +369,7 @@ def fetch_packagist_dependencies(
         return [], True
     if not isinstance(require, dict):
         return [], False
+    complete = True
     out: list[Dependency] = []
     seen: set[str] = set()
     for child_name, child_spec in require.items():
@@ -375,18 +378,20 @@ def fetch_packagist_dependencies(
         # ``ext-`` / ``lib-`` is a real package and is walked.
         if not isinstance(child_name, str) or "/" not in child_name:
             continue
+        if not isinstance(child_spec, str):
+            complete = False
+            continue
         lowered = _key(child_name)
         if lowered in seen:
             continue
         seen.add(lowered)
-        spec_str = child_spec if isinstance(child_spec, str) else ""
         out.append(
             Dependency(
                 name=child_name,
-                version_constraint=spec_str,
+                version_constraint=child_spec,
                 ecosystem=Ecosystem.PHP,
                 group=parent_group,
                 depth=parent_depth + 1,
             )
         )
-    return out, True
+    return out, complete

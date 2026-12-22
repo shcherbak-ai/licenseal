@@ -89,13 +89,16 @@ def _license_entries(value: object) -> list[str]:
     """Entries of ``meta.licenses``.
 
     hex.pm emits an array of strings. A bare string is accepted defensively
-    even though the API always emits an array.
+    even though the API always emits an array. An entry of another type is a
+    license that could not be read, ``UNKNOWN``; a blank or ``null`` one names
+    none.
     """
     if isinstance(value, str):
         value = [value]
     if not isinstance(value, list):
         return []
-    return [v.strip() for v in value if isinstance(v, str) and v.strip()]
+    entries = [v.strip() if isinstance(v, str) else "UNKNOWN" for v in value if v is not None]
+    return [entry for entry in entries if entry]
 
 
 def _extract_repository_url(links: object) -> str:
@@ -269,9 +272,10 @@ def fetch_hex_dependencies(
     deps transitively).
 
     ``complete`` is False when the dependency list could not be determined:
-    the fetch failed, ``requirements`` is not a map, or one of its keys is
-    blank. The requirements that could be read are returned all the same. A
-    ``requirements`` that is absent or ``null`` declares nothing.
+    the fetch failed, ``requirements`` is not a map, one of its keys is blank,
+    or an entry's ``requirement`` is not a string. The requirements that could
+    be read are returned all the same. A ``requirements`` that is absent or
+    ``null`` declares nothing.
     """
     data = fetcher(_hex_release_url(name, version), client)
     if not isinstance(data, dict):
@@ -293,11 +297,13 @@ def fetch_hex_dependencies(
         if isinstance(spec, dict) and spec.get("optional") is True:
             continue
         requirement = spec.get("requirement") if isinstance(spec, dict) else None
-        constraint = requirement.strip() if isinstance(requirement, str) else ""
+        if not isinstance(requirement, str):
+            complete = False
+            continue
         out.append(
             Dependency(
                 name=child_name.strip(),
-                version_constraint=constraint,
+                version_constraint=requirement.strip(),
                 ecosystem=Ecosystem.HEX,
                 group=parent_group,
                 depth=parent_depth + 1,

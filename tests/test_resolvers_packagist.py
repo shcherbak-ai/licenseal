@@ -626,14 +626,11 @@ class TestFetchPackagistDependencies:
             children, complete = fetch_packagist_dependencies(
                 "vendor/pkg", "1.0.0", client, parent_depth=0
             )
-            assert complete is True
-        names = sorted(c.name for c in children)
-        # Casing dedupe → only one ``vendor/child``. The non-slashed name
-        # is skipped. ``vendor/bad-spec`` survives but with empty spec
-        # (its child_spec wasn't a string).
-        assert names == ["vendor/bad-spec", "vendor/child"]
-        bad_spec_dep = next(c for c in children if c.name == "vendor/bad-spec")
-        assert bad_spec_dep.version_constraint == ""
+        # Casing dedupe → only one ``vendor/child``. The non-slashed name is
+        # skipped. ``vendor/bad-spec`` has no constraint to read, so the list
+        # is not the whole of what the package requires.
+        assert [(c.name, c.version_constraint) for c in children] == [("vendor/child", "^1.0")]
+        assert complete is False
 
     @respx.mock
     def test_vendor_with_platform_prefix_is_walked(self):

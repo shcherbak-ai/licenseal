@@ -25,7 +25,7 @@ from licenseal.resolvers.deps_dev import (
     resolve_go_license,
 )
 from licenseal.resolvers.hex import fetch_hex_dependencies, resolve_hex_license
-from licenseal.resolvers.http import RegistryCache, _trim_for_cache
+from licenseal.resolvers.http import RegistryCache, _trim_for_cache, fetch_registry_json
 from licenseal.resolvers.maven_central import resolve_maven_central_license
 from licenseal.resolvers.npm_registry import fetch_npm_dependencies, resolve_npm_license
 from licenseal.resolvers.nuget import fetch_nuget_dependencies, resolve_nuget_license
@@ -363,6 +363,86 @@ class TestCratesIoFieldOfTheWrongType:
         result = _resolve_rust(client, version="=1.0.0")
         assert result.license_id == "MIT"
         assert result.repository_url == "https://example.com/pkg-a"
+
+
+def _packagist_require(requirements: dict) -> tuple[str, dict]:
+    entry = {"version": "1.0.0", "require": requirements}
+    return "https://repo.packagist.org/p2/vendor/pkg.json", {"packages": {"vendor/pkg": [entry]}}
+
+
+def _rubygems_runtime(requirements: dict) -> tuple[str, dict]:
+    runtime = [{"name": name, "requirements": spec} for name, spec in requirements.items()]
+    url = "https://rubygems.org/api/v2/rubygems/pkg/versions/1.0.0.json"
+    return url, {"number": "1.0.0", "dependencies": {"runtime": runtime}}
+
+
+def _hex_requirements(requirements: dict) -> tuple[str, dict]:
+    entries = {name: {"requirement": spec} for name, spec in requirements.items()}
+    return "https://hex.pm/api/packages/pkg/releases/1.0.0", {"requirements": entries}
+
+
+class TestRequirementThatIsNotAString:
+    """What a package requires is then not known, which is not "any version".
+
+    Any version is the latest release: a row chosen by nothing the package
+    says, under a license that may not be the one in use. The entry gives no
+    row, the list is incomplete, and the entries beside it are still read.
+    """
+
+    @respx.mock
+    @pytest.mark.parametrize("cached", [True, False])
+    @pytest.mark.parametrize("requirement", _NOT_A_STRING)
+    @pytest.mark.parametrize(
+        ("response", "fetch", "name"),
+        [
+            pytest.param(_packagist_require, fetch_packagist_dependencies, "vendor/pkg", id="php"),
+            pytest.param(_rubygems_runtime, fetch_rubygems_dependencies, "pkg", id="ruby"),
+            pytest.param(_hex_requirements, fetch_hex_dependencies, "pkg", id="hex"),
+        ],
+    )
+    def test_entry_is_left_out_and_the_list_is_incomplete(
+        self, client, response, fetch, name, requirement, cached
+    ):
+        url, payload = response({"vendor/broken": requirement, "vendor/read": ">= 1.0"})
+        _json(url, payload)
+        fetcher = RegistryCache().fetch if cached else fetch_registry_json
+        children, complete = fetch(name, "1.0.0", client, parent_depth=0, fetcher=fetcher)
+        assert [(child.name, child.version_constraint) for child in children] == [
+            ("vendor/read", ">= 1.0")
+        ]
+        assert complete is False
+
+    @respx.mock
+    def test_gem_listed_again_with_a_requirement_is_read(self, client):
+        url = "https://rubygems.org/api/v2/rubygems/pkg/versions/1.0.0.json"
+        runtime = [{"name": "child", "requirements": 5}, {"name": "child", "requirements": "~> 1"}]
+        _json(url, {"number": "1.0.0", "dependencies": {"runtime": runtime}})
+        children, complete = fetch_rubygems_dependencies("pkg", "1.0.0", client, parent_depth=0)
+        assert [(child.name, child.version_constraint) for child in children] == [("child", "~> 1")]
+        assert complete is False
+
+
+class TestLicenseArrayWithAnEntryThatIsNotAString:
+    """The entry may be a license that applies too, so what is left of the
+    array is not the license."""
+
+    @respx.mock
+    @pytest.mark.parametrize("entry", [5, True, ["MIT"], {"type": "GPL-3.0-only"}])
+    def test_it_stays_in_the_license_as_unknown(self, client, entry):
+        _json(
+            "https://rubygems.org/api/v2/rubygems/pkg-a/versions/1.0.0.json",
+            {"number": "1.0.0", "licenses": ["MIT", entry]},
+        )
+        _json(
+            "https://hex.pm/api/packages/pkg-a",
+            {"latest_stable_version": "1.0.0", "meta": {"licenses": ["MIT", entry]}},
+        )
+        for info in (
+            _resolve(resolve_ruby_license, Ecosystem.RUBY, client, "==1.0.0"),
+            _resolve(resolve_hex_license, Ecosystem.HEX, client, "==1.0.0"),
+        ):
+            assert info.license_id == "MIT OR UNKNOWN"
+            assert info.all_apply_license_id == "MIT AND UNKNOWN"
 
 
 _CONTROL_CHARACTER = "pkg\x01a"
