@@ -210,22 +210,60 @@ def _refuse_unlisted_host(request: httpx.Request) -> None:
 
     A request hook of the registry client: httpx runs it before each request is
     sent, a redirect's included, and it reads the host the request names, not a
-    proxy that carries it.
+    proxy that carries it. The host is read in the ASCII form that is sent
+    (``raw_host``), so the error shows an international name for what it is.
     """
     url = request.url
-    port = url.port or (443 if url.scheme == "https" else 80)
-    if url.scheme != "https" or f"{url.host}:{port}" not in _REGISTRY_HOSTS:
-        raise _UnlistedHostError(f"{url.scheme}://{url.host}:{port}")
+    host = url.raw_host.decode("ascii")
+    port = (443 if url.scheme == "https" else 80) if url.port is None else url.port
+    if url.scheme != "https" or f"{host}:{port}" not in _REGISTRY_HOSTS:
+        raise _UnlistedHostError(f"{url.scheme}://{host}:{port}")
+
+
+def _proxy_setting() -> tuple[str, str]:
+    """The proxy set for registry requests and where it is set, or two empty strings.
+
+    ``HTTPS_PROXY``, else ``ALL_PROXY``, else the system's proxy settings on
+    Windows and macOS. Not ``urllib.request.getproxies``, which skips the
+    system's settings as soon as the environment holds any proxy variable, so
+    that ``NO_PROXY`` alone would turn the system's proxy off.
+    """
+    environment = urllib.request.getproxies_environment()
+    for scheme, variable in (("https", "HTTPS_PROXY"), ("all", "ALL_PROXY")):
+        if scheme in environment:
+            return environment[scheme], variable
+    # Each exists on its own system only.
+    for reader in ("getproxies_registry", "getproxies_macosx_sysconf"):
+        if hasattr(urllib.request, reader):
+            system = getattr(urllib.request, reader)()
+            return system.get("https", ""), "the system's proxy settings"
+    return "", ""
+
+
+def _proxy_url(proxy: str, source: str) -> httpx.URL:
+    """The URL of ``proxy``, or an error that names ``source``, where it is set.
+
+    A proxy can hold a password, and what httpx says about a URL it cannot read
+    can quote a part of one, so neither is in the message.
+    """
+    reason = "it is not a valid URL"
+    try:
+        url = httpx.URL(proxy if "://" in proxy else f"http://{proxy}")
+    except httpx.InvalidURL:
+        url = httpx.URL()
+    if url.raw_host and (url.port is None or 0 < url.port <= 65535):
+        if url.scheme in ("http", "https"):
+            return url
+        reason = "only HTTP and HTTPS proxies are supported"
+    raise click.ClickException(f"Cannot use the proxy from {source}: {reason}.")
 
 
 def _registry_client(command_name: str) -> httpx.Client:
     """Build the registry client, which sends requests to ``_REGISTRY_HOSTS`` only.
 
-    licenseal picks the proxy itself: the one httpx would pick, ``HTTPS_PROXY``,
-    else ``ALL_PROXY``, or on Windows and macOS the system proxy when no variable
-    names one (``urllib.request.getproxies``). A registry host that ``NO_PROXY``
-    lists is reached directly. The client is handed its transports, so it reads
-    no proxy setting of its own.
+    licenseal picks the proxy itself (:func:`_proxy_setting`). A registry host
+    that ``NO_PROXY`` lists is reached directly. The client is handed its
+    transports, so it reads no proxy setting of its own.
 
     The transports keep httpx's ``trust_env`` default, which honors
     ``SSL_CERT_FILE`` and ``SSL_CERT_DIR``, as a proxy that inspects TLS needs.
@@ -234,26 +272,29 @@ def _registry_client(command_name: str) -> httpx.Client:
     ``Authorization`` header. A proxy sees only the package-coordinate requests
     every registry sees.
     """
-    proxies = urllib.request.getproxies()
-    proxy = proxies.get("https") or proxies.get("all")
+    proxy, source = _proxy_setting()
+    no_proxy = urllib.request.getproxies_environment().get("no", "")
     hosts = [rule.rpartition(":")[0] for rule in _REGISTRY_HOSTS]
     # NO_PROXY as curl reads it: a name covers itself and its subdomains, and
     # ``*`` covers every host. Not ``urllib.request.proxy_bypass``, which on
     # Windows and macOS reads the system's exception list and looks each host
     # up in DNS to match it.
-    exempt = [name.strip().lstrip(".").lower() for name in proxies.get("no", "").split(",")]
+    exempt = [name.strip().lstrip(".").lower() for name in no_proxy.split(",")]
     bypassed = [
         host
         for host in hosts
         if "*" in exempt
         or any(host == name or host.endswith(f".{name}") for name in exempt if name)
     ]
-    direct = httpx.HTTPTransport()
+    try:
+        direct = httpx.HTTPTransport()
+    except OSError as exc:  # a file that is missing, or that holds no certificate
+        raise click.ClickException(
+            f"Failed to load the certificates of SSL_CERT_FILE or SSL_CERT_DIR: {exc}"
+        ) from exc
     transport = direct
     if proxy and len(bypassed) < len(hosts):
-        transport = httpx.HTTPTransport(
-            proxy=httpx.URL(proxy if "://" in proxy else f"http://{proxy}")
-        )
+        transport = httpx.HTTPTransport(proxy=_proxy_url(proxy, source))
     return httpx.Client(
         timeout=_REQUEST_TIMEOUT_SECONDS,
         headers=_http_headers(command_name),

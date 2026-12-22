@@ -44,7 +44,10 @@ def _pin_proxy_settings(monkeypatch):
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.lower(), raising=False)
-    monkeypatch.setattr(urllib.request, "getproxies", urllib.request.getproxies_environment)
+    # Windows and macOS each have the one that reads their settings; the tests
+    # behave alike on every system.
+    for name in ("getproxies_registry", "getproxies_macosx_sysconf"):
+        monkeypatch.setattr(urllib.request, name, dict, raising=False)
 
 
 @pytest.fixture(autouse=True)

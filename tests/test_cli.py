@@ -3721,18 +3721,118 @@ class TestRegistryProxy:
             assert _proxy_of(client, "pypi.org") is None
             assert _proxy_of(client, "hex.pm") is None
 
-    def test_the_system_proxy_is_used_when_no_variable_names_one(self, monkeypatch):
-        # On Windows and macOS, urllib falls back to the system's proxy settings.
+    @staticmethod
+    def _set_system_proxy(monkeypatch, reader: str, proxy: str) -> None:
+        """Run as on the system whose proxy settings ``reader`` reads."""
+        for name in ("getproxies_registry", "getproxies_macosx_sysconf"):
+            monkeypatch.delattr(urllib.request, name, raising=False)
         monkeypatch.setattr(
-            urllib.request, "getproxies", lambda: {"https": "http://proxy.corp.example:8080"}
+            urllib.request, reader, lambda: {"http": proxy, "https": proxy}, raising=False
         )
+
+    @pytest.mark.parametrize("reader", ["getproxies_registry", "getproxies_macosx_sysconf"])
+    @pytest.mark.parametrize(
+        "environment",
+        [
+            {},
+            # Neither names a proxy for HTTPS, so neither replaces the system's.
+            {"NO_PROXY": "localhost,hex.pm"},
+            {"HTTP_PROXY": "http://other.corp.example:3128"},
+        ],
+    )
+    def test_the_system_proxy_is_used_when_no_variable_names_one(
+        self, monkeypatch, reader, environment
+    ):
+        self._set_system_proxy(monkeypatch, reader, "http://proxy.corp.example:8080")
+        for name, value in environment.items():
+            monkeypatch.setenv(name, value)
         with _registry_client("check") as client:
             assert _proxy_of(client, "pypi.org") == "proxy.corp.example:8080"
+            exempt = "NO_PROXY" in environment
+            assert _proxy_of(client, "hex.pm") == (None if exempt else "proxy.corp.example:8080")
+
+    @pytest.mark.parametrize(
+        ("variable", "value", "used"),
+        [
+            ("HTTPS_PROXY", "http://proxy.corp.example:3128", "proxy.corp.example:3128"),
+            ("ALL_PROXY", "http://proxy.corp.example:3128", "proxy.corp.example:3128"),
+            ("NO_PROXY", "*", None),
+        ],
+    )
+    def test_a_variable_takes_precedence_over_the_system_proxy(
+        self, monkeypatch, variable, value, used
+    ):
+        self._set_system_proxy(monkeypatch, "getproxies_registry", "http://system.example:8080")
+        monkeypatch.setenv(variable, value)
+        with _registry_client("check") as client:
+            assert _proxy_of(client, "pypi.org") == used
+
+    def test_a_system_without_proxy_settings_has_no_proxy(self, monkeypatch):
+        for name in ("getproxies_registry", "getproxies_macosx_sysconf"):
+            monkeypatch.delattr(urllib.request, name, raising=False)
+        with _registry_client("check") as client:
+            assert _proxy_of(client, "pypi.org") is None
+
+    @pytest.mark.parametrize("variable", ["HTTPS_PROXY", "ALL_PROXY"])
+    @pytest.mark.parametrize(
+        ("value", "reason"),
+        [
+            ("socks5://user:s3cret@127.0.0.1:1080", "only HTTP and HTTPS proxies are supported"),
+            ("socks5h://127.0.0.1:1080", "only HTTP and HTTPS proxies are supported"),
+            ("socks4://127.0.0.1:1080", "only HTTP and HTTPS proxies are supported"),
+            ("ftp://user:s3cret@proxy.corp.example:21", "only HTTP and HTTPS proxies are"),
+            ("http://user:s3cret@[::1", "it is not a valid URL"),
+            # A password with a character that ends the host of a URL.
+            ("http://user:s3cret/x@proxy.corp.example:3128", "it is not a valid URL"),
+            ("user:s3cret#x@proxy.corp.example:3128", "it is not a valid URL"),
+            ("http://user:s3cret@proxy.corp.example:99999", "it is not a valid URL"),
+            ("http://user:s3cret@proxy.corp.example:0", "it is not a valid URL"),
+            ("http://user:s3cret@:3128", "it is not a valid URL"),
+            (" http://user:s3cret@proxy.corp.example:3128", "it is not a valid URL"),
+            ("http://", "it is not a valid URL"),
+        ],
+    )
+    def test_a_proxy_that_cannot_be_used_is_an_error(
+        self, tmp_path, monkeypatch, variable, value, reason
+    ):
+        monkeypatch.setenv(variable, value)
+        (tmp_path / "package.json").write_text('{"dependencies": {"pkg-a": "1.0.0"}}')
+        for command in ("check", "init-review-file"):
+            result = CliRunner().invoke(main, [command, "--path", str(tmp_path)])
+            assert result.exit_code == 1
+            assert f"Error: Cannot use the proxy from {variable}: {reason}" in result.stderr
+            assert "s3cret" not in result.output
+
+    def test_a_system_proxy_that_cannot_be_used_is_an_error(self, monkeypatch):
+        # What Windows gives for a SOCKS proxy.
+        self._set_system_proxy(monkeypatch, "getproxies_registry", "socks4://127.0.0.1:1080")
+        with pytest.raises(click.ClickException) as caught:
+            _registry_client("check")
+        assert caught.value.message == (
+            "Cannot use the proxy from the system's proxy settings: "
+            "only HTTP and HTTPS proxies are supported."
+        )
+        # It is not used when every host is exempt from it.
+        monkeypatch.setenv("NO_PROXY", "*")
+        with _registry_client("check") as client:
+            assert _proxy_of(client, "pypi.org") is None
 
     def test_a_proxy_without_a_scheme_is_used_as_an_http_proxy(self, monkeypatch):
         monkeypatch.setenv("HTTPS_PROXY", "proxy.corp.example:3128")
         with _registry_client("check") as client:
             assert _proxy_of(client, "pypi.org") == "proxy.corp.example:3128"
+
+    @pytest.mark.parametrize("content", [None, "not a certificate"])
+    def test_a_certificate_file_that_cannot_be_loaded_is_an_error(
+        self, tmp_path, monkeypatch, content
+    ):
+        # A proxy that inspects TLS needs one.
+        bundle = tmp_path / "corp.pem"
+        if content is not None:
+            bundle.write_text(content)
+        monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
+        with pytest.raises(click.ClickException, match="certificates of SSL_CERT_FILE"):
+            _registry_client("check")
 
     @respx.mock
     def test_a_scan_runs_with_a_proxy_set(self, tmp_path, monkeypatch):
@@ -3836,6 +3936,9 @@ class TestRegistryEgress:
             ("https://pypi.org.example.com/pypi/requests/json", "https://pypi.org.example.com:443"),
             ("http://pypi.org/pypi/requests/json", "http://pypi.org:80"),
             ("https://pypi.org:8443/pypi/requests/json", "https://pypi.org:8443"),
+            ("https://pypi.org:0/pypi/requests/json", "https://pypi.org:0"),
+            # An international name is reported as it would be sent.
+            ("https://xn--mnchen-3ya.example/x", "https://xn--mnchen-3ya.example:443"),
         ],
     )
     @pytest.mark.parametrize("proxy", ["", "http://proxy.corp.example:3128"])
