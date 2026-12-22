@@ -63,6 +63,7 @@ src/licenseal/
       paket.py                paket.dependencies and paket.lock; the more-indented lines under a lock package are edges, never packages
       lockfiles.py            packages.lock.json and project.assets.json (edge-aware, unioned across target frameworks)
     php/
+      _repositories.py        What a composer.json's `repositories` and a package's `source` / `dist` say of where it comes from, shared by the two parsers
       composer_json.py        composer.json (`require`, `require-dev`, `repositories`)
       lockfiles.py            composer.lock, with the embedded license map the resolver reads before any request
     ruby/

@@ -496,6 +496,9 @@ class TestPipfile:
         assert _gaps(diags) == {(manifest, _reason(what))}
 
 
+_REPOSITORY = 'an entry of "repositories"'
+
+
 class TestComposerJson:
     @pytest.mark.parametrize(
         ("document", "found", "what"),
@@ -548,6 +551,82 @@ class TestComposerJson:
         manifest.write_text(json.dumps({"require": [], "require-dev": {"c/d": "^1"}}))
         deps, diags = _discover(project)
         assert _found(deps) == {("c/d", "^1"), _HEALTHY}
+        assert diags == []
+
+    @staticmethod
+    def _inline(**fields: object) -> list[object]:
+        """The ``repositories`` of a file that defines ``a/b`` with ``fields``."""
+        return [{"type": "package", "package": {"name": "a/b", "version": "1", **fields}}]
+
+    @pytest.mark.parametrize(
+        ("repositories", "origin", "what"),
+        [
+            ("https://x.test", "", '"repositories"'),
+            (["https://x.test"], "", _REPOSITORY),
+            ([True], "", _REPOSITORY),
+            ([{"type": ["vcs"], "url": "https://x.test/r.git"}], "", _REPOSITORY),
+            ({"fork": {"type": {"a": 1}, "url": "https://x.test/r.git"}}, "", _REPOSITORY),
+            ([{"type": "path", "url": 7}], "", _REPOSITORY),
+            ([{"type": "path", "url": ["packages/*"]}], "", _REPOSITORY),
+            ([{"type": "package", "package": "a/b"}], "", _REPOSITORY),
+            ([{"type": "package", "package": [7]}], "", _REPOSITORY),
+            ([{"type": "package", "package": {"name": ["a/b"]}}], "", _REPOSITORY),
+            (_inline(source="https://x.test/r.git"), "unrecorded source", _REPOSITORY),
+            (_inline(source={"type": "git", "url": 7}), "unrecorded source", _REPOSITORY),
+            (_inline(dist=["https://x.test/r.zip"]), "unrecorded source", _REPOSITORY),
+            (
+                _inline(source={"type": ["git"], "url": "https://x.test/r.git"}),
+                "git+https://x.test/r.git",
+                _REPOSITORY,
+            ),
+            (
+                _inline(source={"type": "git", "url": "https://x.test/r.git", "reference": 7}),
+                "git+https://x.test/r.git",
+                _REPOSITORY,
+            ),
+            (
+                _inline(dist={"type": "zip", "url": "https://x.test/r.zip", "shasum": {}}),
+                "https://x.test/r.zip",
+                _REPOSITORY,
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("locked", [False, True], ids=["no-lockfile", "lockfile"])
+    def test_repository_value_of_the_wrong_type_is_a_gap(
+        self, project: Path, repositories, origin, what, locked
+    ):
+        # Both PHP parsers read the repositories: this one, and that of the
+        # composer.lock beside the file.
+        manifest = project / "svc" / "composer.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps({"repositories": repositories, "require": {"a/b": "^2"}}))
+        if locked:
+            (project / "svc" / "composer.lock").write_text(
+                json.dumps({"packages": [{"name": "a/b", "version": "2.0.0"}]})
+            )
+        with collect_read_diagnostics() as diags:
+            deps, _ = discover_all_dependencies(project)
+            _resolve(manifest.parent)
+        assert [d.origin for d in deps if d.name == "a/b"] == [origin]
+        # The registry does not answer here, which is a gap of another kind.
+        found = {(d.path, d.reason) for d in diags if d.reason.endswith("ignored")}
+        assert found == {(manifest, _reason(what))}
+
+    @pytest.mark.parametrize(
+        "repositories",
+        [
+            None,
+            [],
+            [None, False, {"packagist.org": False}],
+            {"packagist.org": False, "own": {"type": "composer", "url": "https://x.test"}},
+        ],
+    )
+    def test_repositories_that_declare_nothing_are_clean(self, project: Path, repositories):
+        manifest = project / "svc" / "composer.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps({"repositories": repositories, "require": {"a/b": "^2"}}))
+        deps, diags = _discover(project)
+        assert _found(deps) == {("a/b", "^2"), _HEALTHY}
         assert diags == []
 
     def test_platform_requirement_is_not_read_whatever_its_type(self, project: Path):
@@ -1129,6 +1208,25 @@ class TestComposerLock:
         found, diags = _resolve(tmp_path)
         assert found == rows
         assert _gaps(diags) == {(lock, _reason(what))}
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"source": "https://x.test/r.git"},
+            {"source": {"type": ["git"], "url": "https://x.test/r.git"}},
+            {"source": {"type": "git", "url": 7}},
+            {"dist": "none"},
+            {"dist": {"type": {"path": 1}, "url": "https://x.test/r.zip"}},
+            {"dist": {"type": "zip", "url": ["https://x.test/r.zip"]}},
+        ],
+    )
+    def test_source_of_the_wrong_type_is_a_gap_and_the_row_is_kept(self, tmp_path: Path, fields):
+        lock = self._project(
+            tmp_path, {"packages": [{**self._A, **fields}, self._B], "packages-dev": [self._D]}
+        )
+        found, diags = _resolve(tmp_path)
+        assert found == self._ROWS
+        assert _gaps(diags) == {(lock, _reason('an entry of "packages"'))}
 
     @pytest.mark.parametrize("flag", ["false", "true", 1, 0, ["x"]])
     def test_dev_flag_that_is_not_a_boolean_leaves_the_package_in_production(

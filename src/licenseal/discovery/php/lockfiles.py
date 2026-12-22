@@ -46,18 +46,16 @@ from licenseal.discovery._read import (
     typed_field,
 )
 from licenseal.discovery._walk import walk_project_files, with_scan_scope
-from licenseal.discovery.php.composer_json import (
+from licenseal.discovery.php._repositories import (
     VCS_REPOSITORY_TYPES,
     composer_map,
     composer_repositories,
     inline_package_origins,
+    package_key,
     package_origin,
+    repository_url,
 )
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
-
-# Key of a package name in the name sets and graphs below (see
-# ``Ecosystem.identity``).
-_key = Ecosystem.PHP.identity
 
 # What a gap names when an entry of ``packages`` / ``packages-dev``, or a
 # field inside one, is not the type the lockfile format defines.
@@ -104,15 +102,6 @@ def _license_array_to_raw(value: object) -> str:
     return ""
 
 
-def _is_path_source(meta: dict[str, Any]) -> bool:
-    """Return True for path-type dist entries."""
-    dist = meta.get("dist")
-    if isinstance(dist, dict) and dist.get("type") == "path":
-        return True
-    source = meta.get("source")
-    return isinstance(source, dict) and source.get("type") == "path"
-
-
 def _declared_off_registry(lock: Path, scan_root: Path) -> tuple[set[str], dict[str, str | None]]:
     """What the composer.json beside ``lock`` declares outside Packagist.
 
@@ -124,45 +113,48 @@ def _declared_off_registry(lock: Path, scan_root: Path) -> tuple[set[str], dict[
     data = root_table(manifest, load_json(manifest)) if manifest.is_file() else None
     if data is None:
         return set(), {}
-    repositories = composer_repositories(data)
+    repositories = composer_repositories(manifest, data)
     vcs_keys = {
-        repository_key(repo["url"])
-        for repo in repositories
-        if repo.get("type") in VCS_REPOSITORY_TYPES and isinstance(repo.get("url"), str)
+        repository_key(url)
+        for kind, repository in repositories
+        if kind in VCS_REPOSITORY_TYPES and (url := repository_url(manifest, repository))
     }
-    return vcs_keys, inline_package_origins(repositories, lock.parent, scan_root)
+    return vcs_keys, inline_package_origins(manifest, repositories, scan_root)
 
 
 def _entry_origin(
+    path: Path,
     entry: dict[str, Any],
     name: str,
-    lock_dir: Path,
     scan_root: Path,
     vcs_keys: set[str],
     inline: dict[str, str | None],
 ) -> str | None:
-    """Origin of a lock entry: empty for a registry package, ``None`` for own code."""
-    if _is_path_source(entry):
-        for table in (entry.get("dist"), entry.get("source")):
-            if isinstance(table, dict) and table.get("type") == "path":
-                url = table.get("url")
-                if isinstance(url, str) and url:
-                    return path_origin(url, lock_dir, scan_root)
+    """Origin of an entry of the lockfile ``path``: empty for a registry package.
+
+    ``None`` for the project's own code.
+    """
+    source = composer_map(path, entry, "source", _PACKAGES_ENTRY)
+    dist = composer_map(path, entry, "dist", _PACKAGES_ENTRY)
+    source_url = typed_field(path, source, "url", str, _PACKAGES_ENTRY)
+    dist_url = typed_field(path, dist, "url", str, _PACKAGES_ENTRY)
+    paths = [
+        url
+        for table, url in ((dist, dist_url), (source, source_url))
+        if typed_field(path, table, "type", str, _PACKAGES_ENTRY) == "path"
+    ]
+    if paths:
+        url = next(filter(None, paths), None)
         # A path entry that records no path is not shown to be inside the
         # scanned directory.
-        return UNRECORDED
-    source = entry.get("source")
-    source_url = source.get("url") if isinstance(source, dict) else None
-    from_vcs = isinstance(source_url, str) and repository_key(source_url) in vcs_keys
-    if from_vcs or _key(name) in inline:
-        return package_origin(entry, lock_dir, scan_root)
+        return UNRECORDED if url is None else path_origin(url, path.parent, scan_root)
+    from_vcs = source_url is not None and repository_key(source_url) in vcs_keys
+    if from_vcs or package_key(name) in inline:
+        return package_origin(path, entry, scan_root, _PACKAGES_ENTRY)
     # An archive on the local filesystem, as an ``artifact`` repository
     # provides: the dist of a registry package is always a URL.
-    dist = entry.get("dist")
-    dist_url = dist.get("url") if isinstance(dist, dict) else None
-    local_archive = isinstance(dist_url, str) and dist_url and "://" not in dist_url
-    if local_archive and not isinstance(source_url, str):
-        return path_origin(dist_url, lock_dir, scan_root)
+    if source_url is None and dist_url and "://" not in dist_url:
+        return path_origin(dist_url, path.parent, scan_root)
     return ""
 
 
@@ -256,9 +248,9 @@ def parse_composer_lockfile(
         # so license-map keys and the pinned-version extractor agree on the
         # same shape regardless of how the publisher tagged the release.
         canonical_version = version.lstrip("v")
-        normalized = _key(name)
+        normalized = package_key(name)
         license_map[(normalized, canonical_version)] = _license_array_to_raw(entry.get("license"))
-        origin = _entry_origin(entry, name, path.parent, scan_root, vcs_keys, inline)
+        origin = _entry_origin(path, entry, name, scan_root, vcs_keys, inline)
         if origin is None:
             continue
         name_case.setdefault(normalized, name)
@@ -267,7 +259,7 @@ def parse_composer_lockfile(
         # they're not Packagist packages.
         require = composer_map(path, entry, "require", _PACKAGES_ENTRY)
         edges.setdefault(normalized, set()).update(
-            _key(child) for child in require if not _is_platform_require(child)
+            package_key(child) for child in require if not _is_platform_require(child)
         )
 
         if (normalized, canonical_version) in seen:
@@ -343,7 +335,9 @@ def extract_composer_lock_licenses(path: Path) -> LockfileLicenseMap:
             version = entry.get("version")
             if not isinstance(name, str) or not isinstance(version, str):
                 continue
-            out[(_key(name), version.lstrip("v"))] = _license_array_to_raw(entry.get("license"))
+            out[(package_key(name), version.lstrip("v"))] = _license_array_to_raw(
+                entry.get("license")
+            )
     return out
 
 

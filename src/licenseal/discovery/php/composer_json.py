@@ -42,22 +42,25 @@ from __future__ import annotations
 import os
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin, url_origin
+from licenseal.discovery._origin import path_origin
 from licenseal.discovery._read import (
     load_json,
     record_unexpected_type,
     record_unmapped_repositories,
     root_table,
-    typed_field,
 )
 from licenseal.discovery._walk import walk_project_files
+from licenseal.discovery.php._repositories import (
+    VCS_REPOSITORY_TYPES,
+    composer_map,
+    composer_repositories,
+    inline_package_origins,
+    package_key,
+    repository_url,
+)
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
-
-# Key of a package name in the name sets and graphs below (see
-# ``Ecosystem.identity``).
-_key = Ecosystem.PHP.identity
 
 
 def _license_field_to_raw(value: object) -> str:
@@ -82,114 +85,26 @@ def _license_field_to_raw(value: object) -> str:
     return ""
 
 
-def composer_map(path: Path, table: dict[str, Any], key: str, what: str = "") -> dict[str, Any]:
-    """Return the ``key`` map of a Composer document, empty when absent.
-
-    PHP serialises an empty map as an empty array, so ``[]`` is an empty map
-    here. Any other value that is not an object is recorded as a gap named
-    ``what`` (the quoted key when omitted).
-    """
-    if table.get(key) == []:
-        return {}
-    return typed_field(path, table, key, dict, what or f'"{key}"') or {}
-
-
-# Repository types that fetch a package from a version-control repository.
-VCS_REPOSITORY_TYPES = frozenset(
-    {
-        "vcs",
-        "git",
-        "github",
-        "gitlab",
-        "bitbucket",
-        "git-bitbucket",
-        "forgejo",
-        "hg",
-        "svn",
-        "fossil",
-        "perforce",
-    }
-)
-# The ``source.type`` values that are not git.
-_OTHER_VCS = frozenset({"hg", "svn", "fossil"})
-
-
-def composer_repositories(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """The repository tables of a composer.json, in its list or its map form."""
-    repositories = data.get("repositories")
-    if isinstance(repositories, dict):
-        repositories = list(repositories.values())
-    if not isinstance(repositories, list):
-        return []
-    return [cast("dict[str, Any]", repo) for repo in repositories if isinstance(repo, dict)]
-
-
-def package_origin(package: dict[str, Any], base_dir: Path, scan_root: Path) -> str | None:
-    """Origin of a Composer package definition, from its ``source`` or ``dist``.
-
-    ``package`` is a composer.lock entry or an inline ``package`` repository
-    definition. ``source`` is the repository plus its ``reference`` (the
-    locked commit in a lockfile). Without one, ``dist`` is a path
-    (``None`` when the scan reads it) or a download URL plus its
-    ``shasum``.
-    """
-    source = package.get("source")
-    dist = package.get("dist")
-    for table, is_source in ((source, True), (dist, False)):
-        if not isinstance(table, dict):
-            continue
-        url = table.get("url")
-        if not isinstance(url, str) or not url:
-            continue
-        kind = table.get("type")
-        if kind == "path":
-            return path_origin(url, base_dir, scan_root)
-        reference = table.get("reference")
-        if is_source:
-            vcs = kind if kind in _OTHER_VCS else "git"
-            return git_origin(url, reference if isinstance(reference, str) else "", vcs=vcs)
-        shasum = table.get("shasum")
-        return url_origin(url, shasum if isinstance(shasum, str) else "")
-    return UNRECORDED
-
-
-def inline_package_origins(
-    repositories: list[dict[str, Any]], base_dir: Path, scan_root: Path
-) -> dict[str, str | None]:
-    """Lowercased name → origin of each package a ``package`` repository defines."""
-    origins: dict[str, str | None] = {}
-    for repo in repositories:
-        if repo.get("type") != "package":
-            continue
-        defined = repo.get("package")
-        for package in defined if isinstance(defined, list) else [defined]:
-            if isinstance(package, dict) and isinstance(package.get("name"), str):
-                origins.setdefault(
-                    _key(package["name"]),
-                    package_origin(cast("dict[str, Any]", package), base_dir, scan_root),
-                )
-    return origins
-
-
 def _own_path_packages(
-    repositories: list[dict[str, Any]], base_dir: Path, names_by_dir: dict[Path, str]
+    manifest: Path, repositories: list[tuple[str, dict[str, Any]]], names_by_dir: dict[Path, str]
 ) -> set[str]:
     """Lowercased names of the in-tree packages the ``path`` repositories hold.
 
     ``names_by_dir`` maps the directory of each composer.json in the scanned
     tree to the name it declares. A ``path`` repository URL is relative to
-    ``base_dir`` and may hold ``*`` wildcards (``packages/*``).
+    the directory of ``manifest`` and may hold ``*`` wildcards
+    (``packages/*``).
     """
     patterns = [
-        repo["url"].replace("\\", "/").removeprefix("./").rstrip("/")
-        for repo in repositories
-        if repo.get("type") == "path" and isinstance(repo.get("url"), str)
+        repository_url(manifest, repository).replace("\\", "/").removeprefix("./").rstrip("/")
+        for kind, repository in repositories
+        if kind == "path"
     ]
     own: set[str] = set()
     for directory, name in names_by_dir.items():
-        relative = Path(os.path.relpath(directory, base_dir)).as_posix()
+        relative = Path(os.path.relpath(directory, manifest.parent)).as_posix()
         if any(fnmatchcase(relative, pattern) for pattern in patterns):
-            own.add(_key(name))
+            own.add(package_key(name))
     return own
 
 
@@ -198,7 +113,7 @@ _GLOB_CHARS = frozenset("*?[{")
 
 
 def _unmapped_repository_kinds(
-    repositories: list[dict[str, Any]], base_dir: Path, scan_root: Path
+    manifest: Path, repositories: list[tuple[str, dict[str, Any]]], scan_root: Path
 ) -> list[str]:
     """Types of the repositories whose packages composer.json does not name.
 
@@ -210,18 +125,14 @@ def _unmapped_repository_kinds(
     type is listed once, in declaration order.
     """
     kinds: list[str] = []
-    for repo in repositories:
-        kind = repo.get("type")
+    for kind, repository in repositories:
         if kind == "path":
-            url = repo.get("url")
-            if not isinstance(url, str):
-                continue
             literal: list[str] = []
-            for segment in url.replace("\\", "/").split("/"):
+            for segment in repository_url(manifest, repository).replace("\\", "/").split("/"):
                 if not _GLOB_CHARS.isdisjoint(segment):
                     break
                 literal.append(segment)
-            if path_origin("/".join(literal), base_dir, scan_root) is None:
+            if path_origin("/".join(literal), manifest.parent, scan_root) is None:
                 continue
         elif kind not in VCS_REPOSITORY_TYPES and kind != "artifact":
             continue
@@ -256,9 +167,9 @@ def _parse_composer_json(
     """
     deps: list[Dependency] = []
     filtered = 0
-    repositories = composer_repositories(data)
-    inline = inline_package_origins(repositories, filepath.parent, scan_root)
-    own = _own_path_packages(repositories, filepath.parent, names_by_dir)
+    repositories = composer_repositories(filepath, data)
+    inline = inline_package_origins(filepath, repositories, scan_root)
+    own = _own_path_packages(filepath, repositories, names_by_dir)
 
     for field_name, group in (
         ("require", DependencyGroup.PROD),
@@ -272,8 +183,8 @@ def _parse_composer_json(
             if not isinstance(spec, str):
                 record_unexpected_type(filepath, f'an entry of "{field_name}"')
                 spec = ""
-            origin = inline.get(_key(name), "")
-            if _key(name) in own or origin is None:
+            origin = inline.get(package_key(name), "")
+            if package_key(name) in own or origin is None:
                 filtered += 1
                 continue
             deps.append(
@@ -288,7 +199,7 @@ def _parse_composer_json(
             )
     locked = lockfiles_read and (filepath.parent / "composer.lock").is_file()
     if not locked and any(not dep.origin for dep in deps):
-        kinds = _unmapped_repository_kinds(repositories, filepath.parent, scan_root)
+        kinds = _unmapped_repository_kinds(filepath, repositories, scan_root)
         if kinds:
             record_unmapped_repositories(filepath, kinds, "composer.lock", "Packagist")
     return deps, filtered

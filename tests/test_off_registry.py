@@ -4634,7 +4634,6 @@ class TestComposerLockSources:
         "acme/child": "1.1.0",
         "acme/via-vcs": "1.0.0",
         "acme/own-dep": "1.0.0",
-        "acme/odd-dist": "1.0.0",
     }
 
     def _lock(self) -> dict:
@@ -4691,7 +4690,7 @@ class TestComposerLockSources:
                         "shasum": "abc123",
                     },
                 ),
-                _lock_entry("acme/inline-bare", "0.1.0", source={"type": "git"}, dist="none"),
+                _lock_entry("acme/inline-bare", "0.1.0", source={"type": "git"}, dist=None),
                 _lock_entry(
                     "acme/inline-own", "0.2.0", dist={"type": "path", "url": "lib/inline-own"}
                 ),
@@ -4711,8 +4710,6 @@ class TestComposerLockSources:
                     dist={"type": "zip", "url": "artifacts/acme-zipped-3.0.0.zip", "shasum": "ff"},
                     license=["GPL-3.0-only"],
                 ),
-                # Not a string where the URL goes: read as a registry entry.
-                _lock_entry("acme/odd-dist", "1.0.0", dist={"type": "zip", "url": 7}),
             ],
             "packages-dev": [],
         }
@@ -5253,7 +5250,7 @@ class TestComposerRepositoryGap:
             [{"type": "composer", "url": "https://packages.internal.example.org"}],
             [{"type": "path", "url": "packages/*"}],
             [{"type": "path", "url": "./packages"}],
-            [{"type": "path", "url": 7}, {"packagist.org": False}],
+            [{"packagist.org": False}],
             [
                 {
                     "type": "package",
@@ -5261,7 +5258,7 @@ class TestComposerRepositoryGap:
                 }
             ],
         ],
-        ids=["none", "composer", "path-glob-read", "path-read", "malformed", "package"],
+        ids=["none", "composer", "path-glob-read", "path-read", "turned-off", "package"],
     )
     def test_repositories_the_file_maps_to_packages_are_no_gap(self, tmp_path, repositories):
         project = self._project(tmp_path, repositories)
