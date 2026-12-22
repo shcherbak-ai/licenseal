@@ -1494,6 +1494,9 @@ def _resolve_dotnet_transitive(
     # walks (its children are reached through it) but is not emitted.
     direct_prod_names = {d.identity for d in direct_dotnet_deps if d.group == DependencyGroup.PROD}
     direct_dev_names = {d.identity for d in direct_dotnet_deps if d.group == DependencyGroup.DEV}
+    # A packages.lock.json writes the names of referenced projects in lower
+    # case. An ancestor has the name of the row it stands for.
+    project_names = {d.identity: d.name for d in direct_dotnet_deps if d.origin}
     nuget_locks = find_nuget_lockfiles(project_path, exclude_paths=exclude_paths)
     for nuget_lock in nuget_locks:
         for dep in parse_nuget_lockfile(
@@ -1504,6 +1507,8 @@ def _resolve_dotnet_transitive(
         ):
             if dep.identity in workspace_local_lower:
                 continue
+            ancestors = (project_names.get(_dotnet_key(a), a) for a in dep.direct_ancestors)
+            dep = replace(dep, direct_ancestors=tuple(sorted(ancestors)))
             out.append(_with_declared_source(_as_locked(dep), declarations))
 
     # ---- Paket lockfile path ----

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from licenseal.discovery.dotnet.lockfiles import (
     _collect_assets_direct_names,
     _extract_edges,
@@ -250,9 +252,9 @@ class TestParseProjectAssetsJson:
         assert not by_name["System.Text.Json"].is_direct
         assert by_name["System.Text.Json"].edges == ("system.memory",)
 
-    def test_project_type_entries_skipped(self):
-        # An in-repo project reference appears in targets but with
-        # ``type: "project"`` — those are NOT NuGet packages.
+    def test_project_type_entries_marked(self):
+        # A project reference appears in targets with ``type: "project"``.
+        # An entry of any other type is not read.
         text = json.dumps(
             {
                 "version": 3,
@@ -260,6 +262,7 @@ class TestParseProjectAssetsJson:
                     "net8.0": {
                         "MyProject/1.0.0": {"type": "project"},
                         "RealPackage/1.0.0": {"type": "package"},
+                        "Other/1.0.0": {"type": "unknown"},
                     }
                 },
                 "project": {"frameworks": {}},
@@ -267,7 +270,7 @@ class TestParseProjectAssetsJson:
         )
         entries = parse_project_assets_json(text)
         assert entries is not None
-        assert {e.name for e in entries} == {"RealPackage"}
+        assert {e.name: e.is_project for e in entries} == {"MyProject": True, "RealPackage": False}
 
     def test_tfm_union_dedups(self):
         text = json.dumps(
@@ -723,3 +726,72 @@ class TestNugetLockfileAttribution:
             ("Shared", "3.0.0", DependencyGroup.PROD),
             ("Shared", "3.1.0", DependencyGroup.PROD),
         }
+
+
+class TestReferencedProjects:
+    """A referenced project is no row, and what it requires is reached through it."""
+
+    # Both the project and the dev tool require Deep, and the project requires
+    # another one.
+    _ENTRIES = {
+        "Lib": ("package", "1.0.0", []),
+        "DevTool": ("package", "1.0.0", ["Deep", "DevChild"]),
+        "DevChild": ("package", "1.0.0", []),
+        "Deep": ("package", "3.0.0", ["Deeper"]),
+        "Deeper": ("package", "3.0.0", []),
+        "Other": ("project", "1.0.0", ["Deep", "Third"]),
+        "Third": ("project", "1.0.0", ["DeepInThird"]),
+        "DeepInThird": ("package", "1.0.0", []),
+    }
+
+    @pytest.fixture(params=["packages.lock.json", "project.assets.json"])
+    def lock(self, request, tmp_path) -> Path:
+        path = tmp_path / request.param
+        if request.param == "project.assets.json":
+            target = {
+                f"{name}/{version}": {"type": kind, "dependencies": dict.fromkeys(children, "1.0")}
+                for name, (kind, version, children) in self._ENTRIES.items()
+            }
+            _write(path, json.dumps({"version": 3, "targets": {"net8.0": target}}))
+        else:
+            # A project has no resolved version here, and a name in lower case.
+            target = {
+                name.lower() if kind == "project" else name: {
+                    "type": "Project" if kind == "project" else "Transitive",
+                    **({} if kind == "project" else {"resolved": version}),
+                    "dependencies": dict.fromkeys(children, "1.0"),
+                }
+                for name, (kind, version, children) in self._ENTRIES.items()
+            }
+            _write(path, json.dumps({"version": 1, "dependencies": {"net8.0": target}}))
+        return path
+
+    def test_production_project(self, lock):
+        deps = _parse(lock, prod={"lib", "other"}, dev={"devtool"}, include_dev=False)
+        assert {
+            name: (d.group, d.depth, [a.lower() for a in d.direct_ancestors])
+            for name, d in deps.items()
+        } == {
+            "Lib": (DependencyGroup.PROD, 0, []),
+            "Deep": (DependencyGroup.PROD, 1, ["other"]),
+            "Deeper": (DependencyGroup.PROD, 1, ["other"]),
+            "DeepInThird": (DependencyGroup.PROD, 1, ["other"]),
+        }
+
+    def test_dev_project(self, lock):
+        deps = _parse(lock, prod={"lib"}, dev={"devtool", "other"}, include_dev=False)
+        assert set(deps) == {"Lib"}
+
+    def test_project_that_the_lockfile_names_otherwise(self, lock):
+        # No root has its name: what it requires is production all the same.
+        deps = _parse(lock, prod={"lib", "otherfile"}, dev={"devtool"}, include_dev=False)
+        assert {name: d.direct_ancestors for name, d in deps.items()} == {
+            "Lib": (),
+            "Deep": (),
+            "Deeper": (),
+            "DeepInThird": (),
+        }
+
+    def test_dev_root_that_such_a_project_requires_stays_dev(self, lock):
+        deps = _parse(lock, prod={"lib"}, dev={"devtool", "deep"}, include_dev=False)
+        assert set(deps) == {"Lib", "DeepInThird"}

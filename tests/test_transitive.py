@@ -6988,6 +6988,48 @@ class TestResolveDotnetTransitive:
         assert "Newtonsoft.Json" in names
         assert "System.Text.Json" in names
 
+    def test_package_that_a_project_outside_the_scan_requires(self, tmp_path):
+        # The project reference is a row, named after its file. The lockfile
+        # writes the project in lower case, and lists what it requires.
+        _write(
+            tmp_path / "App.csproj",
+            '<Project><ItemGroup><ProjectReference Include="..\\Other\\Other.csproj" />'
+            '<PackageReference Include="Tool" Version="1.0.0" PrivateAssets="all" />'
+            "</ItemGroup></Project>",
+        )
+        _write(
+            tmp_path / "packages.lock.json",
+            json.dumps(
+                {
+                    "version": 1,
+                    "dependencies": {
+                        "net8.0": {
+                            "Tool": {
+                                "type": "Direct",
+                                "resolved": "1.0.0",
+                                "dependencies": {"Deep": "3.0.0"},
+                            },
+                            "Deep": {"type": "Transitive", "resolved": "3.0.0"},
+                            "other": {"type": "Project", "dependencies": {"Deep": "[3.0.0, )"}},
+                        }
+                    },
+                }
+            ),
+        )
+        direct, _ = discover_all_dependencies(tmp_path)
+        with httpx.Client() as client:
+            out = resolve_transitive(
+                direct_deps=direct,
+                project_path=tmp_path,
+                include_dev=False,
+                max_depth=10,
+                client=client,
+            )
+        assert {(d.name, d.group, d.direct_ancestors) for d in out} == {
+            ("Other", DependencyGroup.PROD, ()),
+            ("Deep", DependencyGroup.PROD, ("Other",)),
+        }
+
     def test_lockfile_dev_dep_filtered_when_no_dev(self, tmp_path):
         from licenseal.transitive import _resolve_dotnet_transitive
 

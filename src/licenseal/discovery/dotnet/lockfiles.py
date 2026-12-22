@@ -39,6 +39,10 @@ Group attribution:
   (``PrivateAssets="all"``) that a production package also depends on. A
   package reachable only from DEV roots is DEV. A package reachable from
   no root is PROD with no ancestors.
+* A referenced project (``type: "project"``) is not a package, so its entry
+  is no dependency. What it requires is reached through it all the same. A
+  lockfile can name a project by its package ID, where discovery names it by
+  its file; what such a project requires is PROD too.
 """
 
 from __future__ import annotations
@@ -63,7 +67,7 @@ _PROJECT_ASSETS = "project.assets.json"
 
 @dataclass
 class _LockEntry:
-    """One resolved entry from a NuGet lockfile.
+    """One resolved entry from a NuGet lockfile: a package, or a referenced project.
 
     ``edges`` carries the names of this package's direct dependencies
     (lowercased, per NuGet case-insensitivity). Empty for direct-from-
@@ -74,6 +78,7 @@ class _LockEntry:
     version: str
     is_direct: bool
     edges: tuple[str, ...] = field(default_factory=tuple)
+    is_project: bool = False
 
 
 def find_nuget_lockfiles(
@@ -170,9 +175,10 @@ def _iter_packages_lock_entries(data: dict) -> Iterable[_LockEntry]:
             if not isinstance(package_name, str) or not isinstance(entry, dict):
                 continue
             version = str(entry.get("resolved") or "").strip()
-            if not version:
-                continue
             entry_type = str(entry.get("type") or "").strip().lower()
+            is_project = entry_type == "project"
+            if not (version or is_project):
+                continue
             is_direct = entry_type in ("direct", "directreference")
             edges = _extract_edges(entry.get("dependencies"))
             _add_entry(
@@ -182,6 +188,7 @@ def _iter_packages_lock_entries(data: dict) -> Iterable[_LockEntry]:
                     version=version,
                     is_direct=is_direct,
                     edges=edges,
+                    is_project=is_project,
                 ),
             )
     return entries.values()
@@ -284,10 +291,8 @@ def _iter_assets_entries(data: dict, *, direct_names: set[str]) -> Iterable[_Loc
                 continue
             if not isinstance(entry, dict):
                 continue
-            # ``project.assets.json`` also lists "project" type entries
-            # for in-repo project references; those are NOT NuGet packages.
             entry_type = str(entry.get("type") or "").strip().lower()
-            if entry_type and entry_type != "package":
+            if entry_type not in ("", "package", "project"):
                 continue
             name, _, version = coord.partition("/")
             if not name or not version:
@@ -300,6 +305,7 @@ def _iter_assets_entries(data: dict, *, direct_names: set[str]) -> Iterable[_Loc
                     version=version,
                     is_direct=_key(name) in direct_names,
                     edges=edges,
+                    is_project=entry_type == "project",
                 ),
             )
     return entries.values()
@@ -355,15 +361,24 @@ def parse_nuget_lockfile(
     dev_anc = compute_direct_ancestors(
         edges, {n: name_case[n] for n in dev_root_names if n in name_case}
     )
+    # What a project requires that no root stands for or reaches, up to the
+    # DEV roots on the way.
+    other_projects = {_key(entry.name) for entry in entries if entry.is_project}.difference(
+        prod_root_names, dev_root_names, prod_anc, dev_anc
+    )
+    beyond_dev = {name: to for name, to in edges.items() if name not in dev_root_names}
+    shipped = compute_direct_ancestors({**beyond_dev, "": other_projects}, {"": ""})
 
     out: list[Dependency] = []
     for entry in entries:
+        if entry.is_project:
+            continue
         lower = _key(entry.name)
         is_root = lower in prod_root_names or lower in dev_root_names
         if lower in prod_root_names or lower in prod_anc:
             group = DependencyGroup.PROD
             ancestors = prod_anc.get(lower, ())
-        elif is_root or lower in dev_anc:
+        elif is_root or (lower in dev_anc and lower not in shipped):
             group = DependencyGroup.DEV
             ancestors = dev_anc.get(lower, ())
         else:
