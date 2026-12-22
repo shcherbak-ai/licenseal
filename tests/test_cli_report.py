@@ -75,7 +75,7 @@ def _mock_pypi_package(name: str, license_str: str, requires: tuple[str, ...] = 
             "classifiers": [],
             "requires_dist": list(requires),
         },
-        "releases": {"1.0.0": []},
+        "releases": {"1.0.0": [{}]},
     }
     for url in (f"https://pypi.org/pypi/{name}/json", f"https://pypi.org/pypi/{name}/1.0.0/json"):
         respx.get(url).mock(return_value=httpx.Response(200, json=payload))

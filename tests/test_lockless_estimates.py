@@ -331,7 +331,7 @@ class TestRegistryWalkPerEcosystem:
 
         _json(
             "https://pypi.org/pypi/ranged/json",
-            {"info": {"version": "1.2.0"}, "releases": {"1.0.0": [], "1.2.0": []}},
+            {"info": {"version": "1.2.0"}, "releases": {"1.0.0": [{}], "1.2.0": [{}]}},
         )
         release("ranged", "1.2.0", ["child==3.0.0"])
         release("pinned", "2.0.0", [])
@@ -902,7 +902,7 @@ class TestCheckCommand:
             )
         _json(
             "https://pypi.org/pypi/accelerated/json",
-            {"info": {"version": "2.5.0", "license": "MIT"}, "releases": {"2.5.0": []}},
+            {"info": {"version": "2.5.0", "license": "MIT"}, "releases": {"2.5.0": [{}]}},
         )
         result, data = _check_json(tmp_path)
         assert result.exit_code == 0

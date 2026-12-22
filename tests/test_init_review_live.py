@@ -154,16 +154,16 @@ class TestLockedVersion:
         project = _uv_project(
             tmp_path, '["mystery>=1.0"]', _app("mystery") + _locked("mystery", "1.2.0")
         )
-        _release("mystery", "1.2.0", "Unknown")
+        _release("mystery", "1.2.0", "Acme Terms 2.0")
         # The registry has a newer release inside the range. It is not the
         # one the project installs, and nothing is asked about it.
-        newer = _release("mystery", "1.5.0", "Unknown")
+        newer = _release("mystery", "1.5.0", "Acme Terms 2.0")
         listing = respx.get(f"{_PYPI}/mystery/json").mock(
             return_value=httpx.Response(
                 200,
                 json={
-                    "info": {"version": "1.5.0", "license": "Unknown", "requires_dist": []},
-                    "releases": {"1.2.0": [], "1.5.0": []},
+                    "info": {"version": "1.5.0", "license": "Acme Terms 2.0", "requires_dist": []},
+                    "releases": {"1.2.0": [{}], "1.5.0": [{}]},
                 },
             )
         )
@@ -228,7 +228,7 @@ class TestSameScanAsCheck:
         )
         _release("direct-lib", "1.0.0", "MIT")
         _release("gpl-child", "2.0.0", "GPL-3.0-only")
-        _release("mystery", "1.2.0", "Unknown")
+        _release("mystery", "1.2.0", "Acme Terms 2.0")
         _release("dev-tool", "3.0.0", "MIT")
         _release("dev-child", "4.0.0", "GPL-3.0-only")
         return project

@@ -83,7 +83,7 @@ def _mock_pypi(name: str, version: str, license_id: str, requires: list[str] | N
             "classifiers": [],
             "requires_dist": requires or [],
         },
-        "releases": {version: []},
+        "releases": {version: [{}]},
     }
     respx.get(f"https://pypi.org/pypi/{name}/{version}/json").mock(
         return_value=httpx.Response(200, json=payload)
@@ -97,7 +97,7 @@ def _mock_pypi_project(name: str, versions: list[str]) -> None:
             200,
             json={
                 "info": {"name": name, "version": versions[-1], "classifiers": []},
-                "releases": {version: [] for version in versions},
+                "releases": {version: [{}] for version in versions},
             },
         )
     )

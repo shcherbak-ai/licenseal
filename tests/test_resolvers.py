@@ -786,7 +786,7 @@ class TestPyPIResolver:
                 200,
                 json={
                     "info": {"version": "3.0.0"},
-                    "releases": {"2.28.0": [], "2.28.1": [], "3.0.0": []},
+                    "releases": {"2.28.0": [{}], "2.28.1": [{}], "3.0.0": [{}]},
                 },
             )
         )
@@ -815,7 +815,7 @@ class TestPyPIResolver:
                 200,
                 json={
                     "info": {"version": "3.0.0"},
-                    "releases": {"3.0.0": []},
+                    "releases": {"3.0.0": [{}]},
                 },
             )
         )
@@ -832,7 +832,7 @@ class TestPyPIResolver:
                 200,
                 json={
                     "info": {"version": "3.0.0"},
-                    "releases": {"2.28.1": []},
+                    "releases": {"2.28.1": [{}]},
                 },
             )
         )
@@ -2661,7 +2661,7 @@ class TestRegistryCache:
                 httpx.Response(500),
                 httpx.Response(500),
                 httpx.Response(500),  # exhausts MAX_ATTEMPTS, returns None
-                httpx.Response(200, json={"info": {"version": "1.0.0"}, "releases": {"1.0.0": []}}),
+                httpx.Response(200, json={"info": {"version": "1.0.0"}}),
             ]
         )
         cache = RegistryCache()
@@ -2927,7 +2927,7 @@ class TestPyPIVersionFallbackToProjectMetadata:
                 200,
                 json={
                     "info": {"version": "2.0.0", "license": "MIT", "classifiers": []},
-                    "releases": {"2.0.0": []},
+                    "releases": {"2.0.0": [{}]},
                 },
             )
         )
@@ -3230,9 +3230,16 @@ class TestRegistryCacheTrimEdges:
 
     def test_trim_pypi_releases_unexpected_type(self):
         # Defensive: registry response with a string in `releases` (wrong
-        # shape entirely) — must yield empty rather than blow up.
+        # shape entirely) — lists nothing, rather than blow up.
         trimmed = _trim_pypi({"info": {}, "releases": "junk"})
-        assert trimmed["releases"] == []
+        assert trimmed["releases"] is None
+
+    def test_trim_pypi_tells_no_listing_from_nothing_to_install(self):
+        yanked = _trim_pypi({"info": {}, "releases": {"1.0": [{"yanked": True}], "2.0": []}})
+        assert yanked["releases"] == []
+        assert _trim_pypi({"info": {}})["releases"] is None
+        for once in (yanked, _trim_pypi({"info": {}})):
+            assert _trim_pypi(once)["releases"] == once["releases"]
 
     def test_trim_npm_project_versions_not_a_dict(self):
         # Malformed registry response where `versions` is a string.
@@ -4150,7 +4157,7 @@ class TestSidecarBeforeProjectLevel:
                         "license_expression": "MIT",
                         "project_urls": {"Source": "https://example.test/pkg-a"},
                     },
-                    "releases": {"1.0.0": [], "2.0.0": []},
+                    "releases": {"1.0.0": [{}], "2.0.0": [{}]},
                 },
             )
         )

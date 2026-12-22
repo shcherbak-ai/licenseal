@@ -250,7 +250,7 @@ def _releases(latest: str, license_expression: str, *older: str) -> dict:
     """The project-level JSON: the ``latest`` release's metadata and every release listed."""
     return {
         **_release(latest, license_expression),
-        "releases": {version: [] for version in (*older, latest)},
+        "releases": {version: [{}] for version in (*older, latest)},
     }
 
 
@@ -333,7 +333,7 @@ class TestWheelMetadataLookup:
         Returns the route of the project-level endpoint, which describes 2.0.0.
         """
         _serve(f"{_PYPI}/pkg-a/1.0.0/json", 200, _release_with_a_wheel("1.0.0"))
-        latest = {**_release("2.0.0", "MIT"), "releases": {"1.0.0": [], "2.0.0": []}}
+        latest = {**_release("2.0.0", "MIT"), "releases": {"1.0.0": [{}], "2.0.0": [{}]}}
         return _serve(f"{_PYPI}/pkg-a/json", 200, latest)
 
     @pytest.mark.parametrize("failure", _SIDECAR_FAILURES)
@@ -629,6 +629,126 @@ class TestScanOfARange:
         _serve(f"{_PYPI}/pkg-a/1.5.0/json", 200, _release("1.5.0", "Apache-2.0"))
         row = _scan_row(_ranged_project(tmp_path, ">=1.0,<2.0"), mode)
         assert row == ("1.5.0", "Apache-2.0", ["version"])
+
+
+_YANKED = [{"yanked": True}]
+
+
+class TestReleaseNothingInstalls:
+    """A yanked release and one without files: only a pin names either."""
+
+    @staticmethod
+    def _registry(latest: str = "3.0") -> None:
+        """Every release under its own license; 1.0 and 2.0 are the ones pip installs."""
+        files = {
+            "1.0": [{"yanked": False}],
+            "2.0": [{"yanked": True}, {"yanked": False}],
+            "2.5": [],
+            "3.0": _YANKED,
+        }
+        licenses = {"1.0": "ISC", "2.0": "MIT", "2.5": "Zlib", "3.0": "GPL-3.0-only"}
+        for version, license_id in licenses.items():
+            _serve(f"{_PYPI}/pkg-a/{version}/json", 200, _release(version, license_id))
+        project = {**_release(latest, licenses[latest]), "releases": files}
+        _serve(f"{_PYPI}/pkg-a/json", 200, project)
+
+    @pytest.mark.parametrize("mode", _MODES)
+    @pytest.mark.parametrize(
+        ("requirement", "row"),
+        [
+            (">=1", ("2.0", "MIT", ["version"])),
+            ("<2", ("1.0", "ISC", ["version"])),
+            ("==2.*", ("2.0", "MIT", ["version"])),
+            ("", ("2.0", "MIT", ["version"])),
+            (">2", ("", "UNKNOWN", [])),
+            # pip installs a yanked release that is pinned.
+            ("==3.0", ("3.0", "GPL-3.0-only", [])),
+            ("===3.0", ("3.0", "GPL-3.0-only", [])),
+        ],
+    )
+    @respx.mock
+    def test_requirement_selects_among_the_others(self, tmp_path, mode, requirement, row):
+        self._registry()
+        assert _scan_row(_ranged_project(tmp_path, requirement), mode) == row
+
+    @respx.mock
+    def test_same_selection_without_the_cache(self):
+        self._registry()
+        dep = Dependency(name="pkg-a", version_constraint=">=1", ecosystem=Ecosystem.PYTHON)
+        with httpx.Client() as client:
+            info = resolve_python_license(dep, client)
+        assert _summary(info) == ("MIT", "2.0", False, True)
+
+    @respx.mock
+    def test_bare_name_takes_the_latest_release_when_it_can_be_installed(self):
+        # The latest release PyPI names is not always the highest one.
+        self._registry(latest="1.0")
+        assert _summary(_resolve("")) == ("ISC", "1.0", False, True)
+
+    @pytest.mark.parametrize("requirement", ["", ">=1"])
+    @respx.mock
+    def test_package_with_nothing_to_install_has_no_version(self, requirement):
+        project = {**_release("2.0", "MIT"), "releases": {"1.0": [], "2.0": _YANKED}}
+        _serve(f"{_PYPI}/pkg-a/json", 200, project)
+        assert _summary(_resolve(requirement)) == ("UNKNOWN", "", False, False)
+
+    @pytest.mark.parametrize("files", ["junk", None, {"yanked": False}, ["junk"], [None]])
+    @respx.mock
+    def test_release_whose_files_cannot_be_read_is_not_selected(self, files):
+        project = {**_release("2.0", "MIT"), "releases": {"1.0": [{}], "2.0": files}}
+        _serve(f"{_PYPI}/pkg-a/json", 200, project)
+        _serve(f"{_PYPI}/pkg-a/1.0/json", 200, _release("1.0", "ISC"))
+        assert _summary(_resolve(">=1")) == ("ISC", "1.0", False, True)
+
+
+class TestReleaseThatNamesAPlaceholder:
+    """A placeholder in the license field declares nothing, so the next source answers."""
+
+    @staticmethod
+    def _registry(info: dict, latest: dict, sidecar: str = "") -> respx.Route:
+        release = _release_with_a_wheel("1.0.0")
+        release["info"] |= info
+        _serve(f"{_PYPI}/pkg-a/1.0.0/json", 200, release)
+        respx.get(_SIDECAR).mock(return_value=httpx.Response(200, text=f"{sidecar}\n\n"))
+        return _serve(
+            f"{_PYPI}/pkg-a/json", 200, {"info": {"version": "2.0.0", "requires_dist": []} | latest}
+        )
+
+    @pytest.mark.parametrize("placeholder", ["UNKNOWN", "unknown", "N/A", "-", "Dual License"])
+    @pytest.mark.parametrize("sidecar", ["", "License: UNKNOWN"])
+    @respx.mock
+    def test_latest_release_answers_as_an_estimate(self, placeholder, sidecar):
+        self._registry({"license": placeholder}, {"license_expression": "MIT"}, sidecar)
+        assert _summary(_resolve("==1.0.0")) == ("MIT", "1.0.0", True, True)
+
+    @respx.mock
+    def test_sidecar_that_names_a_placeholder_only(self):
+        self._registry({}, {"license_expression": "MIT"}, "License: UNKNOWN")
+        assert _summary(_resolve("==1.0.0")) == ("MIT", "1.0.0", True, True)
+
+    @respx.mock
+    def test_release_keeps_its_own_text_when_the_latest_one_says_no_more(self):
+        self._registry({"license": "UNKNOWN"}, {"license": "N/A"})
+        info = _resolve("==1.0.0")
+        assert (info.license_raw, *_summary(info)) == ("UNKNOWN", "UNKNOWN", "1.0.0", False, True)
+
+    @pytest.mark.parametrize(
+        "info",
+        [
+            pytest.param({"license": "Acme Terms 2.0"}, id="license"),
+            pytest.param(
+                {"classifiers": [f"License :: Free for {who} use only" for who in "abcdef"]},
+                id="classifiers",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("sidecar", ["", "License: UNKNOWN"])
+    @respx.mock
+    def test_license_nothing_knows_is_a_declaration(self, info, sidecar):
+        # The latest release may be under other terms than this one.
+        latest = self._registry(info, {"license_expression": "MIT"}, sidecar)
+        assert _summary(_resolve("==1.0.0")) == ("UNKNOWN", "1.0.0", False, True)
+        assert not latest.called
 
 
 class TestScan:

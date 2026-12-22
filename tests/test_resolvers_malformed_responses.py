@@ -248,7 +248,7 @@ class TestPyPIRequirementsAndVersionsNoParserAccepts:
     def test_oversized_pin_resolves_to_unknown(self, client):
         _json(
             "https://pypi.org/pypi/pkg-a/json",
-            {"info": {"version": "2.0", "license": "MIT"}, "releases": {"1.0": [], "2.0": []}},
+            {"info": {"version": "2.0", "license": "MIT"}, "releases": {"1.0": [{}], "2.0": [{}]}},
         )
         result = _resolve_python(client, version=f"=={_OVERSIZED_NUMBER}")
         assert result.license_id == "UNKNOWN"
@@ -258,7 +258,7 @@ class TestPyPIRequirementsAndVersionsNoParserAccepts:
     def test_oversized_release_does_not_break_range_resolution(self, client):
         _json(
             "https://pypi.org/pypi/pkg-a/json",
-            {"info": {"version": "1.0"}, "releases": {_OVERSIZED_NUMBER: [], "1.0": []}},
+            {"info": {"version": "1.0"}, "releases": {_OVERSIZED_NUMBER: [{}], "1.0": [{}]}},
         )
         _json(
             "https://pypi.org/pypi/pkg-a/1.0/json", {"info": {"version": "1.0", "license": "MIT"}}

@@ -771,6 +771,27 @@ _NPM_VERSION_KEEP = frozenset(
 )
 
 
+def installable_releases(releases: object) -> list[str] | None:
+    """The versions in a PyPI ``releases`` field that a range can select.
+
+    PyPI lists every version with its files. An installer passes over one
+    without a file, and over one whose files are all yanked (PEP 592), unless
+    the requirement pins it. ``None`` is a field that lists no version at
+    all, which an empty result, versions of which none can be installed, is
+    not. The cached form of the field, a list, is the result of this function.
+    """
+    if isinstance(releases, list):
+        return [version for version in releases if isinstance(version, str)]
+    if not isinstance(releases, dict) or not releases:
+        return None
+    return [
+        version
+        for version, files in releases.items()
+        if isinstance(files, list)
+        and any(isinstance(file, dict) and not file.get("yanked") for file in files)
+    ]
+
+
 def _trim_pypi(data: dict) -> dict:
     # An ``info`` that is not an object is cached as ``None``, not as an empty
     # object: the dependency fetcher tells "declares nothing" from "not the
@@ -779,20 +800,12 @@ def _trim_pypi(data: dict) -> dict:
     trimmed_info = (
         {k: v for k, v in info.items() if k in _PYPI_INFO_KEEP} if isinstance(info, dict) else None
     )
-    # `_resolve_version` and `resolve_python_license` only read the release
-    # *version strings* to pick a matching version. Store them as a list,
-    # not a `{ver: []}` dict — drops the per-entry dict slot + empty-list
-    # overhead, which matters because nightly-build packages can carry
-    # thousands of historical versions and would otherwise dominate the
-    # cache. Both call sites already iterate `for k in releases`, which
-    # works the same on a list as on a dict's keys.
-    releases = data.get("releases", {})
-    if isinstance(releases, dict):
-        trimmed_releases: list[str] = [k for k in releases if isinstance(k, str)]
-    elif isinstance(releases, list):
-        trimmed_releases = [k for k in releases if isinstance(k, str)]
-    else:
-        trimmed_releases = []
+    # `_resolve_version` only reads the *version strings* a range can select.
+    # Store them as a list, not a `{ver: []}` dict — drops the per-entry dict
+    # slot + empty-list overhead, which matters because nightly-build packages
+    # can carry thousands of historical versions and would otherwise dominate
+    # the cache.
+    releases = installable_releases(data.get("releases"))
     # PEP 658 fallback: keep this version's wheel URL so the pypi resolver can
     # fetch the ``.metadata`` sidecar when the JSON-side license fields all
     # come back null despite the wheel having clean PEP 643 metadata (the
@@ -811,7 +824,7 @@ def _trim_pypi(data: dict) -> dict:
             if isinstance(candidate, str) and candidate:
                 wheel_url = candidate
                 break
-    return {"info": trimmed_info, "releases": trimmed_releases, "wheel_url": wheel_url}
+    return {"info": trimmed_info, "releases": releases, "wheel_url": wheel_url}
 
 
 def _is_npm_package_path(path: str) -> bool:

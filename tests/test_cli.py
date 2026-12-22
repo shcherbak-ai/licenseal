@@ -6739,7 +6739,7 @@ class TestTransitiveFlag:
                         "classifiers": [],
                         "requires_dist": ["bar"],
                     },
-                    "releases": {"1.0.0": []},
+                    "releases": {"1.0.0": [{}]},
                 },
             )
         )
@@ -6766,7 +6766,7 @@ class TestTransitiveFlag:
                         "classifiers": [],
                         "requires_dist": [],
                     },
-                    "releases": {"2.0.0": []},
+                    "releases": {"2.0.0": [{}]},
                 },
             )
         )
@@ -8670,7 +8670,7 @@ class TestRegistryCacheDedupe:
                 200,
                 json={
                     "info": {"version": "2.0.0", "classifiers": []},
-                    "releases": {"2.0.0": [], "1.26.0": []},
+                    "releases": {"2.0.0": [{}], "1.26.0": [{}]},
                 },
             )
         )
@@ -8689,7 +8689,7 @@ class TestRegistryCacheDedupe:
         respx.get("https://pypi.org/pypi/parent_a/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/parent_a/1.0.0/json").mock(
@@ -8708,7 +8708,7 @@ class TestRegistryCacheDedupe:
         respx.get("https://pypi.org/pypi/parent_b/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/parent_b/1.0.0/json").mock(

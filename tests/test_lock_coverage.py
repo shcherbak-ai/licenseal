@@ -92,7 +92,7 @@ def _mock_pypi(name: str, versions: dict[str, list[str]], license_id: str = "MIT
             200,
             json={
                 "info": {"name": name, "version": list(versions)[-1], "classifiers": []},
-                "releases": {version: [] for version in versions},
+                "releases": {version: [{}] for version in versions},
             },
         )
     )

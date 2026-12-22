@@ -59,7 +59,7 @@ def _pypi_version(name: str, version: str, requires_dist: list[str] | None = Non
 def _pypi_project(name: str, latest: str) -> dict:
     return {
         "info": {"name": name, "version": latest, "classifiers": []},
-        "releases": {latest: []},
+        "releases": {latest: [{}]},
     }
 
 
@@ -517,7 +517,7 @@ class TestLockfileCoveragePartial:
                 200,
                 json={
                     "info": {"version": "4.0.0", "classifiers": []},
-                    "releases": {"4.0.0": []},
+                    "releases": {"4.0.0": [{}]},
                 },
             )
         )
@@ -531,7 +531,7 @@ class TestLockfileCoveragePartial:
                 200,
                 json={
                     "info": {"version": "1.3.0", "classifiers": []},
-                    "releases": {"1.3.0": []},
+                    "releases": {"1.3.0": [{}]},
                 },
             )
         )
@@ -1541,7 +1541,7 @@ class TestRegistryRecursionPath:
                 200,
                 json={
                     "info": {"version": "1.0.0", "classifiers": []},
-                    "releases": {"1.0.0": []},
+                    "releases": {"1.0.0": [{}]},
                 },
             )
         )
@@ -1555,7 +1555,7 @@ class TestRegistryRecursionPath:
                 200,
                 json={
                     "info": {"version": "2.0.0", "classifiers": []},
-                    "releases": {"2.0.0": []},
+                    "releases": {"2.0.0": [{}]},
                 },
             )
         )
@@ -1707,7 +1707,7 @@ class TestRegistryRecursionPath:
                     200,
                     json={
                         "info": {"version": "1.0.0", "classifiers": []},
-                        "releases": {"1.0.0": []},
+                        "releases": {"1.0.0": [{}]},
                     },
                 )
             )
@@ -1736,7 +1736,7 @@ class TestRegistryRecursionPath:
                 200,
                 json={
                     "info": {"version": "1.0.0", "classifiers": []},
-                    "releases": {"1.0.0": []},
+                    "releases": {"1.0.0": [{}]},
                 },
             )
         )
@@ -1750,7 +1750,7 @@ class TestRegistryRecursionPath:
                 200,
                 json={
                     "info": {"version": "1.0.0", "classifiers": []},
-                    "releases": {"1.0.0": []},
+                    "releases": {"1.0.0": [{}]},
                 },
             )
         )
@@ -1798,7 +1798,7 @@ class TestRegistryRecursionPath:
         respx.get("https://pypi.org/pypi/parent-a/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/parent-a/1.0.0/json").mock(
@@ -1810,7 +1810,7 @@ class TestRegistryRecursionPath:
         respx.get("https://pypi.org/pypi/parent-b/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/parent-b/1.0.0/json").mock(
@@ -1824,7 +1824,7 @@ class TestRegistryRecursionPath:
                 200,
                 json={
                     "info": {"version": "4.5.0", "classifiers": []},
-                    "releases": {"3.10.0": [], "4.5.0": []},
+                    "releases": {"3.10.0": [{}], "4.5.0": [{}]},
                 },
             )
         )
@@ -1858,7 +1858,7 @@ class TestRegistryRecursionPath:
         respx.get("https://pypi.org/pypi/parent-a/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/parent-a/1.0.0/json").mock(
@@ -1869,7 +1869,7 @@ class TestRegistryRecursionPath:
         respx.get("https://pypi.org/pypi/parent-b/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/parent-b/1.0.0/json").mock(
@@ -1882,7 +1882,7 @@ class TestRegistryRecursionPath:
         respx.get("https://pypi.org/pypi/shared/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "4.5.0", "classifiers": []}, "releases": {"4.5.0": []}},
+                json={"info": {"version": "4.5.0", "classifiers": []}, "releases": {"4.5.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/shared/4.5.0/json").mock(
@@ -1915,7 +1915,7 @@ class TestAncestorAttribution:
                     200,
                     json={
                         "info": {"version": "1.0.0", "classifiers": []},
-                        "releases": {"1.0.0": []},
+                        "releases": {"1.0.0": [{}]},
                     },
                 )
             )
@@ -1954,7 +1954,7 @@ class TestAncestorAttribution:
                     200,
                     json={
                         "info": {"version": "1.0.0", "classifiers": []},
-                        "releases": {"1.0.0": []},
+                        "releases": {"1.0.0": [{}]},
                     },
                 )
             )
@@ -3121,7 +3121,7 @@ class TestWalkProgressCallback:
         respx.get("https://pypi.org/pypi/parent/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/parent/1.0.0/json").mock(
@@ -3133,7 +3133,7 @@ class TestWalkProgressCallback:
         respx.get("https://pypi.org/pypi/child/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "2.0.0", "classifiers": []}, "releases": {"2.0.0": []}},
+                json={"info": {"version": "2.0.0", "classifiers": []}, "releases": {"2.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/child/2.0.0/json").mock(
@@ -3180,7 +3180,7 @@ class TestWalkProgressCallback:
                     200,
                     json={
                         "info": {"version": version, "classifiers": []},
-                        "releases": {version: []},
+                        "releases": {version: [{}]},
                     },
                 )
             )
@@ -3248,7 +3248,7 @@ class TestPythonExtrasPropagation:
         respx.get("https://pypi.org/pypi/parent/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/parent/1.0.0/json").mock(
@@ -3272,7 +3272,7 @@ class TestPythonExtrasPropagation:
         respx.get("https://pypi.org/pypi/runtime-child/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/runtime-child/1.0.0/json").mock(
@@ -3303,7 +3303,7 @@ class TestPythonExtrasPropagation:
         respx.get("https://pypi.org/pypi/parent/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/parent/1.0.0/json").mock(
@@ -3329,7 +3329,7 @@ class TestPythonExtrasPropagation:
                     200,
                     json={
                         "info": {"version": "1.0.0", "classifiers": []},
-                        "releases": {"1.0.0": []},
+                        "releases": {"1.0.0": [{}]},
                     },
                 )
             )
@@ -3365,7 +3365,7 @@ class TestPythonExtrasPropagation:
         respx.get("https://pypi.org/pypi/parent/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/parent/1.0.0/json").mock(
@@ -3384,7 +3384,7 @@ class TestPythonExtrasPropagation:
         respx.get("https://pypi.org/pypi/child/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/child/1.0.0/json").mock(
@@ -3403,7 +3403,7 @@ class TestPythonExtrasPropagation:
         respx.get("https://pypi.org/pypi/grandchild/json").mock(
             return_value=httpx.Response(
                 200,
-                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": []}},
+                json={"info": {"version": "1.0.0", "classifiers": []}, "releases": {"1.0.0": [{}]}},
             )
         )
         respx.get("https://pypi.org/pypi/grandchild/1.0.0/json").mock(

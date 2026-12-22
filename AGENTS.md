@@ -136,6 +136,7 @@ The ecosystem pages (`docs/ecosystems/<ecosystem>.md`) are the specification for
 
 **Versions.** The version grammar of every ecosystem lives in `resolvers/version_selection.py`: `satisfies(ecosystem, version, constraint)` and `select_version(ecosystem, constraint, published)`.
 
+- A range or an empty constraint never selects a yanked PyPI or crates.io release, nor a PyPI release without files. An exact pin to one is still that release.
 - When selection returns nothing the dependency is UNKNOWN with no version. A resolver must not fall back to the latest release or to the first entry of a response, whose license belongs to another version.
 - Whether a Maven or Gradle version string names one version is decided in one place, `concrete_maven_version`. A second reading of Maven versions must not be added beside it.
 - A resolver that puts a manifest's version text into a URL must check which spellings its registry answers for (a NuGet version is normalized first; a RubyGems pin is looked up under the published spelling when the spelling as written misses).

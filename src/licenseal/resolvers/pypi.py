@@ -29,6 +29,7 @@ from licenseal.resolvers.http import (
     Fetcher,
     fetch_pep658_metadata,
     fetch_registry_json,
+    installable_releases,
     object_field,
     quote_coordinate,
 )
@@ -241,6 +242,19 @@ def _extract_raw_license(info: dict) -> tuple[str, list[str]]:
     return raw or (legacy if legacy and not _is_junk_license(legacy) else ""), []
 
 
+def _declares_license(raw_license: str, classifiers: list[str]) -> bool:
+    """Whether an extracted license is a declaration, one licenseal does not know included.
+
+    Nothing at all, a placeholder (``UNKNOWN``, ``N/A``) and license text are
+    none: the next source answers in their place.
+    """
+    return (
+        bool(classifiers)
+        or normalize_license(raw_license) != "UNKNOWN"
+        or declares_unlisted_license(raw_license)
+    )
+
+
 def _license_readings(raw_license: str, classifiers: list[str]) -> tuple[str, str]:
     """``(license_id, all_apply_license_id)`` for an extracted license.
 
@@ -360,11 +374,14 @@ def _resolve_version(
 ) -> tuple[str, dict | None]:
     """Resolve ``spec`` to a version of ``name``: ``(version, project-level response)``.
 
-    A pinned spec is returned as written, with no request. Anything else is
-    read from the project-level response, which is returned beside the
-    version for the caller to go on reading: no spec at all is the release
-    that response describes, PyPI's latest, and a range is the highest
-    release satisfying it among those the response lists.
+    A pinned spec is returned as written, with no request: pip installs a
+    release that is pinned, yanked or not. Anything else is read from the
+    project-level response, which is returned beside the version for the
+    caller to go on reading. A range is the highest release satisfying it
+    among those that can be installed (:func:`installable_releases`). No spec
+    at all is the release that response describes, PyPI's latest, or the
+    highest one that can be installed when the latest cannot. A response
+    that lists no releases leaves the latest.
 
     The version is ``""`` when there is none to report: the lookup failed,
     the requirement cannot be read, or no listed release satisfies it. It is
@@ -377,16 +394,13 @@ def _resolve_version(
     project_data = fetcher(_project_url(name), client)
     if project_data is None:
         return "", None
+    releases = installable_releases(project_data.get("releases"))
     if not spec.strip():
         latest = object_field(project_data, "info").get("version")
-        return (latest if isinstance(latest, str) else ""), project_data
-    # ``releases`` is a list from the ``RegistryCache`` and a dict from a
-    # direct fetch; both iterate their version strings.
-    releases = project_data.get("releases", [])
-    listed = (
-        [k for k in releases if isinstance(k, str)] if isinstance(releases, (dict, list)) else []
-    )
-    return select_python_version(spec, listed) or "", project_data
+        if releases is None or latest in releases:
+            return (latest if isinstance(latest, str) else ""), project_data
+        spec = ">=0"
+    return select_python_version(spec, releases or []) or "", project_data
 
 
 def resolve_python_license(
@@ -424,9 +438,10 @@ def resolve_python_license(
     # The resolved version, once ``data`` is another release standing in for it.
     stood_in_for = ""
     data: dict | None = None
-    if not spec:
+    latest = object_field(project_data or {}, "info").get("version")
+    if not spec and version == (latest if isinstance(latest, str) else ""):
         # No constraint is the latest release, which the project-level
-        # response describes.
+        # response describes, unless that release cannot be installed.
         data = project_data
     elif version:
         url = _release_url(name, version)
@@ -504,7 +519,7 @@ def resolve_python_license(
     # project-level endpoint below, which describes the latest release.
     if _license_readings(raw_license, classifiers)[0] == "UNKNOWN":
         pep658_license = _license_from_pep658(data, client, pep658_fetcher, not_found)
-        if pep658_license is None and not declares_unlisted_license(raw_license):
+        if pep658_license is None and not _declares_license(raw_license, classifiers):
             # The sidecar could not be read, so what this release declares is
             # not known. That is a failed lookup of the release: deps.dev
             # answers for the exact version or nothing does, and no other
@@ -516,7 +531,7 @@ def resolve_python_license(
                 client=client,
                 fetcher=fetcher,
             )
-        if pep658_license:
+        if pep658_license and (not raw_license or _declares_license(pep658_license, [])):
             raw_license, classifiers = pep658_license, []
 
     # Older releases publish sparse per-version metadata (no license_expression,
@@ -524,13 +539,15 @@ def resolve_python_license(
     # the same package, so consult it as a last resort — only when neither the
     # release's JSON nor its sidecar declared anything. That endpoint describes
     # the latest release.
-    if not raw_license:
+    if not _declares_license(raw_license, classifiers):
         if project_data is None:
             project_data = fetcher(_project_url(name), client)
         if project_data is not None and project_data is not data:
             project_info = object_field(project_data, "info")
-            raw_license, classifiers = _extract_raw_license(project_info)
-            license_version = project_info.get("version")
+            borrowed, borrowed_classifiers = _extract_raw_license(project_info)
+            if not raw_license or _declares_license(borrowed, borrowed_classifiers):
+                raw_license, classifiers = borrowed, borrowed_classifiers
+                license_version = project_info.get("version")
             if not repository_url:
                 repository_url = _extract_repository_url(project_info)
             if not homepage_url:

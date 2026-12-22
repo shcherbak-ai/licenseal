@@ -393,7 +393,7 @@ def _mock_latest_release(version: str, license_expression: str = "MIT") -> None:
             200,
             json={
                 "info": {"version": version, "license_expression": license_expression},
-                "releases": {"1.0.0": [], version: []},
+                "releases": {"1.0.0": [{}], version: [{}]},
             },
         )
     )

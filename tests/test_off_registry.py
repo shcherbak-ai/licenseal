@@ -2066,7 +2066,7 @@ def _mock_pypi_release(name: str, version: str, license_id: str = "MIT") -> None
     """Answer PyPI's project and version endpoints for ``name`` at ``version``."""
     payload = {
         "info": {"license": license_id, "version": version, "classifiers": [], "requires_dist": []},
-        "releases": {version: []},
+        "releases": {version: [{}]},
     }
     for url in (
         f"https://pypi.org/pypi/{name}/json",
@@ -3109,7 +3109,7 @@ class TestPythonAlternateIndex:
                 200,
                 json={
                     "info": {"license": "BSD-3-Clause", "version": "2.1.0", "requires_dist": []},
-                    "releases": {"2.1.0": []},
+                    "releases": {"2.1.0": [{}]},
                 },
             )
         )
