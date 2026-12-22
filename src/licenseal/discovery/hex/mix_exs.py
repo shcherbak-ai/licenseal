@@ -28,6 +28,7 @@ options are read. A ``path:`` can be computed from the place of the file
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from licenseal.discovery._origin import (
@@ -294,6 +295,14 @@ def collect_dev_direct_names(deps: list[Dependency]) -> set[str]:
         else:
             prod_names.add(dep.identity)
     return dev_names - prod_names
+
+
+def own_dev_names(mix_exs: Path, scan_root: Path) -> set[str]:
+    """The dependencies that one ``mix.exs`` declares for ``:dev`` and ``:test`` only."""
+    text = decode_text(mix_exs) if os.path.lexists(mix_exs) else None
+    if text is None:
+        return set()
+    return collect_dev_direct_names(_parse_mix_exs_text(text, "", mix_exs.parent, scan_root).deps)
 
 
 def detect_project_license_mix_exs(mix_exs: Path) -> str:

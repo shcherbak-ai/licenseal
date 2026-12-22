@@ -8696,8 +8696,9 @@ class TestHexLockfileFirstPath:
         assert set(by_name) == {"phoenix", "plug", "dev_tool", "my_fork"}
         assert by_name["plug"].depth == 1
         assert by_name["plug"].direct_ancestors == ("phoenix",)
-        # What the fork requires is not in the lockfile, and can be any package of it.
-        assert by_name["dev_tool"].group == DependencyGroup.PROD
+        # What the fork requires is not in the lockfile. It is no package that
+        # the project has for its own development only.
+        assert by_name["dev_tool"].group == DependencyGroup.DEV
         # git-sourced direct dep: depth 0, with the repository and locked commit.
         assert by_name["my_fork"].depth == 0
         assert by_name["my_fork"].origin == "git+https://github.com/me/my_fork.git@sha"
@@ -10037,13 +10038,65 @@ class TestRequirementsThatAMixLockDoesNotList:
         ],
         ids=["git", "path", "skipped-directory", "stale-entry", "computed-path", "computed"],
     )
-    @pytest.mark.parametrize("manifest", ["mix.exs", "apps/web/mix.exs"])
-    def test_nothing_is_dev_while_production_needs_them(self, tmp_path, lib, locked, manifest):
+    @pytest.mark.parametrize(
+        ("manifest", "tool"),
+        [
+            # Mix refuses a dependency that requires ``tool`` for production
+            # beside a declaration that restricts it, in the project of the lockfile.
+            ("mix.exs", "dev"),
+            # What one application of an umbrella restricts, another need not.
+            ("apps/web/mix.exs", "prod"),
+        ],
+    )
+    def test_only_a_declared_one_is_dev_while_production_needs_them(
+        self, tmp_path, lib, locked, manifest, tool
+    ):
         project = tmp_path / "project"
         _write(project / "vendor/lib/mix.exs", self._mix_exs(""))
         _write(project / manifest, self._mix_exs(f'{lib}, {{:tool, "~> 1.0", only: :test}}'))
         _write(project / "mix.lock", self._LOCK.format(locked))
-        assert self._groups(project) == {"leaf": "prod", "tool": "prod"}
+        assert self._groups(project) == {"leaf": "prod", "tool": tool}
+
+    _LIB = '{:lib, git: "https://git.example.org/team/lib.git"}'
+
+    @pytest.mark.parametrize(
+        ("entries", "tool"),
+        [
+            ('{:tool, "~> 1.0", only: [:dev, :test]}', "dev"),
+            ('{:tool, git: "https://git.example.org/team/tool.git", only: :dev}', "dev"),
+            ('{:tool, "~> 1.0", only: [:dev, :prod]}', "prod"),
+            ('{:tool, "~> 1.0", only: environments()}', "prod"),
+            # Production is known to need it.
+            ('{:tool, "~> 1.0", only: :test}, {:core, "~> 1.0"}', "prod"),
+        ],
+        ids=["registry", "git", "production", "computed", "required"],
+    )
+    def test_dev_dependency_beside_a_production_git_dependency(self, tmp_path, entries, tool):
+        lock = self._LOCK.format(self._GIT)
+        if "git:" in entries:
+            start = lock.index('"tool"')
+            lock = (
+                lock[:start] + '"tool": {:git, "https://git.example.org/team/tool.git", "a"},\n}\n'
+            )
+        if ":core" in entries:
+            requires = '[{:tool, "~> 1.0", [hex: :tool]}]'
+            lock = lock.replace(
+                "%{\n",
+                f'%{{\n  "core": {{:hex, :core, "1.0.0", "h", [:mix], {requires}, "hexpm"}},\n',
+            )
+        _write(tmp_path / "mix.exs", self._mix_exs(f"{self._LIB}, {entries}"))
+        _write(tmp_path / "mix.lock", lock)
+        groups = self._groups(tmp_path)
+        assert (groups["tool"], groups["leaf"]) == (tool, "prod")
+
+    def test_dev_dependency_that_another_project_ships(self, tmp_path):
+        _write(
+            tmp_path / "mix.exs",
+            self._mix_exs(f'{self._LIB}, {{:tool, "~> 1.0", only: :test}}'),
+        )
+        _write(tmp_path / "apps/web/mix.exs", self._mix_exs('{:tool, "~> 1.0"}'))
+        _write(tmp_path / "mix.lock", self._LOCK.format(self._GIT))
+        assert self._groups(tmp_path) == {"leaf": "prod", "tool": "prod"}
 
     @pytest.mark.parametrize(
         ("lib", "locked"),

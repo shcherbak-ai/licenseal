@@ -953,15 +953,14 @@ def resolve_transitive(
             # requires. While a mix.exs beside or below it can hide one, what
             # only a dev dependency is known to need can be that one: nothing
             # in the lockfile is DEV.
-            hides_a_root = on_a_path or any(
-                mix_lock.parent in mix_exs.parents for mix_exs in partly_read
-            )
+            hides_a_root = any(mix_lock.parent in mix_exs.parents for mix_exs in partly_read)
             hex_rows.append(
                 parse_mix_lock(
                     mix_lock,
                     direct_names=direct_hex_names,
                     dev_direct_names=set() if hides_a_root else dev_direct_hex_names,
                     unlocated=unlocated,
+                    on_a_path=on_a_path,
                     include_dev=include_dev,
                     scan_root=project_path,
                 )

@@ -28,8 +28,10 @@ otherwise — an orphan — PROD by conservative default, with what it requires)
 
 Mix locks what a git dependency requires without saying that it does: only a
 ``:hex`` tuple has a list of requirements. While production needs a package
-whose requirements are not listed, any other can be one of them, and every
-package is PROD.
+whose requirements are not listed, any other can be one of them and is PROD,
+but for what the ``mix.exs`` beside the lockfile declares for ``:dev`` and
+``:test`` only. Mix locks nothing while another dependency requires one of
+those without the restriction.
 
 A name that the map holds twice, as an unfinished merge leaves it, has a row for
 each version and source.
@@ -54,6 +56,7 @@ from licenseal.discovery.hex._elixir import read_elixir
 
 # An atom, a string, and a tuple have the same tokens in the two languages.
 from licenseal.discovery.hex._erlang import read_atom, read_text, tuple_parts
+from licenseal.discovery.hex.mix_exs import own_dev_names
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Key of a package name in the name sets and graphs below (see
@@ -173,6 +176,7 @@ def parse_mix_lock(
     direct_names: set[str],
     dev_direct_names: set[str],
     unlocated: Set[str] = frozenset(),
+    on_a_path: bool = False,
     include_dev: bool,
     scan_root: Path | None = None,
 ) -> list[Dependency]:
@@ -184,7 +188,8 @@ def parse_mix_lock(
     reverse-BFS that attributes group + direct ancestors per package. With
     ``include_dev=False`` the DEV-attributed entries are filtered out.
     ``unlocated`` names the production dependencies whose source could not be
-    read. One without an entry is on a path, for which Mix writes none.
+    read. One without an entry is on a path, for which Mix writes none;
+    ``on_a_path`` says that production has one that is.
 
     ``scan_root`` is the scanned directory, the lockfile's own directory when
     omitted. A ``:path`` entry that the scan reads gets no row.
@@ -231,8 +236,9 @@ def parse_mix_lock(
     production = production_nodes(
         edges, name_case, direct_names - dev_direct_names, dev_direct_names
     )
-    if not (production.isdisjoint(unlisted) and unlocated <= name_case.keys()):
-        production = set(name_case)
+    if on_a_path or production & unlisted or unlocated - name_case.keys():
+        dev_names = dev_direct_names & own_dev_names(path.with_name("mix.exs"), scan_root)
+        production |= name_case.keys() - dev_names
 
     # Every root with a row in the report: without the dev dependencies, none
     # that only they need.
