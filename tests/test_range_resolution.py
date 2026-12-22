@@ -94,7 +94,7 @@ class TestPoetry:
             f"{self._PROJECT}/json",
             {
                 "info": {"version": "2.0.0", "license": "Apache-2.0"},
-                "releases": {version: [] for version in [*self._LICENSES, "2.1.0rc1"]},
+                "releases": {version: [{}] for version in [*self._LICENSES, "2.1.0rc1"]},
             },
         )
 
