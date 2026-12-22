@@ -120,6 +120,9 @@ from licenseal.resolvers.cran import CranIndex, fetch_cran_index, index_edge_nam
 from licenseal.resolvers.cran import (
     _extract_pinned_version as _extract_r_pinned_version,  # noqa: PLC2701
 )
+from licenseal.resolvers.cran import (
+    _same_version as _same_r_version,  # noqa: PLC2701
+)
 from licenseal.resolvers.crates_io import (
     _extract_pinned_version as _extract_rust_pinned_version,  # noqa: PLC2701
 )
@@ -2426,11 +2429,13 @@ def _walk_one_in_cran_index(dep: Dependency, max_depth: int, index: CranIndex) -
 
     A package that CRAN does not list is incomplete, with or without a
     version: the project installs it from somewhere, and what it requires is
-    not known.
+    not known. So is a pin to another version than the current one, whose
+    requirements stand in for its own.
     """
     record = index.get(dep.identity)
     current = record.get("Version", "").strip() if record else ""
-    version = _extract_r_pinned_version(dep.version_constraint) or current
+    pinned = _extract_r_pinned_version(dep.version_constraint)
+    version = pinned or current
     if dep.depth >= max_depth:
         return (dep, version, [], True)
     if record is None:
@@ -2439,7 +2444,7 @@ def _walk_one_in_cran_index(dep: Dependency, max_depth: int, index: CranIndex) -
         Dependency(name, "", Ecosystem.R, dep.group, dep.depth + 1)
         for name in index_edge_names(record)
     ]
-    return (dep, version, children, True)
+    return (dep, version, children, pinned is None or _same_r_version(pinned, current))
 
 
 def _resolve_version(

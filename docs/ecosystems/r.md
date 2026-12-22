@@ -33,7 +33,7 @@ A dependency on a package whose `DESCRIPTION` is in the project is the project's
 
 ## Not evaluated
 
-The license of a version other than the current one. The CRAN index lists the current version of each package only, so a package pinned to another version is reported at the pinned version with the license of the current one, marked as an [estimate](../concepts/version-resolution.md#estimates).
+The license of a version other than the current one. The CRAN index lists the current version of each package only, so a package pinned to another version is reported at the pinned version with the license of the current one, marked as an [estimate](../concepts/version-resolution.md#estimates). A [registry walk](../concepts/dependency-resolution.md) reports what the current version requires in place of its own list, and records the package as an analysis gap.
 
 ## See also
 

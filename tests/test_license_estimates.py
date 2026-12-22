@@ -163,7 +163,19 @@ def _rows(data: dict) -> list[tuple[str, str, str, list[str], str]]:
 
 class TestDescriptionPin:
     """A ``DESCRIPTION`` requirement written ``(== x)`` is a pin, with or without
-    the transitive stage: the row is at ``x``, like a row a ``renv.lock`` pins."""
+    the transitive stage: the row is at ``x``, like a row a ``renv.lock`` pins.
+    The index has what the current version requires, which the walk reports and
+    does not take for the whole list of another one."""
+
+    @staticmethod
+    def _unread(data: dict) -> list[tuple[str, str]]:
+        """``(manifest, package)`` of each package whose dependency list is a gap."""
+        reason = "could not be read from the registry"
+        return [
+            (d["path"], d["reason"].partition(" could not")[0].removeprefix("the dependencies of "))
+            for d in data["diagnostics"]
+            if d["severity"] == "gap" and reason in d["reason"]
+        ]
 
     _SCANS = pytest.mark.parametrize(
         "flags", [(), ("--no-transitive",)], ids=["default", "no-transitive"]
@@ -178,7 +190,8 @@ class TestDescriptionPin:
         )
         _mock_cran_index(("pinned", "2.0.0", "License: MIT"), ("ranged", "2.3.0", "License: MIT"))
         result, data = _check_json(tmp_path, "--no-require-lockfile", *flags)
-        assert result.exit_code == 0
+        assert self._unread(data) == ([] if flags else [("DESCRIPTION", "pinned 1.8.0")])
+        assert result.exit_code == (0 if flags else 1)
         # The pinned version is the manifest's, so only its license is an
         # estimate. The range is resolved by the scan, to the indexed version.
         assert _rows(data) == [
@@ -196,6 +209,7 @@ class TestDescriptionPin:
         _mock_cran_index(("dashed", "2.23-26", "License: MIT"))
         result, data = _check_json(tmp_path, "--no-require-lockfile", *flags)
         assert result.exit_code == 0
+        assert self._unread(data) == []
         assert _rows(data) == [("dashed", pin, "MIT", [], "DESCRIPTION")]
 
     @respx.mock
@@ -207,7 +221,8 @@ class TestDescriptionPin:
             ("pinned", "2.0.0", "License: MIT\nImports: leaf"), ("leaf", "0.4-2", "License: MIT")
         )
         result, data = _check_json(tmp_path, "--no-require-lockfile")
-        assert result.exit_code == 0
+        assert result.exit_code == 1
+        assert self._unread(data) == [("DESCRIPTION", "pinned 1.8.0")]
         assert _rows(data) == [
             ("leaf", "0.4-2", "MIT", ["version"], ""),
             ("pinned", "1.8.0", "MIT", ["license"], "DESCRIPTION"),
@@ -232,7 +247,9 @@ class TestDescriptionPin:
             )
         _mock_cran_index(("shared", "2.0.0", "License: MIT"))
         result, data = _check_json(tmp_path, "--no-require-lockfile", *flags)
-        assert result.exit_code == 0
+        unread = [("a/DESCRIPTION", "shared 1.0.0"), ("c/DESCRIPTION", "shared 1.5.0")]
+        assert self._unread(data) == ([] if flags else unread)
+        assert result.exit_code == (0 if flags else 1)
         assert _rows(data) == [
             ("shared", "1.0.0", "MIT", ["license"], "a/DESCRIPTION"),
             ("shared", "1.5.0", "MIT", ["license"], "c/DESCRIPTION"),
@@ -246,7 +263,8 @@ class TestDescriptionPin:
             project / "DESCRIPTION", "Package: myproj\nLicense: MIT\nImports: jsonlite (== 1.7.0)\n"
         )
         result, data = _check_json(project, "--no-require-lockfile")
-        assert result.exit_code == 0
+        assert result.exit_code == 1
+        assert self._unread(data) == [("DESCRIPTION", "jsonlite 1.7.0")]
         # The manifest has moved away from its lockfile: the pin is the
         # direct dependency, and the locked version is still in the lockfile.
         assert _rows(data) == [
