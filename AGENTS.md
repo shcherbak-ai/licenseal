@@ -104,6 +104,7 @@ The ecosystem pages (`docs/ecosystems/<ecosystem>.md`) are the specification for
 - `LicenseInfo.license_id` is the detected license and `reviewed_license_id` a reviewed override. The `effective_license_id` property returns the override when set, otherwise the detected one. Compatibility analysis and reports use the effective license, and reports show both.
 - When a source lists several licenses without defining the list (a RubyGems / Hex `licenses` array, several PyPI license classifiers, a comma- or slash-separated list in one license string), the resolver also sets `all_apply_license_id` (`analysis.spdx.read_license_array` for an array, `all_apply_reading` for a list inside one string). `compatibility._check_compat` judges both readings and reports UNKNOWN when the verdicts differ.
 - A source that defines its separator says so in the call (a Cargo license passes `slash_is_choice=True`).
+- A declared value that states a license licenseal does not know is never replaced by a second source (a classifier, a license URL, a scan): a resolver asks `analysis.spdx.declares_unlisted_license` before it reads one.
 
 **Rows.**
 

@@ -12,6 +12,7 @@ from packaging.version import Version
 from licenseal.analysis.spdx import (
     all_apply_reading,
     declares_proprietary,
+    declares_unlisted_license,
     is_license_file_pointer,
     normalize_license,
     read_license_array,
@@ -184,9 +185,12 @@ def _extract_homepage_url(info: dict) -> str:
 def _extract_raw_license(info: dict) -> tuple[str, list[str]]:
     """Pull a license string out of a PyPI info dict, preferring PEP 639.
 
-    Falls back to classifiers whenever the chosen field doesn't normalize to
-    a known SPDX identifier — covers vague markers like ``Dual License`` that
-    publish meaningful info only in the trove classifiers.
+    Falls back to classifiers when neither license field declares anything:
+    covers vague markers like ``Dual License`` that publish meaningful info
+    only in the trove classifiers. A value that does declare a license, in
+    words no license is known by (``MIT (non-commercial use only)``), is
+    returned as it is and stays UNKNOWN: a classifier names the license
+    without the condition.
 
     Returns ``(raw, classifiers)``. ``classifiers`` is empty unless the
     license comes from the trove classifiers; it then holds every license
@@ -207,7 +211,7 @@ def _extract_raw_license(info: dict) -> tuple[str, list[str]]:
     raw = info.get("license_expression")
     if not isinstance(raw, str):
         raw = ""
-    if raw and normalize_license(raw) != "UNKNOWN":
+    if normalize_license(raw) != "UNKNOWN" or declares_unlisted_license(raw):
         return raw, []
 
     legacy = info.get("license")
@@ -221,10 +225,9 @@ def _extract_raw_license(info: dict) -> tuple[str, list[str]]:
     # that declares the license proprietary is a declaration, not a pointer,
     # and no classifier replaces it.
     if (
-        legacy
-        and not _is_junk_license(legacy)
-        and normalize_license(legacy) != "UNKNOWN"
+        not _is_junk_license(legacy)
         and not is_license_file_pointer(legacy)
+        and (normalize_license(legacy) != "UNKNOWN" or declares_unlisted_license(legacy))
     ):
         return legacy, []
 
@@ -513,14 +516,14 @@ def resolve_python_license(
     # HTTPS mechanism for reading the wheel's canonical ``METADATA`` directly
     # — fetch and parse it only when the JSON-side fields yielded nothing
     # usable. An ``UNKNOWN`` reading covers the "no field at all" case and
-    # the "field present but unparseable" one, so a maintainer publishing
-    # PEP 639 metadata isn't overruled by a stale-classifier holdover.
+    # the "field present but unparseable" one: the sidecar is the same
+    # metadata document, and may hold the expression the JSON left out.
     #
     # The sidecar is this release's own metadata, so it is read before the
     # project-level endpoint below, which describes the latest release.
     if _license_readings(raw_license, classifiers)[0] == "UNKNOWN":
         pep658_license = _license_from_pep658(data, client, pep658_fetcher, not_found)
-        if pep658_license is None:
+        if pep658_license is None and not declares_unlisted_license(raw_license):
             # The sidecar could not be read, so what this release declares is
             # not known. That is a failed lookup of the release: deps.dev
             # answers for the exact version or nothing does, and no other

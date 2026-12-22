@@ -986,10 +986,9 @@ class TestResolveMavenCentralLicense:
         assert info.license_id == "Proprietary"
 
     @respx.mock
-    def test_pom_url_recovers_when_name_is_unknown(self):
-        # Similar but with ``<name>blah blah blah</name>`` that normalizes
-        # to UNKNOWN, plus a canonical URL. URL fallback fires for the
-        # all-UNKNOWN-name case too.
+    def test_pom_url_recovers_when_name_is_a_placeholder(self):
+        # Similar but with a ``<name>`` that says nothing, plus a canonical
+        # URL. URL fallback fires for the all-UNKNOWN-name case too.
         pom = """<?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0">
     <groupId>com.example</groupId>
@@ -997,7 +996,7 @@ class TestResolveMavenCentralLicense:
     <version>1.0</version>
     <licenses>
         <license>
-            <name>blah blah blah</name>
+            <name>N/A</name>
             <url>https://opensource.org/licenses/MIT</url>
         </license>
     </licenses>
@@ -1026,7 +1025,7 @@ class TestResolveMavenCentralLicense:
     def test_pom_url_naming_a_canonical_host_elsewhere_does_not_resolve(self, url):
         # The ``<url>`` only mentions a canonical license host — in a
         # lookalike domain, the user-info, or another site's path. It must
-        # not stand in for the unrecognized ``<name>``.
+        # not stand in for the ``<name>`` that says nothing.
         pom = f"""<?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0">
     <groupId>com.example</groupId>
@@ -1034,7 +1033,7 @@ class TestResolveMavenCentralLicense:
     <version>1.0</version>
     <licenses>
         <license>
-            <name>blah blah blah</name>
+            <name>N/A</name>
             <url>{url}</url>
         </license>
     </licenses>
@@ -1082,7 +1081,7 @@ class TestResolveMavenCentralLicense:
     @respx.mock
     def test_pom_with_proprietary_license_falls_back_to_deps_dev(self):
         # Pre-2010 Maven artifacts often declare placeholder license
-        # names ("non-standard", "see LICENSE", "Custom Vendor Terms")
+        # names ("non-standard", "see LICENSE", "custom")
         # that normalize_license routes to Proprietary. Maven Central
         # is OSS-by-convention, so Proprietary there is highly suspicious
         # — overwhelmingly a POM-data issue, not a real commercial dep.
@@ -1122,17 +1121,15 @@ class TestResolveMavenCentralLicense:
 
     @respx.mock
     def test_proprietary_kept_when_deps_dev_also_says_proprietary(self):
-        # Defensive: if the POM says Proprietary AND deps.dev also can't
-        # surface a real SPDX, keep the POM's Proprietary classification
-        # — better than silently downgrading a legitimately commercial
-        # dep to UNKNOWN.
+        # Defensive: if the POM's placeholder reads as Proprietary AND
+        # deps.dev also can't surface a real SPDX, keep the POM's reading.
         pom = """<?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0">
     <groupId>com.example</groupId>
     <artifactId>vendor-lib</artifactId>
     <version>1.0</version>
     <licenses>
-        <license><name>Acme Inc. Proprietary License</name></license>
+        <license><name>non-standard</name></license>
     </licenses>
 </project>
 """
@@ -1149,7 +1146,7 @@ class TestResolveMavenCentralLicense:
         # Proprietary preserved; deps.dev couldn't help.
         assert info.license_id == "Proprietary"
         # license_raw preserved from POM.
-        assert info.license_raw == "Acme Inc. Proprietary License"
+        assert info.license_raw == "non-standard"
 
     @respx.mock
     def test_proprietary_kept_when_deps_dev_returns_unknown(self):
@@ -1189,19 +1186,16 @@ class TestResolveMavenCentralLicense:
 
     @respx.mock
     def test_pom_with_only_unknown_licenses_falls_back_to_deps_dev(self):
-        # POM declares <licenses> but every name is garbage that
-        # normalize_license routes to UNKNOWN. Without the all-UNKNOWN
-        # guard we'd emit ``UNKNOWN`` and skip deps.dev — losing a real
-        # fallback path. With the guard, deps.dev gets a chance.
-        # All-lowercase no-hyphen no-digit license name fails every
-        # alias-map and SPDX-shape check → normalizes to UNKNOWN.
+        # POM declares <licenses> but every name is a placeholder. Without
+        # the all-UNKNOWN guard we'd emit ``UNKNOWN`` and skip deps.dev —
+        # losing a real fallback path. With the guard, deps.dev gets a chance.
         pom = """<?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0">
     <groupId>com.example</groupId>
     <artifactId>simple</artifactId>
     <version>1.0.0</version>
     <licenses>
-        <license><name>blah blah blah</name></license>
+        <license><name>N/A</name></license>
     </licenses>
 </project>
 """
@@ -1221,8 +1215,7 @@ class TestResolveMavenCentralLicense:
         )
         with httpx.Client() as client:
             info = resolve_maven_central_license(_java_dep(), client)
-        # deps.dev's scanner recovered the real license that the POM
-        # author mis-declared. The all-UNKNOWN guard let the fallback fire.
+        # deps.dev's scanner recovered the license the POM does not name.
         assert info.license_id == "Apache-2.0"
         assert info.from_registry is True
 

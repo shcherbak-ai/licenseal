@@ -724,6 +724,14 @@ _PROPRIETARY_DECLARATIONS = [
     ("Commercial", "Commercial"),
 ]
 
+# Values that state a license in words licenseal has no license for.
+_UNREADABLE_DECLARATIONS = [
+    "Apache 2.0 with Commons Clause",
+    "MIT (non-commercial use only)",
+    "Free for non-commercial use",
+    "Project terms",
+]
+
 
 class TestDeclaredProprietaryLicense:
     """A license field that says the package is proprietary, commercial,
@@ -860,9 +868,9 @@ class TestDeclaredProprietaryLicense:
         [
             # A placeholder and a pointer to a bundled file declare nothing.
             "non-standard",
+            "N/A",
             "see LICENSE.txt",
-            # Neither does a name that is not recognised at all.
-            "Project terms",
+            # Neither does a license text.
             _LICENSE_TEXT,
         ],
     )
@@ -873,6 +881,83 @@ class TestDeclaredProprietaryLicense:
         exit_code, dep = _check(tmp_path)
         assert exit_code == 0
         assert (dep["license"], dep["verdict"]) == ("Apache-2.0", "compatible")
+
+    @pytest.mark.parametrize("declared", _UNREADABLE_DECLARATIONS)
+    @respx.mock
+    def test_pypi_value_that_names_no_known_license_is_not_overruled(self, tmp_path, declared):
+        # The classifier names the license without the condition the
+        # declared value puts on it.
+        _pypi_project(tmp_path)
+        _mock_pypi({"license": declared, "classifiers": [_MIT_CLASSIFIER]})
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["license_raw"]) == ("UNKNOWN", declared)
+        assert dep["verdict"] == "unknown"
+
+    @respx.mock
+    def test_pypi_license_expression_that_cannot_be_read_is_not_overruled(self, tmp_path):
+        _pypi_project(tmp_path)
+        _mock_pypi(
+            {
+                "license_expression": "MIT AND house terms",
+                "license": "MIT",
+                "classifiers": [_MIT_CLASSIFIER],
+            }
+        )
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["license_raw"]) == ("UNKNOWN", "MIT AND house terms")
+
+    @respx.mock
+    def test_pypi_value_is_not_overruled_when_the_wheel_metadata_cannot_be_read(self, tmp_path):
+        # No other release and no deps.dev scan answers for the value: neither
+        # is mocked beyond the batch, which has no license for the release.
+        _pypi_project(tmp_path)
+        wheel = "https://files.pythonhosted.org/packages/aa/bb/dep-1.0.0-py3-none-any.whl"
+        respx.get("https://pypi.org/pypi/dep/json").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "info": {
+                        "version": "1.0.0",
+                        "license": "MIT (non-commercial use only)",
+                        "requires_dist": [],
+                    },
+                    "urls": [{"packagetype": "bdist_wheel", "url": wheel}],
+                },
+            )
+        )
+        respx.get(wheel + ".metadata").mock(return_value=httpx.Response(403))
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["license_raw"]) == ("UNKNOWN", "MIT (non-commercial use only)")
+
+    @pytest.mark.parametrize("url", [_APACHE_URL, ""])
+    @pytest.mark.parametrize("declared", _UNREADABLE_DECLARATIONS)
+    @respx.mock
+    def test_pom_name_that_names_no_known_license_is_not_overruled(self, tmp_path, declared, url):
+        # Neither by the entry's URL nor by a scan of the license file.
+        _maven_project(tmp_path, "MIT")
+        _mock_maven_pom(declared, url=url)
+        deps_dev = respx.get(
+            "https://api.deps.dev/v3/systems/MAVEN/packages/com.example%3Adep/versions/1.0.0"
+        ).mock(return_value=httpx.Response(200, json={"licenses": ["Apache-2.0"]}))
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["license_raw"]) == ("UNKNOWN", declared)
+        assert dep["verdict"] == "unknown"
+        assert not deps_dev.called
+
+    @respx.mock
+    def test_pom_that_declares_itself_proprietary_is_not_overruled_by_a_scan(self, tmp_path):
+        _maven_project(tmp_path, "MIT")
+        _mock_maven_pom("Commercial License", url="")
+        respx.get(
+            "https://api.deps.dev/v3/systems/MAVEN/packages/com.example%3Adep/versions/1.0.0"
+        ).mock(return_value=httpx.Response(200, json={"licenses": ["Apache-2.0"]}))
+        exit_code, dep = _check(tmp_path)
+        assert exit_code == 1
+        assert (dep["license"], dep["license_raw"]) == ("Proprietary", "Commercial License")
 
     @respx.mock
     def test_nuget_license_is_not_replaced_by_its_license_url(self, tmp_path):

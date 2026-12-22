@@ -25,6 +25,7 @@ from licenseal.analysis.spdx import (
     canonical_license_id,
     collapse_bundled_license_pairs,
     declares_proprietary,
+    declares_unlisted_license,
     is_license_file_pointer,
     is_listed_license,
     license_list_items,
@@ -2210,6 +2211,62 @@ class TestProprietaryDeclaration:
     def test_no_license_identifier_reads_as_a_declaration(self):
         for license_id in KNOWN_SPDX_IDS:
             assert declares_proprietary(license_id) is False, license_id
+
+
+class TestUnlistedDeclaration:
+    """A short declared value that states a license none is known by is the
+    publisher's word on it. A placeholder is not."""
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "Apache 2.0 with Commons Clause",
+            "  MIT (non-commercial use only)  ",
+            "Free for non-commercial use",
+            "GPL-3.0-only, house terms",
+            "MIT AND GPL-3.0-only AND",
+            "MIT OR house terms",
+            "house terms",
+            "Commercial License",
+            "Acme EULA",
+            "LicenseRef-Acme",
+        ],
+    )
+    def test_value_states_a_license(self, raw):
+        assert declares_unlisted_license(raw) is True
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "",
+            "  ",
+            "-",
+            "--",
+            "?",
+            "UNKNOWN",
+            "N/A",
+            "None",
+            "Not specified",
+            "TBD",
+            "Dual License",
+            "Custom",
+            "non-standard",
+            "LICENSE",
+            "SEE LICENSE IN terms.txt",
+            "See license file",
+            "https://example.com/terms",
+            # License text.
+            "Commercial use is permitted.\nSee the terms below.",
+            "House terms " + "x" * _MAX_DECLARATION_LENGTH,
+        ],
+    )
+    def test_value_states_nothing(self, raw):
+        assert declares_unlisted_license(raw) is False
+        assert normalize_license(raw) in ("UNKNOWN", "Proprietary")
+
+    @pytest.mark.parametrize("raw", ["MIT", "MIT OR Proprietary", "SomeVendor-1.0"])
+    def test_value_with_a_reading_of_its_own_is_not_unlisted(self, raw):
+        assert declares_unlisted_license(raw) is False
 
 
 class TestReadLicenseArray:

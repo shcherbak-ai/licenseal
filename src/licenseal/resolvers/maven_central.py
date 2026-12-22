@@ -46,7 +46,7 @@ import httpx
 from licenseal.analysis.spdx import (
     all_apply_reading,
     and_join_licenses,
-    declares_proprietary,
+    declares_unlisted_license,
     normalize_license,
     spdx_from_license_url,
 )
@@ -510,20 +510,21 @@ def resolve_maven_central_license(
         # branch wouldn't fire (it short-circuits when the literal
         # uppercase ``" AND "`` is already present).
         #
-        # Per-entry URL fallback: when ``<name>`` normalizes to UNKNOWN
-        # or Proprietary, we consult the same entry's ``<url>``. Real
-        # publishers (Apache, Eclipse, GNU, Mozilla, OSI) point ``<url>``
-        # at the canonical license-text page on their own website; the
-        # URL is structurally a license identifier and a stronger signal
-        # than the free-form name. This is genuinely additional data
-        # licenseal's direct POM fetch makes available — ``deps.dev``'s
-        # API surfaces only the name.
+        # Per-entry URL fallback: when ``<name>`` declares nothing, we
+        # consult the same entry's ``<url>``. Real publishers (Apache,
+        # Eclipse, GNU, Mozilla, OSI) point ``<url>`` at the canonical
+        # license-text page on their own website; the URL is structurally a
+        # license identifier. This is genuinely additional data licenseal's
+        # direct POM fetch makes available — ``deps.dev``'s API surfaces only
+        # the name.
         #
-        # A name that declares the license proprietary in so many words
-        # (``Proprietary``, ``Commercial License``) is the declaration, and
-        # the URL does not replace it. A placeholder (``non-standard``) or a
-        # pointer to a bundled file reads as Proprietary too, declares
-        # nothing, and is still answered by the URL.
+        # A name that declares a license licenseal does not know
+        # (``Commercial License``, ``Apache 2.0 with Commons Clause``) is the
+        # declaration. Neither the URL nor deps.dev replaces it: the page or
+        # file they read may be that of the very license the name restricts.
+        # A missing name, a placeholder (``non-standard``), a pointer to a
+        # bundled file and a whole license text declare nothing, and are
+        # still answered by the URL.
         #
         # A ``<name>`` that is a comma- or slash-separated list does not
         # say whether its entries are alternatives. ``normalized_parts``
@@ -532,34 +533,30 @@ def resolve_maven_central_license(
         # list.
         normalized_parts: list[str] = []
         all_apply_parts: list[str] = []
+        declared = False
         for name, url in licenses:
-            primary = normalize_license(name) if name else "UNKNOWN"
+            primary = normalize_license(name)
             all_apply = all_apply_reading(name) or primary
-            undeclared = primary == "UNKNOWN" or (
-                primary == "Proprietary" and not declares_proprietary(name)
-            )
-            if undeclared and url:
+            unlisted = declares_unlisted_license(name)
+            declared = declared or unlisted
+            if primary in ("UNKNOWN", "Proprietary") and not unlisted and url:
                 from_url = spdx_from_license_url(url)
                 if from_url:
                     primary = all_apply = normalize_license(from_url)
             normalized_parts.append(primary)
             all_apply_parts.append(all_apply)
         raw = _license_string_from_pom(licenses)
-        if all(part == "UNKNOWN" for part in normalized_parts):
-            # Every license entry (name + url) was unparseable; deps.dev's
+        if not declared and all(part == "UNKNOWN" for part in normalized_parts):
+            # No license entry (name + url) declares anything; deps.dev's
             # licensecheck-over-LICENSE-file path may still recover one.
             return _resolve_via_deps_dev(dep, group_id, artifact_id, pinned, client, json_fetcher)
-        if all(part == "Proprietary" for part in normalized_parts):
-            # Maven Central is OSS-by-convention; a "Proprietary"
-            # classification there is highly suspicious — overwhelmingly
-            # the cause is a placeholder string in the POM ("non-standard",
-            # "see LICENSE", custom internal text) rather than a real
-            # commercial license. Probe deps.dev's licensecheck path,
-            # which reads the actual ``LICENSE`` file at the artifact's
-            # tagged commit. Keep the deps.dev answer only when it
-            # surfaces a real SPDX ID; otherwise the original POM-derived
-            # ``Proprietary`` stands so we don't downgrade a legitimately
-            # commercial dep to UNKNOWN.
+        if not declared and all(part == "Proprietary" for part in normalized_parts):
+            # The cause is a placeholder string in the POM ("non-standard",
+            # "see LICENSE"), not a commercial license. Probe deps.dev's
+            # licensecheck path, which reads the actual ``LICENSE`` file at
+            # the artifact's tagged commit. Keep the deps.dev answer only
+            # when it surfaces a real SPDX ID; otherwise the original
+            # POM-derived ``Proprietary`` stands.
             fallback = _resolve_via_deps_dev(
                 dep, group_id, artifact_id, pinned, client, json_fetcher
             )

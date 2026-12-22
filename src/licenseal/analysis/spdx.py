@@ -260,6 +260,7 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "apache license, version 2.0": "Apache-2.0",
     "apache license version 2.0": "Apache-2.0",
     "apache 2.0 license": "Apache-2.0",
+    "apache-2.0 license": "Apache-2.0",
     "apache 2.0 software license": "Apache-2.0",
     "apache software license": "Apache-2.0",
     "apache software license 2.0": "Apache-2.0",
@@ -670,11 +671,31 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "elastic license 2.0": "Elastic-2.0",
     "elv2": "Elastic-2.0",
     "business source license 1.1": "BUSL-1.1",
-    # Unhelpful markers that should fall through to classifiers
-    "dual license": "UNKNOWN",
-    # Unknown markers
-    "unknown": "UNKNOWN",
+    # Placeholders (`_PLACEHOLDERS`)
     "": "UNKNOWN",
+    "dual license": "UNKNOWN",
+    "dual licensed": "UNKNOWN",
+    "dual-license": "UNKNOWN",
+    "dual-licensed": "UNKNOWN",
+    "free software": "UNKNOWN",
+    "license file": "UNKNOWN",
+    "multiple licenses": "UNKNOWN",
+    "n.a.": "UNKNOWN",
+    "n/a": "UNKNOWN",
+    "none": "UNKNOWN",
+    "not applicable": "UNKNOWN",
+    "not specified": "UNKNOWN",
+    "null": "UNKNOWN",
+    "open source": "UNKNOWN",
+    "osi approved": "UNKNOWN",
+    "other": "UNKNOWN",
+    "see license file": "UNKNOWN",
+    "see the license file": "UNKNOWN",
+    "tbd": "UNKNOWN",
+    "todo": "UNKNOWN",
+    "undefined": "UNKNOWN",
+    "unknown": "UNKNOWN",
+    "unspecified": "UNKNOWN",
     # Bare "License" / "LICENSE" — publisher gestured at the bundled license
     # file rather than declaring an SPDX identifier. Treated the same as
     # ``LICENSE.txt`` / ``SEE LICENSE IN ...``: route to Proprietary for
@@ -684,6 +705,13 @@ _NORMALIZATION_MAP: dict[str, str] = {
     "licence": "Proprietary",
     "license :: osi approved": "UNKNOWN",
 }
+
+# Values that say nothing about the license, neither a name nor a condition,
+# so a second source answers in their place (`declares_unlisted_license`).
+_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"custom", "non-standard"}
+    | {name for name, license_id in _NORMALIZATION_MAP.items() if license_id == "UNKNOWN"}
+)
 
 # PyPI trove classifier to SPDX mapping
 _CLASSIFIER_MAP: dict[str, str] = {
@@ -1453,6 +1481,33 @@ def declares_proprietary(raw: str) -> bool:
     )
 
 
+def declares_unlisted_license(raw: str) -> bool:
+    """True when ``raw`` declares a license that is none licenseal knows.
+
+    ``Apache 2.0 with Commons Clause``, ``MIT (non-commercial use only)``,
+    ``GPL-3.0-only, house terms``, ``Commercial License``. The publisher said
+    something about the license: a resolver with a second source beside the
+    field (a classifier, a license URL, a license scan) must keep the
+    ``UNKNOWN`` or ``Proprietary`` that :func:`normalize_license` reads, since
+    that source may name the very license the value restricts.
+
+    A placeholder (empty, ``UNKNOWN``, ``N/A``, ``non-standard``, a dash), a
+    URL and a pointer to a bundled file declare nothing. Neither does
+    anything longer than a declared value or spread over several lines, which
+    is license text.
+    """
+    stripped = raw.strip()
+    return (
+        len(stripped) <= _MAX_DECLARATION_LENGTH
+        and len(stripped.splitlines()) == 1
+        and any(char.isalnum() for char in stripped)
+        and stripped.lower() not in _PLACEHOLDERS
+        and not _looks_like_url(stripped)
+        and not is_license_file_pointer(stripped)
+        and normalize_license(stripped) in ("UNKNOWN", "Proprietary")
+    )
+
+
 def _normalize_part(raw: str) -> str:
     """Normalize one part of a string that was split on a separator or connector.
 
@@ -1911,10 +1966,11 @@ def _is_license_token(token: str) -> bool:
     """True when one token of an expression can stand for a license.
 
     Either it is shaped like an ID, with an uppercase letter, a digit, or a
-    hyphen in it, or it is a license name in lowercase (``mit``, ``gpl``).
-    Any other lowercase word is prose. The SPDX ``+`` suffix is set aside.
+    hyphen beside a letter in it, or it is a license name in lowercase
+    (``mit``, ``gpl``). Any other lowercase word is prose, and a dash alone
+    is a placeholder. The SPDX ``+`` suffix is set aside.
     """
-    license_id = token.rstrip("+")
+    license_id = token.rstrip("+").strip("-")
     return any(c.isupper() or c.isdigit() or c == "-" for c in license_id) or bool(
         license_id and _named_license(token)
     )
