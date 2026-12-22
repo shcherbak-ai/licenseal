@@ -1295,8 +1295,8 @@ class TestRequirementParsing:
         assert self._read(text, tmp_path) == (
             None,
             [
-                f"the requirement that starts {start!r} could not be read; "
-                "the dependencies it declares may be missing"
+                f"holds the requirement that starts {start!r}, which is not read; "
+                "dependencies may be missing or incomplete"
             ],
         )
 
@@ -1787,7 +1787,7 @@ def _scan(root: Path, files: dict[str, str]) -> tuple[list[tuple[str, str, str]]
 
 
 def _unread(what: str) -> str:
-    return f"{what} could not be read; the dependencies it declares may be missing"
+    return f"holds {what}, which is not read; dependencies may be missing or incomplete"
 
 
 class TestPyprojectOlderSections:

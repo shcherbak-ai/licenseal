@@ -626,7 +626,7 @@ def _setup_py_gaps(diags):
 
 
 def _unread(what: str) -> str:
-    return f"{what} could not be read; the dependencies it declares may be missing"
+    return f"holds {what}, which is not read; dependencies may be missing or incomplete"
 
 
 _INSTALL_REQUIRES = _unread("part of install_requires")

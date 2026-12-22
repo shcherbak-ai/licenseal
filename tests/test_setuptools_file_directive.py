@@ -128,8 +128,8 @@ class TestSetupCfg:
         assert _gaps(diags) == {
             (
                 tmp_path / "setup.cfg",
-                "the requirement that starts 'file: reqs.in' could not be read; "
-                "the dependencies it declares may be missing",
+                "holds the requirement that starts 'file: reqs.in', which is not read; "
+                "dependencies may be missing or incomplete",
             )
         }
 

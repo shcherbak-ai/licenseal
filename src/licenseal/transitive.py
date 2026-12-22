@@ -1215,7 +1215,7 @@ def _resolve_r_transitive(
         return [
             _with_declared_source(d, declarations)
             for d in lock_deps
-            if not is_own_by_name(d.identity, d.origin, r_workspace)
+            if not is_own_by_name(d.identity, d.origin, r_workspace, labels=True)
         ]
 
     out: list[Dependency] = []

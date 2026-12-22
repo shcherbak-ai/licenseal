@@ -151,7 +151,9 @@ def is_remote(origin: str) -> bool:
     return location is not None and location[0] != "path"
 
 
-def is_own_by_name(identity: str, origin: str, own_names: Collection[str]) -> bool:
+def is_own_by_name(
+    identity: str, origin: str, own_names: Collection[str], *, labels: bool = False
+) -> bool:
     """Whether a dependency is one of the project's own packages, as far as can be known.
 
     ``own_names`` holds the identity keys of the packages in the scanned
@@ -159,11 +161,13 @@ def is_own_by_name(identity: str, origin: str, own_names: Collection[str]) -> bo
     source that is not recorded, or a rooted path, which is never resolved. A
     package of a registry (no origin) or of Bioconductor, a repository, a URL,
     and a relative path that the scan does not read are somewhere else,
-    whatever is in the tree.
+    whatever is in the tree. ``labels`` is set for an ecosystem whose
+    lockfiles can record a source label in place of a location (R): a label
+    locates nothing.
     """
     if origin in ("", BIOCONDUCTOR) or identity not in own_names:
         return False
-    location = _location(origin)
+    location = _location(origin, labels)
     return location is None or (location[0] == "path" and is_rooted(location[1]))
 
 

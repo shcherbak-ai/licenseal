@@ -213,8 +213,8 @@ class TestRequirementLinesOfAFile:
         assert _gaps(diags) == {
             (
                 manifest,
-                f"the requirement that starts {start!r} could not be read; "
-                "the dependencies it declares may be missing",
+                f"holds the requirement that starts {start!r}, which is not read; "
+                "dependencies may be missing or incomplete",
             )
             for start in ("alpha==1.0 oops", "beta == 1.0, <2 &")
         }

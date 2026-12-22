@@ -176,7 +176,9 @@ def discover_description_dependencies(
         filtered += sum(_key(name) in workspace_names for name in own)
         for dep in deps:
             is_unsourced = not dep.origin and dep.identity in workspace_names
-            if is_unsourced or is_own_by_name(dep.identity, dep.origin, workspace_names):
+            if is_unsourced or is_own_by_name(
+                dep.identity, dep.origin, workspace_names, labels=True
+            ):
                 filtered += 1
                 continue
             out.append(dep)

@@ -183,19 +183,6 @@ def record_unexpected_type(path: Path, what: str) -> None:
     _record(path, f"{what} has an unexpected type; ignored", is_gap=True)
 
 
-def record_unread_declaration(manifest: Path, what: str) -> None:
-    """Record that a dependency declaration in ``manifest`` cannot be read (a gap).
-
-    ``what`` names it: a requirement by its start, a computed list by the
-    option that holds it. The rest of the manifest is still read.
-    """
-    _record(
-        manifest,
-        f"{what} could not be read; the dependencies it declares may be missing",
-        is_gap=True,
-    )
-
-
 def typed_field(
     path: Path, table: dict[str, Any], key: str, kind: type[_T], what: str = ""
 ) -> _T | None:
@@ -433,11 +420,12 @@ def record_unmapped_repositories(
 def record_unread_declaration(manifest: Path, what: str) -> None:
     """Record that ``manifest`` declares dependencies in a form that is not read (a gap).
 
-    Mostly for the manifests that are program code (a Gemfile, a ``mix.exs``,
-    a Makefile): the parser recognised a declaration, or code that produces
-    some, whose value is known only when the code runs. What could be read of
-    it is in the report. ``what`` names the construct in the parser's own
-    words, never with text of the manifest.
+    The parser recognised a declaration, or code that produces some, and
+    cannot read it: a value known only when the code of a Gemfile, a
+    ``mix.exs``, a ``setup.py`` or a Makefile runs, a requirement line that
+    is not a requirement. What could be read is in the report. ``what`` names
+    the construct in the parser's own words; of the manifest's text it holds
+    at most the start of a requirement line.
     """
     _record(
         manifest,
