@@ -301,12 +301,17 @@ class TestCheckProjectLicense:
         assert _verdicts(data) == {"gpl-lib": "compatible"}
         assert "Project license: GPL-3.0-only (from package.json)." in result.stderr.splitlines()
 
+    @pytest.mark.parametrize("declared", ["-", "N/A"])
     @respx.mock
-    def test_root_value_that_is_not_a_license_warns_and_judges_as_proprietary(self, tmp_path: Path):
+    def test_root_value_that_is_not_a_license_warns_and_judges_as_proprietary(
+        self, tmp_path: Path, declared: str
+    ):
         # Judged against the declared value, every dependency would come out
         # UNKNOWN. The value is reported and the project is judged as
         # Proprietary: the MIT dependency passes, the GPL one is a violation.
-        _package_json(tmp_path / "package.json", "-", **{"left-pad": "1.0.0", "gpl-lib": "1.0.0"})
+        _package_json(
+            tmp_path / "package.json", declared, **{"left-pad": "1.0.0", "gpl-lib": "1.0.0"}
+        )
         _mock_npm("left-pad", "MIT")
         _mock_npm("gpl-lib", "GPL-3.0-only")
 
@@ -316,7 +321,8 @@ class TestCheckProjectLicense:
         assert _verdicts(data) == {"left-pad": "compatible", "gpl-lib": "incompatible"}
         lines = result.stderr.splitlines()
         assert (
-            "Warning: package.json declares the license '-', which is not a recognised license; "
+            f"Warning: package.json declares the license '{declared}', "
+            "which is not a recognised license; "
             "dependencies are checked against Proprietary."
         ) in lines
         assert (
