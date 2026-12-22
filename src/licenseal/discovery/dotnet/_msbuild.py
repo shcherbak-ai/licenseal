@@ -21,12 +21,14 @@ case, as MSBuild compares the last two without regard to case.
 from __future__ import annotations
 
 import itertools
+import math
 import os
 import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import TypeVar
 from xml.etree.ElementTree import Element  # nosec B405
 
 from defusedxml import ElementTree as DefusedET
@@ -56,7 +58,8 @@ _ITEM_KINDS = frozenset(
 
 # The most readings one value has. A version that a build chooses by its
 # target framework has one per framework.
-_MOST_READINGS = 32
+MOST_READINGS = 32
+_Reading = TypeVar("_Reading", bound="str | None")
 
 _PARENTHESIS_RE = re.compile(r"[()]")
 
@@ -64,14 +67,26 @@ _PARENTHESIS_RE = re.compile(r"[()]")
 _COMPARISON_RE = re.compile(r"\s*('[^']*'|[^\s'=!]+)\s*([=!])=\s*('[^']*'|[^\s'=!]+)\s*")
 # Properties whose value is chosen when a build is started, whatever default a
 # file gives them.
-_CHOSEN_BY_THE_BUILD = ("$(configuration)", "$(platform)")
+_CHOSEN_BY_THE_BUILD = frozenset({"configuration", "platform"})
 # A value of nothing but properties that no file sets. It is empty in a build
-# that is not given them. The target framework is always given.
-_UNSET_RE = re.compile(r"(?:\$\((?!targetframework\))\w+\))+", re.IGNORECASE)
+# that is not given them. Those that a build chooses are always given.
+_UNSET_RE = re.compile(
+    r"(?:\$\((?!(?:configuration|platform|targetframework)\))\w+\))+", re.IGNORECASE
+)
+
+# What a comparison takes for a boolean or a number.
+_BOOLEANS = {
+    **dict.fromkeys(("true", "on", "yes", "!false", "!off", "!no"), "true"),
+    **dict.fromkeys(("false", "off", "no", "!true", "!on", "!yes"), "false"),
+}
+_HEXADECIMAL_RE = re.compile(r"0x0*[0-9a-f]{1,8}")
+_DECIMAL_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
 
 # A path into the installed toolchain, whose files declare no package of the
 # project.
-_TOOLCHAIN_RE = re.compile(r"\$\((?:MSBuild(?!Project|Startup)\w*|VSToolsPath)\)", re.IGNORECASE)
+_TOOLCHAIN_RE = re.compile(
+    r"\$\((?:MSBuild(?!Project|Startup|ThisFile)\w*|VSToolsPath)\)", re.IGNORECASE
+)
 _TOOLCHAIN_SDK = "microsoft.net.sdk"
 
 # The property functions that look for a file in a directory and those above
@@ -117,7 +132,9 @@ def split_list(value: str) -> list[str]:
     return [entry for part in value.split(";") if (entry := part.strip())]
 
 
-def add_reading(held: dict[str, None], values: Iterable[str], holds: bool | None) -> None:
+def _add_reading(
+    held: dict[_Reading, None], values: Iterable[_Reading], holds: bool | None
+) -> None:
     """Take a definition of ``values`` into the readings ``held``, in place.
 
     ``holds`` is what its condition comes to: a definition that applies
@@ -150,13 +167,29 @@ def _comparison(condition: str) -> tuple[str, bool, str] | bool | None:
     ``True`` and ``False`` for a condition that says so, ``None`` for one that
     is not evaluated.
     """
-    lowered = condition.lower()
-    if lowered in ("", "true", "false"):
-        return lowered != "false"
+    if condition.lower() in ("", "true", "false"):
+        return condition.lower() != "false"
     match = _COMPARISON_RE.fullmatch(condition)
-    if match is None or any(name in lowered for name in _CHOSEN_BY_THE_BUILD):
-        return None
-    return match[1].strip("'"), match[2] == "=", match[3].strip("'")
+    return match and (match[1].strip("'"), match[2] == "=", match[3].strip("'"))
+
+
+def _compared(value: str) -> str | float:
+    """``value`` as a comparison takes it: ``8.0`` is ``8``, ``On`` is ``true``.
+
+    MSBuild compares two numbers as numbers, then two booleans as booleans,
+    and anything else as text without regard to case. A version of three
+    parts is text.
+    """
+    value = value.lower()
+    if value in _BOOLEANS:
+        return _BOOLEANS[value]
+    if _HEXADECIMAL_RE.fullmatch(value):
+        # A signed number of 32 bits.
+        number = int(value, 16)
+        return float(number - (number >> 31 << 32))
+    if _DECIMAL_RE.fullmatch(value) and math.isfinite(float(value)):
+        return float(value)
+    return value
 
 
 @lru_cache(maxsize=4096)
@@ -269,9 +302,17 @@ class Item:
 class Evaluation:
     """The properties and the items of a project."""
 
-    def __init__(self, files: Files, project: Path | None = None) -> None:
-        """``project`` is the project file, ``None`` when only shared files are evaluated."""
+    def __init__(
+        self, files: Files, project: Path | None = None, *, per_framework: bool = False
+    ) -> None:
+        """``project`` is the project file, ``None`` when only shared files are evaluated.
+
+        ``per_framework`` is for a project that :attr:`targets_several`
+        frameworks: the target framework is then one of them, not the one
+        that a file sets.
+        """
         self._files = files
+        self._chosen = _CHOSEN_BY_THE_BUILD | ({"targetframework"} if per_framework else set())
         self._properties: dict[str, dict[str, None]] = {}
         # The files read, each with whether its definitions apply.
         self._read: set[tuple[Path, bool]] = set()
@@ -292,6 +333,17 @@ class Evaluation:
     def paths(self) -> set[Path]:
         """Every file that was read."""
         return {path for path, _ in self._read}
+
+    @property
+    def targets_several(self) -> bool:
+        """Whether a build evaluates the project per target framework, though a file sets one.
+
+        A restore goes by ``TargetFrameworks`` when that has a value, and
+        gives the project each of them in turn.
+        """
+        return "targetframework" in self._properties and any(
+            self._properties.get("targetframeworks", ())
+        )
 
     def add(self, path: Path, root: Element, *, follow_imports: bool = True) -> None:
         """Read the properties of a file and of what it imports, and collect the items.
@@ -334,13 +386,16 @@ class Evaluation:
         """Every reading of a value that belongs to ``item``."""
         return self._expand(value, item.file)
 
-    def metadata(self, item: Item, name: str) -> list[str]:
-        """Every reading of the metadata ``name`` (in lower case) of ``item``, empty ones left out.
+    def metadata(self, item: Item, name: str) -> dict[str | None, None]:
+        """Every reading of the metadata ``name`` (in lower case) of ``item``.
 
-        Metadata is written as an attribute or as a child element.
+        Metadata is written as an attribute or as a child element. ``None``
+        is the reading in which the item does not set it.
         """
-        held: dict[str, None] = {}
-        definitions = [(attribute(item.element, name), True)]
+        held: dict[str | None, None] = {None: None}
+        definitions: list[tuple[str, bool | None]] = [
+            (value.strip(), True) for key, value in item.element.items() if key.lower() == name
+        ]
         definitions.extend(
             ((child.text or "").strip(), self._holds(child, item.file))
             for child in item.element
@@ -352,8 +407,8 @@ class Evaluation:
                 written if SCAN_ROOT in value else value
                 for value in self._expand(written, item.file)
             )
-            add_reading(held, readings, holds)
-        return [value for value in held if value]
+            _add_reading(held, readings, holds)
+        return held
 
     def _section(self, path: Path, source: Path, root: Element, holds: bool | None) -> _Section:
         """The content of a file, which counts as read from here on."""
@@ -374,14 +429,14 @@ class Evaluation:
         if holds is False:
             return
         for element in group:
-            applies = _both(holds, self._holds(element, section.file))
-            if applies is False:
-                continue
             name = local_name(element.tag)
+            applies = _both(holds, self._holds(element, section.file))
+            if applies is False or name in self._chosen:
+                continue
             values = self._expand((element.text or "").strip(), section.file)
             held = self._properties.setdefault(name, {})
-            add_reading(held, values, applies)
-            if len(held) > _MOST_READINGS:
+            _add_reading(held, values, applies)
+            if len(held) > MOST_READINGS:
                 self._properties[name] = {f"$({name})": None}
 
     def _collect_items(self, group: Element, section: _Section) -> None:
@@ -446,9 +501,11 @@ class Evaluation:
     @staticmethod
     def _why_not_located(written: str) -> str:
         """Why the place of the path ``written`` is not known, ``""`` when it is."""
+        if len(written) > LONGEST_NAMED_VALUE:
+            return "is too long"
         if "$(" in written or SCAN_ROOT in written[1:]:
             return "holds a property that is not known"
-        return "is too long" if len(written) > LONGEST_NAMED_VALUE else ""
+        return ""
 
     def _path(self, written: str, file: _File) -> Path | None:
         """The path that ``written`` names in ``file``, ``None`` for one that is not followed."""
@@ -469,12 +526,12 @@ class Evaluation:
         if not isinstance(comparison, tuple):
             return comparison
         left, equal, right = comparison
-        first = {value.lower() for value in self._expand(left, file)}
-        second = {value.lower() for value in self._expand(right, file)}
-        if second == {""}:
-            first = {"" if _UNSET_RE.fullmatch(value) else value for value in first}
-        if any("$(" in value for value in (*first, *second)):
+        readings, others = self._expand(left, file), self._expand(right, file)
+        if others == ("",):
+            readings = tuple("" if _UNSET_RE.fullmatch(value) else value for value in readings)
+        if any("$(" in value for value in (*readings, *others)):
             return None
+        first, second = set(map(_compared, readings)), set(map(_compared, others))
         if first.isdisjoint(second):
             return not equal
         return equal if len(first) == len(second) == 1 else None
@@ -492,7 +549,7 @@ class Evaluation:
         for piece, is_expression in _pieces(value):
             choices.append(self._look_up(piece, file, functions) if is_expression else [piece])
             readings *= len(choices[-1])
-            if readings > _MOST_READINGS:
+            if readings > MOST_READINGS:
                 return (value,)
         if sum(max(map(len, choice)) for choice in choices) > LONGEST_NAMED_VALUE:
             return (value,)

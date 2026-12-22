@@ -26,11 +26,11 @@ and :mod:`._msbuild` evaluates them in it:
 3. the project file;
 4. ``Directory.Build.targets``.
 
-**Version** of a reference: its ``VersionOverride``, else its ``Version``
-(the one a ``<PackageReference Update="…">`` sets, if there is one), else the
-central one. A version that depends on a ``Condition`` that cannot be
-evaluated gives one row for each value it can have. One that holds a property
-no file sets keeps the ``$(…)`` and is reported as UNKNOWN.
+**Version** of a reference: its ``VersionOverride``, else its ``Version``,
+else the central one. What a ``<PackageReference Update="…">`` behind the
+reference sets replaces its own. A version that depends on a ``Condition``
+that cannot be evaluated gives one row for each value it can have. One that
+holds a property no file sets keeps the ``$(…)`` and is reported as UNKNOWN.
 
 **Conditions** decide which definition of a property or a version applies.
 They never leave out a reference: the references of every ``<When>`` /
@@ -65,7 +65,6 @@ from __future__ import annotations
 
 import fnmatch
 import re
-from collections.abc import Iterator
 from itertools import takewhile
 from pathlib import Path, PureWindowsPath
 from xml.etree.ElementTree import Element  # nosec B405
@@ -74,11 +73,11 @@ from licenseal.discovery._origin import path_origin
 from licenseal.discovery._read import record_unread_declaration
 from licenseal.discovery._walk import walk_project_files_matching
 from licenseal.discovery.dotnet._msbuild import (
+    MOST_READINGS,
     SCAN_ROOT,
     Evaluation,
     Files,
     Item,
-    add_reading,
     local_name,
     read_document,
     split_list,
@@ -116,6 +115,13 @@ _UNNAMED = "a package item whose name is not written out"
 _WILDCARDS = frozenset("*?")
 
 _identity = Ecosystem.DOTNET.identity
+
+# The readings of a value, None for a build in which nothing sets it.
+_Readings = dict[str | None, None]
+_UNSET: _Readings = {None: None}
+
+# The metadata of a reference that is read.
+_METADATA = ("versionoverride", "version", "privateassets")
 
 
 def _is_dev_condition(condition: str) -> bool:
@@ -175,7 +181,7 @@ def _walk_project_files(
     """Return every ``.csproj`` / ``.fsproj`` / ``.vbproj`` under the project tree."""
 
     def _match(name: str) -> bool:
-        return name.endswith(_PROJECT_EXTENSIONS)
+        return name.lower().endswith(_PROJECT_EXTENSIONS)
 
     return walk_project_files_matching(project_path, _match, exclude_paths=exclude_paths)
 
@@ -277,67 +283,88 @@ def _package_names(evaluation: Evaluation, item: Item) -> list[str]:
     return known
 
 
-def _is_dev(evaluation: Evaluation, item: Item) -> bool:
+def _is_dev(item: Item, private_assets: _Readings) -> bool:
     """Whether a reference is a development dependency.
 
     It is included only when its own condition and that of its group both
-    hold, so either one being a DEV condition makes it one.
+    hold, so either one being a DEV condition makes it one. ``PrivateAssets``
+    makes it one when it is ``all`` in every build.
     """
     if item.kind == "globalpackagereference" or any(map(_is_dev_condition, item.conditions)):
         return True
-    assets = evaluation.metadata(item, "privateassets")
-    return bool(assets) and all(value.lower() == "all" for value in assets)
+    return all((value or "").lower() == "all" for value in private_assets)
 
 
-def _package_versions(
-    evaluation: Evaluation,
-) -> Iterator[tuple[Path, str, bool, list[str]]]:
+def _over(later: _Readings, earlier: _Readings) -> _Readings:
+    """The readings of a value that ``later`` sets, or ``earlier`` where that does not."""
+    if None not in later:
+        return later
+    both = {**earlier, **dict.fromkeys(value for value in later if value is not None)}
+    # With too many, the value is not known.
+    return both if len(both) <= MOST_READINGS else {"$(Version)": None}
+
+
+def _set_by(evaluation: Evaluation, item: Item, name: str) -> _Readings:
+    """What an item sets the metadata ``name`` of another one to, if its condition holds."""
+    applies = evaluation.applies(item)
+    said = _UNSET if applies is False else evaluation.metadata(item, name)
+    return said if applies else {**_UNSET, **said}
+
+
+def _package_versions(evaluation: Evaluation) -> list[tuple[Path, str, bool, list[str]]]:
     """The packages that the items of an evaluation reference.
 
-    Yields the source, the name, whether it is a development dependency, and
-    the versions. What several references of one package have in common, the
-    versions other items give it, comes with the first of them only.
+    Each with its source, its name, whether it is a development dependency,
+    and its versions.
     """
-    references: list[tuple[Item, str]] = []
-    givers: list[tuple[Item, str]] = []
-    for item in evaluation.items:
-        if item.kind != "projectreference":
-            gives = item.kind == "packageversion" or item.is_update
-            named = ((item, name) for name in _package_names(evaluation, item))
-            (givers if gives else references).extend(named)
-
-    referenced = {_identity(name) for _, name in references}
-    central: dict[str, dict[str, None]] = {}
-    updated: dict[str, dict[str, None]] = {}
-    # The packages whose own version an update replaces.
-    replaced: set[str] = set()
-    for item, name in givers:
+    items = [
+        (item, name)
+        for item in evaluation.items
+        if item.kind != "projectreference"
+        for name in _package_names(evaluation, item)
+    ]
+    referenced = {
+        _identity(name)
+        for item, name in items
+        if item.kind != "packageversion" and not item.is_update
+    }
+    central: dict[str, _Readings] = {}
+    for item, name in items:
         key = _identity(name)
-        versions = evaluation.metadata(item, "version") if key in referenced else []
-        if not versions:
+        if (
+            item.kind == "packageversion"
+            and key in referenced
+            and (key in central or not item.is_update)
+        ):
+            central[key] = _over(_set_by(evaluation, item, "version"), central.get(key, _UNSET))
+
+    out: list[tuple[Path, str, bool, list[str]]] = []
+    # What the updates behind an item set. An update changes the references
+    # that stand before it, so the items are read from the last to the first.
+    updated: dict[tuple[str, str], _Readings] = {}
+    for item, name in reversed(items):
+        key = _identity(name)
+        if item.kind == "packageversion" or key not in referenced:
             continue
-        applies = evaluation.applies(item)
-        if item.kind != "packageversion":
-            add_reading(updated.setdefault(key, {}), versions, applies)
-            if applies:
-                replaced.add(key)
-        elif key in central or not item.is_update:
-            add_reading(central.setdefault(key, {}), versions, applies)
-
-    given: set[tuple[Path, str, bool]] = set()
-    for item, name in references:
-        key = _identity(name)
-        dev = _is_dev(evaluation, item)
-        versions = evaluation.metadata(item, "versionoverride")
-        shared: dict[str, None] = {}
-        if not versions:
-            if key not in replaced:
-                versions = evaluation.metadata(item, "version")
-            shared = updated.get(key) or ({} if versions else central.get(key, {}))
-        if shared and (item.file.source, key, dev) not in given:
-            given.add((item.file.source, key, dev))
-            versions = [*versions, *shared]
-        yield item.file.source, name, dev, versions if versions or shared else [""]
+        said = {}
+        for metadata in _METADATA:
+            own = (
+                _set_by(evaluation, item, metadata)
+                if item.is_update
+                else evaluation.metadata(item, metadata)
+            )
+            said[metadata] = _over(updated.get((key, metadata), _UNSET), own)
+        if item.is_update:
+            updated.update({(key, metadata): readings for metadata, readings in said.items()})
+            continue
+        # An empty version is none.
+        override, version = (
+            dict.fromkeys(value or None for value in said[metadata]) for metadata in _METADATA[:2]
+        )
+        versions = _over(_over(override, version), central.get(key, _UNSET))
+        known = [value for value in versions if value]
+        out.append((item.file.source, name, _is_dev(item, said["privateassets"]), known or [""]))
+    return out[::-1]
 
 
 def discover_msbuild_dependencies(
@@ -409,17 +436,25 @@ def discover_msbuild_dependencies(
                 )
 
     taken_in: set[Path] = set()
-    for project_file in project_files:
-        root = read_document(project_file)
-        if root is None:
-            continue
-        evaluation = Evaluation(files, project_file)
+
+    def evaluate(project_file: Path, root: Element, *, per_framework: bool = False) -> Evaluation:
+        """Evaluate a project file with the shared files that a build imports into it."""
+        evaluation = Evaluation(files, project_file, per_framework=per_framework)
         for name in _IMPORTED_BEFORE:
             add_nearest(evaluation, name, project_file.parent)
         evaluation.add(project_file, root, follow_imports=False)
         for name in _IMPORTED_AFTER:
             add_nearest(evaluation, name, project_file.parent)
-        taken_in |= evaluation.paths
+        taken_in.update(evaluation.paths)
+        return evaluation
+
+    for project_file in project_files:
+        root = read_document(project_file)
+        if root is None:
+            continue
+        evaluation = evaluate(project_file, root)
+        if evaluation.targets_several:
+            evaluation = evaluate(project_file, root, per_framework=True)
         take_rows(evaluation)
         rows[project_file] += _project_reference_dependencies(
             evaluation, project_file, project_path, local_file_names

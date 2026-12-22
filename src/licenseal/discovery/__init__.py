@@ -129,7 +129,7 @@ _PROJECT_LICENSE_MANIFESTS: tuple[
     (_named("Cargo.toml"), detect_project_license_cargo_toml, normalize_license),
     (_named("pom.xml"), detect_project_license_pom_xml, normalize_license),
     (
-        lambda name: name.endswith(_PROJECT_EXTENSIONS),
+        lambda name: name.lower().endswith(_PROJECT_EXTENSIONS),
         detect_project_license_csproj,
         normalize_license,
     ),

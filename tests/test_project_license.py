@@ -214,11 +214,11 @@ class TestDetectProjectLicense:
         expression = "<PackageLicenseExpression>{}</PackageLicenseExpression>"
         _write(tmp_path / "App.csproj", project.format(""))
         _write(tmp_path / "Lib.fsproj", project.format(expression.format("MIT")))
-        _write(tmp_path / "Tool.vbproj", project.format(expression.format("Apache-2.0")))
+        _write(tmp_path / "Tool.VBPROJ", project.format(expression.format("Apache-2.0")))
         assert detect_project_license(tmp_path) == ProjectLicense(
             license="MIT",
             source="Lib.fsproj",
-            declared=(("Lib.fsproj", "MIT"), ("Tool.vbproj", "Apache-2.0")),
+            declared=(("Lib.fsproj", "MIT"), ("Tool.VBPROJ", "Apache-2.0")),
         )
 
     def test_several_gemspecs_in_the_scanned_directory(self, tmp_path: Path):

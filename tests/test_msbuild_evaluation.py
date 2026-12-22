@@ -14,7 +14,8 @@ from licenseal.models import DependencyGroup
 from tests._helpers import _link, _record_path_io, _write
 
 _REFERENCE = '<PackageReference Include="Lib" Version="$(LibVersion)" />'
-_VERSIONLESS = "<Project><ItemGroup><PackageReference Include='Lib' /></ItemGroup></Project>"
+_VERSIONLESS_REF = "<PackageReference Include='Lib' />"
+_VERSIONLESS = f"<Project><ItemGroup>{_VERSIONLESS_REF}</ItemGroup></Project>"
 _VERSION_NINE = "<Project><PropertyGroup><LibVersion>9.0.0</LibVersion></PropertyGroup></Project>"
 
 
@@ -223,6 +224,16 @@ class TestConditions:
             # Nothing sets it, so it is empty unless the build is given it.
             "'$(Unset)' == ''",
             "'$(Unset)$(Unset2)' == ''",
+            # Two numbers are compared as numbers, and two booleans as booleans.
+            "'8.0' == '8'",
+            "'08' == '8.'",
+            "'+0.5' == '.50'",
+            "'-0' == '0'",
+            "'0x10' == '16'",
+            "'0x00FFFFFFFF' == '-1'",
+            "'on' == 'TRUE'",
+            "'!yes' == 'off'",
+            "'true' != 'no'",
         ],
     )
     def test_condition_that_holds(self, tmp_path, condition):
@@ -233,7 +244,23 @@ class TestConditions:
 
     @pytest.mark.parametrize(
         "condition",
-        ["false", "'$(Flavor)' == 'old'", "'$(Flavor)' == ''", "'$(Unset)' != ''"],
+        [
+            "false",
+            "'$(Flavor)' == 'old'",
+            "'$(Flavor)' == ''",
+            "'$(Unset)' != ''",
+            "'8.0' != '8'",
+            "'on' == 'off'",
+            # None of these is a pair of numbers or of booleans.
+            "'8.0.0' == '8.0'",
+            "'net8.0' == 'net8'",
+            "'1e1' == '10'",
+            "'0x100000000' == '4294967296'",
+            "'٨' == '8'",
+            "'1' == 'true'",
+            "'0' == ''",
+            f"'{'9' * 400}' == '{'9' * 401}'",
+        ],
     )
     def test_condition_that_does_not_hold(self, tmp_path, condition):
         body = "<PropertyGroup><Flavor>new</Flavor><LibVersion>1.0.0</LibVersion></PropertyGroup>"
@@ -251,6 +278,7 @@ class TestConditions:
             "'$(TargetFramework)' == 'net48'",
             "'$(TargetFramework)' == ''",
             "'$(Configuration)' == 'Release'",
+            "'$(Chosen)' == 'Release'",
             # Not one comparison.
             "'$(Flavor)' == 'new' And '$(Unset)' == 'x'",
             "!('$(Flavor)' == 'new')",
@@ -267,6 +295,7 @@ class TestConditions:
               <Flavor>new</Flavor>
               <LibVersion>1.0.0</LibVersion>
               <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
+              <Chosen>$(Configuration)</Chosen>
               <Either Condition="Exists('a')">a</Either>
               <Either Condition="Exists('b')">b</Either>
             </PropertyGroup>"""
@@ -297,6 +326,44 @@ class TestConditions:
             + _condition("'$(TargetFramework)' == 'net8.0'", "8.0.0")
         )
         assert _versions(tmp_path, {"App.csproj": _app(body)}) == ["8.0.0"]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "<TargetFrameworks>net48;net8.0</TargetFrameworks>",
+            "<TargetFramework /><TargetFrameworks>net48;net8.0</TargetFrameworks>",
+            "<TargetFrameworks Condition=\"Exists('x')\">net48;net8.0</TargetFrameworks>",
+            "<TargetFrameworks>$(Frameworks)</TargetFrameworks>",
+        ],
+    )
+    def test_project_that_targets_several_frameworks_whatever_the_default(self, tmp_path, body):
+        # A build gives the project each of the frameworks in turn, the one of
+        # the shared file included or not.
+        files = {
+            "Directory.Build.props": "<Project><PropertyGroup><TargetFramework>net8.0"
+            "</TargetFramework></PropertyGroup></Project>",
+            "App.csproj": _app(
+                f"<PropertyGroup>{body}</PropertyGroup>", reference=_VERSIONLESS_REF
+            ),
+            "Directory.Packages.props": """
+                <Project><ItemGroup>
+                  <PackageVersion Include="Lib" Version="8.0.0" />
+                  <PackageVersion Update="Lib" Version="4.0.0"
+                    Condition="'$(TargetFramework)' == 'net48'" />
+                </ItemGroup></Project>""",
+        }
+        assert _versions(tmp_path, files) == ["8.0.0", "4.0.0"]
+        files["Directory.Packages.props"] = (
+            "<Project>"
+            + _condition("'$(TargetFramework)' == 'net8.0'", "8.0.0")
+            + _condition("'$(TargetFramework)' == 'net48'", "4.0.0")
+            + "</Project>"
+        )
+        files["App.csproj"] = files["App.csproj"].replace(_VERSIONLESS_REF, _REFERENCE)
+        assert _versions(tmp_path, files) == ["8.0.0", "4.0.0"]
+        # An empty list of frameworks is none.
+        files["App.csproj"] = _app("<PropertyGroup><TargetFrameworks /></PropertyGroup>")
+        assert _versions(tmp_path, files) == ["8.0.0"]
 
     def test_default_value(self, tmp_path):
         # The usual way to write a default: it counts when nothing came before.
@@ -391,6 +458,55 @@ class TestVersionOfAReference:
         other = '<PackageReference Update="Other" Version="7.0.0" />'
         assert _versions(tmp_path, updates(certain, without, other)) == ["9.0.0"]
         assert _versions(tmp_path, updates(possible)) == ["1.0.0", "8.0.0"]
+
+    @pytest.mark.parametrize("name", ["VersionOverride", "Version"])
+    def test_version_that_the_reference_sets_under_a_condition(self, tmp_path, name):
+        # Where the condition does not hold, the version is what it would be
+        # without the element.
+        def project(condition: str) -> str:
+            return _app(
+                reference=f'<PackageReference Include="Lib"><{name} Condition="{condition}">2.0.0'
+                f"</{name}></PackageReference>"
+            )
+
+        files = {
+            "App.csproj": project("'$(TargetFramework)' == 'net48'"),
+            "Directory.Packages.props": """
+                <Project><ItemGroup>
+                  <PackageVersion Include="Lib" Version="9.0.0" />
+                </ItemGroup></Project>""",
+        }
+        assert _versions(tmp_path, files) == ["9.0.0", "2.0.0"]
+        assert _versions(tmp_path, {**files, "App.csproj": project("true")}) == ["2.0.0"]
+        assert _versions(tmp_path, {**files, "App.csproj": project("false")}) == ["9.0.0"]
+
+    def test_update_sets_what_overrides_the_central_version(self, tmp_path):
+        def project(*items: str) -> dict[str, str]:
+            return {
+                "App.csproj": _app(reference="".join(items)),
+                "Directory.Packages.props": """
+                    <Project><ItemGroup>
+                      <PackageVersion Include="Lib" Version="1.0.0" />
+                    </ItemGroup></Project>""",
+            }
+
+        def update(rest: str) -> str:
+            return f'<PackageReference Update="Lib" {rest} />'
+
+        override = update('VersionOverride="9.0.0"')
+        possible = update('VersionOverride="8.0.0" Condition="Exists(\'x\')"')
+        versions = {
+            (_VERSIONLESS_REF, override): ["9.0.0"],
+            (_VERSIONLESS_REF, possible): ["1.0.0", "8.0.0"],
+            (_VERSIONLESS_REF, override, possible): ["9.0.0", "8.0.0"],
+            (_VERSIONLESS_REF, possible, override): ["9.0.0"],
+            (_VERSIONLESS_REF, override, update('VersionOverride=""')): ["1.0.0"],
+            (_VERSIONLESS_REF, override, update('Version="3.0.0"')): ["9.0.0"],
+            # An update changes the references that stand before it.
+            (override, _VERSIONLESS_REF): ["1.0.0"],
+        }
+        for items, expected in versions.items():
+            assert _versions(tmp_path, project(*items)) == expected, items
 
     def test_path_in_a_version_is_shown_as_written(self, tmp_path):
         reference = '<PackageReference Include="Lib" Version="$(MSBuildThisFileDirectory)" />'
@@ -632,6 +748,17 @@ class TestSmallFilesThatAskForMuch:
             "not followed"
         }
 
+    @pytest.mark.parametrize("start", ["$(MSBuildThisFileDirectory)", "$(Unset)/"])
+    def test_long_path_behind_a_property_is_a_gap(self, tmp_path, start):
+        # Such a value is not expanded, and does not lead into the toolchain.
+        path = start + "/".join(["a" * 100] * 400)
+        rows, gaps = _scan(tmp_path, _props(f'<Import Project="{path}" />'))
+        assert rows == [("Lib", "$(LibVersion)", "src/App/App.csproj")]
+        assert gaps == {
+            f"Directory.Build.props references {path[:100] + '...'!r}, which is too long; "
+            "not followed"
+        }
+
     def test_file_system_that_raises_something_else(self, tmp_path, monkeypatch):
         original = Path.stat
 
@@ -706,13 +833,39 @@ class TestGroup:
                 <PrivateAssets>all</PrivateAssets>
                 <PrivateAssets Condition="Exists('x')">none</PrivateAssets>
               </PackageReference>
+              <PackageReference Include="Unset" Version="1.0.0">
+                <PrivateAssets Condition="'$(TargetFramework)' == 'net48'">all</PrivateAssets>
+              </PackageReference>
               <PackageReference Include="Tool" Version="1.0.0">
-                <PrivateAssets Condition="Exists('x')">all</PrivateAssets>
+                <PrivateAssets Condition="'$(Unset)' == ''">all</PrivateAssets>
               </PackageReference>
             </ItemGroup></Project>""",
         )
         deps, _ = discover_all_dependencies(tmp_path)
         assert {d.name: d.group for d in deps} == {
             "Lib": DependencyGroup.PROD,
+            "Unset": DependencyGroup.PROD,
             "Tool": DependencyGroup.DEV,
         }
+
+    @pytest.mark.parametrize(
+        ("own", "updates", "group"),
+        [
+            ("all", ['PrivateAssets="none"'], DependencyGroup.PROD),
+            ("all", ['PrivateAssets=""'], DependencyGroup.PROD),
+            ("all", ['PrivateAssets="none" Condition="Exists(\'x\')"'], DependencyGroup.PROD),
+            ("all", ['PrivateAssets="none" Condition="false"'], DependencyGroup.DEV),
+            ("all", ['Version="2.0.0"'], DependencyGroup.DEV),
+            ("none", ['PrivateAssets="All"'], DependencyGroup.DEV),
+            ("none", ['PrivateAssets="all" Condition="Exists(\'x\')"'], DependencyGroup.PROD),
+            ("none", ['PrivateAssets="none"', 'PrivateAssets="all"'], DependencyGroup.DEV),
+            ("all", ['PrivateAssets="all"', 'PrivateAssets="none"'], DependencyGroup.PROD),
+        ],
+    )
+    def test_update_sets_the_private_assets(self, tmp_path, own, updates, group):
+        items = "".join(f'<PackageReference Update="lib" {update} />' for update in updates)
+        shared = f'<PackageReference Include="Lib" Version="1.0.0" PrivateAssets="{own}" />'
+        _write(tmp_path / "Directory.Build.props", _app(reference=shared))
+        _write(tmp_path / "App.csproj", _app(reference=items))
+        (dep,), _ = discover_all_dependencies(tmp_path)
+        assert (dep.name, dep.group) == ("Lib", group)

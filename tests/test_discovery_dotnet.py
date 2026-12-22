@@ -125,6 +125,16 @@ class TestSdkStyleProject:
 </Project>"""
         assert _read(tmp_path, text) == [("Serilog", "3.1.1", DependencyGroup.PROD)]
 
+    @pytest.mark.parametrize("name", ["App.CSPROJ", "App.FsProj", "App.VBproj"])
+    def test_extension_in_another_case(self, tmp_path, name):
+        (tmp_path / name).write_text(
+            '<Project><ItemGroup><PackageReference Include="Lib" Version="1.0.0" />'
+            "</ItemGroup></Project>",
+            encoding="utf-8",
+        )
+        deps, _ = discover_all_dependencies(tmp_path)
+        assert [(d.name, d.version_constraint, d.source) for d in deps] == [("Lib", "1.0.0", name)]
+
     def test_private_assets_all_classifies_as_dev(self, tmp_path):
         text = """<Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
