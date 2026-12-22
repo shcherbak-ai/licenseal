@@ -94,7 +94,7 @@ MANIFESTS: dict[str, tuple[str, ...]] = {
         "paket.dependencies",
     ),
     "php": ("composer.json",),
-    "ruby": ("Gemfile", "*.gemspec"),
+    "ruby": ("Gemfile", "gems.rb", "*.gemspec"),
     "hex": ("mix.exs", "rebar.config"),
     "r": ("DESCRIPTION",),
 }
@@ -107,7 +107,7 @@ LOCKFILES: dict[str, tuple[str, ...]] = {
     "java": ("gradle.lockfile",),
     "dotnet": ("packages.lock.json", "project.assets.json", "paket.lock"),
     "php": ("composer.lock",),
-    "ruby": ("Gemfile.lock",),
+    "ruby": ("Gemfile.lock", "gems.locked"),
     "hex": ("mix.lock", "rebar.lock"),
     "r": ("renv.lock", "packrat.lock"),
 }

@@ -1,4 +1,4 @@
-"""Gemfile.lock parser.
+"""Gemfile.lock parser (``gems.locked`` beside a ``gems.rb``).
 
 Bundler's lockfile is a fully-static plain-text format with a well-defined
 2/4/6-space indent contract that downstream dependency scanners all
@@ -66,7 +66,7 @@ from pathlib import Path
 from licenseal._graph import compute_direct_ancestors
 from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin, url_origin
 from licenseal.discovery._read import decode_lockfile_text, record_unread_entries
-from licenseal.discovery._walk import walk_project_files
+from licenseal.discovery._walk import walk_project_files_matching
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Key of a gem name in the name sets and graphs below. Gem names are compared
@@ -86,12 +86,16 @@ def find_gemfile_lockfiles(
     *,
     exclude_paths: frozenset[Path] = frozenset(),
 ) -> list[Path]:
-    """Return every Gemfile.lock in the project tree.
+    """Return every Gemfile.lock and gems.locked in the project tree.
 
     Monorepos sometimes ship multiple lockfiles (per-app Gemfile.lock plus
     the root one); walk the full tree.
     """
-    return walk_project_files(project_path, "Gemfile.lock", exclude_paths=exclude_paths)
+    return walk_project_files_matching(
+        project_path,
+        lambda name: name in ("Gemfile.lock", "gems.locked"),
+        exclude_paths=exclude_paths,
+    )
 
 
 def _split_version_and_platform(token: str) -> tuple[str, str]:

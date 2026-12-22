@@ -16,7 +16,7 @@ One scan covers every ecosystem found under the scanned directory.
 | [Java / JVM](java.md) | Maven Central | Maven `pom.xml`; Gradle `build.gradle`, `build.gradle.kts` | `gradle.lockfile` |
 | [.NET](dotnet.md) | NuGet.org | `.csproj` / `.fsproj` / `.vbproj`, `packages.config`, `Directory.Packages.props`, `Directory.Build.props` / `.targets`, `paket.dependencies` | `packages.lock.json`, `project.assets.json`, `paket.lock` |
 | [PHP](php.md) | Packagist | `composer.json` | `composer.lock` |
-| [Ruby](ruby.md) | RubyGems | `Gemfile`, `*.gemspec` | `Gemfile.lock` |
+| [Ruby](ruby.md) | RubyGems | `Gemfile`, `gems.rb`, `*.gemspec` | `Gemfile.lock`, `gems.locked` |
 | [Elixir / Erlang](hex.md) | Hex | `mix.exs`, `rebar.config`, erlang.mk `Makefile` | `mix.lock`, `rebar.lock` |
 | [R](r.md) | CRAN | `DESCRIPTION` | `renv.lock`, `packrat/packrat.lock` |
 

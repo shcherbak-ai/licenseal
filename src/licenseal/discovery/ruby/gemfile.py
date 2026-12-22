@@ -1,6 +1,7 @@
 """Static Gemfile parser.
 
-Bundler's ``Gemfile`` is Ruby source code evaluated at install time. licenseal
+Bundler's ``Gemfile`` (or ``gems.rb``, its other name) is Ruby source code
+evaluated at install time. licenseal
 must not execute it — same rule that applies to every scan target. We read
 its tokens (``_code.py``): the ``gem`` calls, and the ``group`` and source
 blocks around them. A declaration that is known only when the code runs (a
@@ -30,7 +31,8 @@ A gem is DEV only when every group it belongs to is ``development`` or
 in a deployed bundle, so it is PROD. A group name is read from a ``:symbol``,
 a quoted string, or a ``%i[...]`` / ``%w[...]`` word list; a name written any
 other way (a constant, a method call) is unreadable and keeps the gem PROD,
-and so does a file whose blocks do not pair up with their ``end``.
+and so does a file whose blocks do not pair up with their ``end``. A
+``plugin`` is a gem that extends Bundler itself, and is DEV.
 The lockfile parser uses the dev-name set emitted here as roots for
 reverse-BFS group propagation.
 """
@@ -50,7 +52,7 @@ from licenseal.discovery._origin import (
 from licenseal.discovery._paths import static_path
 from licenseal.discovery._read import decode_text, record_unread_declaration
 from licenseal.discovery._tokens import LONGEST_NAMED_VALUE, UNENDED, UNPAIRED, Kind, Range
-from licenseal.discovery._walk import walk_project_files
+from licenseal.discovery._walk import walk_project_files_matching
 from licenseal.discovery.ruby._code import (
     Call,
     read_call,
@@ -108,7 +110,16 @@ _VERSION_NAMES = frozenset(
 
 # Calls that run other Ruby code as part of the Gemfile.
 _EVALUATING_CALLS = frozenset({"eval_gemfile", "instance_eval", "eval"})
-_CALLS = frozenset({"gem", "group", "git_source", "gemspec", *_SOURCE_KINDS, *_EVALUATING_CALLS})
+_CALLS = frozenset(
+    {
+        *("gem", "plugin", "group", "git_source", "gemspec"),
+        *_SOURCE_KINDS,
+        *_EVALUATING_CALLS,
+    }
+)
+
+# The calls that say where gems come from, one of which every Gemfile has.
+_SOURCE_CALLS = frozenset({"source", "gemspec", "eval_gemfile"})
 
 # The only groups that keep a gem out of a deployed bundle. Every other group
 # — ``default``, ``production``, ``staging``, or a custom one for a database
@@ -179,8 +190,8 @@ class _GemfileReader:
             call = read_call(code, at)
             at = call.end
             has_block = code.text(at) in ("do", "{")
-            if name == "gem":
-                self._gem(call)
+            if name in ("gem", "plugin"):
+                self._gem(name, call)
             elif name == "gemspec":
                 self._gemspec(call)
             elif name in _EVALUATING_CALLS:
@@ -196,8 +207,16 @@ class _GemfileReader:
             elif name in _SOURCE_KINDS and call.positional:
                 self.unread.append(f"a `{name}` source without a block")
 
-    def _is_call(self, at: int) -> bool:
-        """Whether the token at ``at`` calls one of the methods that are read.
+    def is_gemfile(self) -> bool:
+        """Whether the file declares a gem or says where gems come from.
+
+        A ``gems.rb`` that does neither is a source file of the project.
+        """
+        tokens = range(len(self.code.tokens))
+        return bool(self.deps or self.own) or any(self._is_call(at, _SOURCE_CALLS) for at in tokens)
+
+    def _is_call(self, at: int, methods: frozenset[str] = _CALLS) -> bool:
+        """Whether the token at ``at`` calls one of ``methods``, by default those that are read.
 
         A Gemfile can have a variable of the same name: ``path = "…"``,
         ``|gem|``.
@@ -205,7 +224,7 @@ class _GemfileReader:
         code = self.code
         return (
             code.kind(at) is Kind.NAME
-            and code.text(at) in _CALLS
+            and code.text(at) in methods
             and code.text(at - 1) not in (".", "&.", "def")
             and (code.kind(at + 1) is not Kind.OPERATOR or code.text(at + 1) in ("*", "**"))
         )
@@ -221,16 +240,16 @@ class _GemfileReader:
         read = [read_strings(self.code, *value) for value in values]
         return [name for names in read for name in ([""] if names is None else names)]
 
-    def _gem(self, call: Call) -> None:
+    def _gem(self, method: str, call: Call) -> None:
         if not call.positional:
             return
         name = self._string(call.positional[0])
         if not name:
-            self.unread.append("a `gem` call whose name is not a string literal")
+            self.unread.append(f"a `{method}` call whose name is not a string literal")
             return
         requirements, unread = read_requirements(self.code, call.positional[1:])
         if unread or call.unread_options:
-            self.unread.append("a `gem` call with an argument that is not a literal")
+            self.unread.append(f"a `{method}` call with an argument that is not a literal")
         # Whether the call has an argument that can hold a source option.
         may_hold_source = call.unread_options or not all(
             self.code.is_text(*argument, _VERSION_NAMES) for argument in unread
@@ -241,7 +260,9 @@ class _GemfileReader:
         # is not known in a file whose blocks do not pair up.
         block = self.blocks[-1]
         groups = self._groups([call.options[o] for o in ("group", "groups") if o in call.options])
-        is_dev = self.code.ended and self.code.paired and _dev_only(block.dev_only, groups)
+        is_dev = method == "plugin" or (
+            self.code.ended and self.code.paired and _dev_only(block.dev_only, groups)
+        )
 
         # A git / path / github gem is not on rubygems.org: it carries an
         # origin and is never looked up, while its group and direct-ness
@@ -344,7 +365,7 @@ def discover_gemfile_dependencies(
     exclude_paths: frozenset[Path] = frozenset(),
     workspace_names: frozenset[str] = frozenset(),
 ) -> tuple[list[Dependency], int]:
-    """Discover Ruby dependencies declared in ``Gemfile`` files.
+    """Discover Ruby dependencies declared in ``Gemfile`` and ``gems.rb`` files.
 
     ``workspace_names`` is the set of gem names (identity keys) declared by
     in-tree gemspecs. A gem declared from a path inside the scanned directory
@@ -355,12 +376,16 @@ def discover_gemfile_dependencies(
     """
     out: list[Dependency] = []
     filtered = 0
-    for gemfile in walk_project_files(project_path, "Gemfile", exclude_paths=exclude_paths):
+    for gemfile in walk_project_files_matching(
+        project_path, lambda name: name in ("Gemfile", "gems.rb"), exclude_paths=exclude_paths
+    ):
         text = decode_text(gemfile)
         if text is None:
             continue
         source = gemfile.relative_to(project_path).as_posix()
         gems = _parse_gemfile_text(text, source, gemfile.parent, project_path)
+        if gemfile.name == "gems.rb" and not gems.is_gemfile():
+            continue
         filtered += sum(_key(name) in workspace_names for name in gems.own)
         for dep in gems.deps:
             if is_own_by_name(dep.identity, dep.origin, workspace_names):

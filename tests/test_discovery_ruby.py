@@ -1051,6 +1051,79 @@ class TestGemfileSpellings:
         assert gaps <= {_gap(UNPAIRED), _gap("a `gem` call whose name is not a string literal")}
 
 
+class TestBundlerPlugin:
+    def test_is_a_dev_dependency(self, tmp_path):
+        rows, gaps = _gemfile(
+            tmp_path,
+            """\
+            source "https://rubygems.org"
+            plugin "one", "~> 1.0"
+            plugin("two", git: "https://git.example.org/two.git")
+            plugin "three", path: "../three"
+            group(:production) { plugin "four" }
+            gem "real"
+            """,
+        )
+        assert rows == {
+            "one": ("~> 1.0", "dev", ""),
+            "two": ("", "dev", "git+https://git.example.org/two.git"),
+            "three": ("", "dev", "../three"),
+            "four": ("", "dev", ""),
+            "real": ("", "prod", ""),
+        }
+        assert gaps == set()
+
+    def test_that_is_not_a_literal_is_a_gap(self, tmp_path):
+        rows, gaps = _gemfile(tmp_path, 'plugin NAME\nplugin "one", VERSION\nplugin = 1\n')
+        assert rows == {"one": ("", "dev", "unrecorded source")}
+        assert gaps == {
+            _gap("a `plugin` call whose name is not a string literal"),
+            _gap("a `plugin` call with an argument that is not a literal"),
+        }
+
+
+class TestGemsRb:
+    """``gems.rb`` and ``gems.locked``, Bundler's other names for its two files."""
+
+    @staticmethod
+    def _found(root: Path, text: str) -> tuple[list[tuple[str, str, str]], list[str]]:
+        _write(root / "app" / "gems.rb", text)
+        with collect_read_diagnostics() as diagnostics:
+            deps, _ = discover_all_dependencies(root)
+        return [(d.name, d.group.value, d.source) for d in deps], [d.reason for d in diagnostics]
+
+    def test_is_read_as_a_gemfile(self, tmp_path):
+        text = 'source "https://rubygems.org"\ngem "one"\ngroup(:test) { gem "two" }\n'
+        assert self._found(tmp_path, text) == (
+            [("one", "prod", "app/gems.rb"), ("two", "dev", "app/gems.rb")],
+            [],
+        )
+
+    @pytest.mark.parametrize(
+        ("text", "what"),
+        [
+            ('eval_gemfile "../shared.rb"', "a call of `eval_gemfile`"),
+            (
+                'source "https://rubygems.org"\nNAMES.each { |name| gem name }',
+                "a `gem` call whose name is not a string literal",
+            ),
+        ],
+    )
+    def test_that_cannot_be_read_is_a_gap(self, tmp_path, text, what):
+        assert self._found(tmp_path, text) == ([], [_gap(what)])
+
+    def test_source_file_of_that_name_is_not_a_manifest(self, tmp_path):
+        text = """\
+        module Tool
+          def self.each(source = nil)
+            path Dir.pwd
+            NAMES.each { |name| gem name }
+            spec.source || self.source
+          end
+        """
+        assert self._found(tmp_path, text) == ([], [])
+
+
 class TestGemfileComputedPath:
     """A path that depends on nothing but where the Gemfile is."""
 

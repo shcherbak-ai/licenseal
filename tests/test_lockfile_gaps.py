@@ -1064,10 +1064,12 @@ BUNDLED WITH
 
 
 class TestGemfileLock:
-    @staticmethod
-    def _project(tmp_path: Path, content: str) -> Path:
-        _write(tmp_path / "Gemfile", 'source "https://rubygems.org"\ngem "rails"\n')
-        lock = tmp_path / "Gemfile.lock"
+    _FILES = ("Gemfile", "Gemfile.lock")
+
+    def _project(self, tmp_path: Path, content: str) -> Path:
+        manifest, lockfile = self._FILES
+        _write(tmp_path / manifest, 'source "https://rubygems.org"\ngem "rails"\n')
+        lock = tmp_path / lockfile
         lock.write_text(content, encoding="utf-8", newline="\n")
         return lock
 
@@ -1118,11 +1120,17 @@ class TestGemfileLock:
         ids=["no-gems", "zero-bytes"],
     )
     def test_lockfile_of_a_project_with_no_gems_is_clean(self, tmp_path: Path, content):
-        lock = tmp_path / "Gemfile.lock"
+        lock = tmp_path / self._FILES[1]
         lock.write_text(content, encoding="utf-8", newline="\n")
         rows, diags = _resolve(tmp_path)
         assert rows == set()
         assert diags == []
+
+
+class TestGemsLocked(TestGemfileLock):
+    """The same files under Bundler's other names for them."""
+
+    _FILES = ("gems.rb", "gems.locked")
 
 
 _MIX_LOCK = """\

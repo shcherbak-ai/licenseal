@@ -8,13 +8,13 @@ description: "Ruby: the files licenseal reads, what counts as a dev dependency, 
 What licenseal reads in a Bundler project. The rules that hold for every ecosystem are under [How a scan works](../concepts/index.md).
 
 - **Registry:** RubyGems and [deps.dev](../security/license-sources.md)
-- **Manifests:** `Gemfile`, `*.gemspec`
-- **Lockfiles:** `Gemfile.lock`
+- **Manifests:** `Gemfile` or `gems.rb`, `*.gemspec`
+- **Lockfiles:** `Gemfile.lock` or `gems.locked`
 
 ## Dev dependencies
 
 - A `Gemfile` gem is a dev dependency only when every group it belongs to is `:development` or `:test`; a gem in any other group, in a mixed list, or in no group is production, and so is one whose group name is not written as a literal.
-- A gemspec `add_development_dependency` is a dev dependency.
+- A gemspec `add_development_dependency` and a Bundler `plugin` are dev dependencies.
 
 ## What is not read
 
