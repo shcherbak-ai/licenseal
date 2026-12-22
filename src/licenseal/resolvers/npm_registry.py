@@ -249,8 +249,9 @@ def resolve_npm_license(
             from_registry=False,
         )
 
+    # A document that names no version is still the one asked for.
     described = data.get("version")
-    resolved_version = described if isinstance(described, str) else ""
+    resolved_version = (described if isinstance(described, str) else "") or version
     repository_url = _extract_repository_url(data)
     homepage_url = _extract_homepage_url(data)
 

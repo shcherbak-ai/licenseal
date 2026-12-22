@@ -151,6 +151,16 @@ class TestPyPIFieldOfTheWrongType:
         assert result.resolved_version == ""
 
     @respx.mock
+    @pytest.mark.parametrize("version", _NOT_A_STRING)
+    def test_pinned_release_keeps_its_version_when_the_response_names_none(self, client, version):
+        _json(
+            "https://pypi.org/pypi/pkg-a/1.0.0/json",
+            {"info": {"version": version, "license": "MIT"}},
+        )
+        result = _resolve_python(client, "==1.0.0")
+        assert (result.license_id, result.resolved_version) == ("MIT", "1.0.0")
+
+    @respx.mock
     @pytest.mark.parametrize("info", _NOT_AN_OBJECT)
     def test_info_that_is_not_an_object(self, client, info):
         # Fetched without the cache, whose trim would already have replaced
@@ -160,8 +170,8 @@ class TestPyPIFieldOfTheWrongType:
         unpinned = resolve_python_license(_dep(Ecosystem.PYTHON), client)
         pinned = resolve_python_license(_dep(Ecosystem.PYTHON, version="==1.0.0"), client)
         children = fetch_python_dependencies("pkg-a", "1.0.0", client, parent_depth=0)
-        for result in (unpinned, pinned):
-            assert (result.license_id, result.resolved_version) == ("UNKNOWN", "")
+        for result, version in ((unpinned, ""), (pinned, "1.0.0")):
+            assert (result.license_id, result.resolved_version) == ("UNKNOWN", version)
             assert result.from_registry is True
         # No dependency list was read, with or without the cache in between.
         assert children == ([], False)
@@ -331,6 +341,15 @@ class TestNpmFieldOfTheWrongType:
         result = _resolve_npm(client)
         assert result.license_id == "MIT"
         assert result.resolved_version == ""
+
+    @respx.mock
+    @pytest.mark.parametrize("version", _NOT_A_STRING)
+    @pytest.mark.parametrize("spec", ["1.0.0", "^1.0.0"])
+    def test_release_keeps_its_version_when_its_document_names_none(self, client, spec, version):
+        _json("https://registry.npmjs.org/pkg-a", {"versions": {"1.0.0": {}}})
+        _json("https://registry.npmjs.org/pkg-a/1.0.0", {"version": version, "license": "MIT"})
+        result = _resolve_npm(client, spec)
+        assert (result.license_id, result.resolved_version) == ("MIT", "1.0.0")
 
 
 class TestCratesIoFieldOfTheWrongType:

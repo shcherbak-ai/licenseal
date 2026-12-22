@@ -493,8 +493,8 @@ def resolve_python_license(
     # another answers below.
     license_version: object = described if isinstance(described, str) else ""
     # A stand-in is read in place of the resolved release, which stays the
-    # version reported.
-    resolved_version = stood_in_for or (described if isinstance(described, str) else "")
+    # version reported, as it does when the response names none.
+    resolved_version = stood_in_for or (described if isinstance(described, str) else "") or version
     repository_url = _extract_repository_url(info)
     homepage_url = _extract_homepage_url(info)
 
