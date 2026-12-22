@@ -284,10 +284,12 @@ def _pair_conflict(project_spdx: str, dep_leaf: str) -> tuple[CompatibilityVerdi
                 "and indemnification terms), and a GPL-2.0-only project cannot upgrade "
                 "to GPLv3 to resolve it",
             )
-    if leaf == "GPL-2.0-only" and project_spdx in _GPL3_FAMILY_PROJECT_IDS:
+    if (leaf == "GPL-2.0-only" and project_spdx in _GPL3_FAMILY_PROJECT_IDS) or (
+        leaf == "GPL-1.0-only" and project_spdx in _GPL_FAMILY_PROJECT_IDS
+    ):
         return (
             CompatibilityVerdict.INCOMPATIBLE,
-            f"GPL-2.0-only code cannot be combined into a {project_spdx} work "
+            f"{leaf} code cannot be combined into a {project_spdx} work "
             f"(no 'or later' upgrade clause)",
         )
     if project_spdx in _GPL_FAMILY_PROJECT_IDS:

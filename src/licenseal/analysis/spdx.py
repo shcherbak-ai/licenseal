@@ -2095,6 +2095,10 @@ def _r_license_versions(name: str, bounds: list[tuple[str, str]]) -> str:
     (``GPL (> 2)`` is ``GPL-3.0-or-later``). Any other range is a choice of
     the published versions in it (``MPL (< 2.0)`` is ``MPL-1.0 OR MPL-1.1``),
     and ``UNKNOWN`` when there is none.
+
+    MPL-2.0 is left out beside an earlier version: section 1.5 of the MPL 2.0
+    denies what was also offered under one the combination with GPL code that
+    ``MPL-2.0`` stands for.
     """
     family = _family_abbreviation(name)
     in_range = [
@@ -2107,6 +2111,8 @@ def _r_license_versions(name: str, bounds: list[tuple[str, str]]) -> str:
     ]
     if not in_range:
         return "UNKNOWN"
+    if family == "mpl" and len(in_range) > 1:
+        in_range = [version for version in in_range if version != "2.0"]
     if all(op in (">", ">=") for op, _ in bounds):
         or_later = _LISTED_IDS_BY_LOWERCASE.get(f"{family}-{in_range[0]}-or-later")
         if or_later:

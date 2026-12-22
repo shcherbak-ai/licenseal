@@ -32,6 +32,7 @@ from licenseal.analysis.spdx import (
     collapse_bundled_license_pairs,
     conjoin_licenses,
     normalize_license,
+    normalize_r_license,
 )
 from licenseal.cli import main
 from licenseal.models import (
@@ -1414,6 +1415,38 @@ class TestPairLevelOverrides:
             result = check_compatibility(project, _make_license_info("GPL-2.0-only"))
             assert result.verdict == CompatibilityVerdict.INCOMPATIBLE, project
             assert "upgrade clause" in result.reason
+
+    @pytest.mark.parametrize(
+        "project",
+        [
+            "GPL-2.0-only",
+            "GPL-2.0-or-later",
+            "GPL-3.0-only",
+            "GPL-3.0-or-later",
+            "AGPL-3.0-only",
+            "AGPL-3.0-or-later",
+        ],
+    )
+    def test_gplv1_only_dep_in_a_later_gpl_project_is_violation(self, project):
+        result = check_compatibility(project, _make_license_info("GPL-1.0-only"))
+        assert result.verdict == CompatibilityVerdict.INCOMPATIBLE
+        assert "upgrade clause" in result.reason
+        result = check_compatibility(project, _make_license_info("GPL-1.0-or-later"))
+        assert result.verdict == CompatibilityVerdict.COMPATIBLE
+
+    @pytest.mark.parametrize(
+        "raw, project, verdict",
+        [
+            ("GPL (< 3)", "GPL-2.0-only", CompatibilityVerdict.COMPATIBLE),
+            ("GPL (< 3)", "GPL-3.0-only", CompatibilityVerdict.INCOMPATIBLE),
+            ("GPL (!= 3)", "GPL-3.0-or-later", CompatibilityVerdict.INCOMPATIBLE),
+            ("MPL (>= 1.1)", "GPL-3.0-only", CompatibilityVerdict.INCOMPATIBLE),
+            ("MPL (>= 2.0)", "GPL-3.0-only", CompatibilityVerdict.COMPATIBLE),
+        ],
+    )
+    def test_r_version_range_offers_no_version_the_project_cannot_take(self, raw, project, verdict):
+        result = check_compatibility(project, _make_license_info(normalize_r_license(raw)))
+        assert result.verdict == verdict
 
     def test_gpl_incompatible_weak_copyleft_dep_is_violation(self):
         for dep_id in ("EPL-1.0", "CDDL-1.0", "CDDL-1.1", "MPL-1.1"):

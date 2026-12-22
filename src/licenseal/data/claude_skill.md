@@ -177,10 +177,10 @@ If no pattern fits and the user gives no concrete reason, leave unreviewed.
 
 - **INCOMPATIBLE — pair-level conflict** (`reason` cites the FSF, an "upgrade clause", or "GPLv3-family terms"):
   - These license pairs are legally incompatible even though their risk levels would pass. The dependency's `risk` can even read `permissive`.
-  - **GPLv3-family dependency (`GPL-3.0-*`, `LGPL-3.0-*`, `AGPL-3.0-*`) in a `GPL-2.0-only` project**, or **`GPL-2.0-only` dependency in a `GPL-3.0-*` / `AGPL-3.0-*` project**: version conflict with no upgrade clause to escape it. A deprecated bare ID in a manifest or registry (`GPL-2.0`, `LGPL-3.0`) is read as `-only` and reported that way; only a `+` suffix (`GPL-2.0+`) or an explicit `-or-later` carries the upgrade clause.
+  - **GPLv3-family dependency (`GPL-3.0-*`, `LGPL-3.0-*`, `AGPL-3.0-*`) in a `GPL-2.0-only` project**, **`GPL-2.0-only` dependency in a `GPL-3.0-*` / `AGPL-3.0-*` project**, or **`GPL-1.0-only` dependency in any GPL-family project**: version conflict with no upgrade clause to escape it. A deprecated bare ID in a manifest or registry (`GPL-2.0`, `LGPL-3.0`) is read as `-only` and reported that way; only a `+` suffix (`GPL-2.0+`) or an explicit `-or-later` carries the upgrade clause.
     - Ask: *"Is the project (or the dependency) actually licensed 'or later'?"*
     - The project is → the user fixes the project's manifest; start again from step 1.
-    - A `GPL-2.0-only` dependency in a `GPL-3.0-*` / `AGPL-3.0-*` project is really `-or-later` → reviewable as a detection override, with the `-or-later` ID as `license` and where it was confirmed in `note`.
+    - The `GPL-2.0-only` or `GPL-1.0-only` dependency is really `-or-later` → reviewable as a detection override, with the `-or-later` ID as `license` and where it was confirmed in `note`.
     - A GPLv3-family dependency in a `GPL-2.0-only` project is a violation with or without "or later": leave unreviewed. Neither → leave unreviewed.
   - **`Apache-2.0` dependency in a `GPL-2.0-only` project**: the FSF documents Apache-2.0 as GPLv2-incompatible. Leave unreviewed; the resolution is usually relicensing the project to `GPL-2.0-or-later` / `GPL-3.0` or replacing the dependency. `Apache-2.0 WITH LLVM-exception` is not flagged: that exception waives the conflicting sections for a combination with GPLv2 code.
   - **`EPL-1.0` / `CDDL-*` / `MPL-1.1` dependency in any GPL-family project** (`GPL-2.0-*`, `GPL-3.0-*`, `AGPL-3.0-*`): FSF-documented GPL-incompatible weak copyleft.

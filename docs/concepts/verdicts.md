@@ -49,7 +49,7 @@ Unknown holds three kinds of license:
 
 **Pair-level overrides** strengthen the matrix where two licenses are documented as legally incompatible:
 
-- Violation: a GPLv3-family dependency (`GPL-3.0-*`, `LGPL-3.0-*`, `AGPL-3.0-*`) in a `GPL-2.0-only` project, or a `GPL-2.0-only` dependency in a `GPL-3.0-*` / `AGPL-3.0-*` project.
+- Violation: a GPLv3-family dependency (`GPL-3.0-*`, `LGPL-3.0-*`, `AGPL-3.0-*`) in a `GPL-2.0-only` project, a `GPL-2.0-only` dependency in a `GPL-3.0-*` / `AGPL-3.0-*` project, or a `GPL-1.0-only` dependency in any GPL-family project.
 - Violation: `Apache-2.0` in a `GPL-2.0-only` project.
 - Violation: `EPL-1.0`, `CDDL-*`, or `MPL-1.1` in any GPL-family project (`GPL-2.0-*`, `GPL-3.0-*`, `AGPL-3.0-*`).
 - Warning: `EPL-2.0` in a GPL-family project, because its GPL compatibility depends on a secondary-license designation that package metadata cannot reveal.

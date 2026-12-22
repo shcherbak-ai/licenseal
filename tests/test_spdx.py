@@ -2425,7 +2425,11 @@ class TestNormalizeRLicense:
             ("LGPL (<= 2.0)", "LGPL-2.0-only"),
             ("MPL (< 2.0)", "MPL-1.0 OR MPL-1.1"),
             ("MPL (== 1.1)", "MPL-1.1"),
-            ("Mozilla Public License (>= 1.1)", "MPL-1.1 OR MPL-2.0"),
+            # MPL 2.0 is no way into GPL code for what is offered under an
+            # earlier version as well (its section 1.5).
+            ("Mozilla Public License (>= 1.1)", "MPL-1.1"),
+            ("MPL (>= 1.0)", "MPL-1.0 OR MPL-1.1"),
+            ("MPL (> 1.1)", "MPL-2.0"),
             ("EPL (< 2.0)", "EPL-1.0"),
             ("CeCILL (>= 2)", "CECILL-2.0 OR CECILL-2.1"),
             ("Artistic License (>= 2.0)", "Artistic-2.0"),
