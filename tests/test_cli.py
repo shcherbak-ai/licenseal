@@ -245,23 +245,23 @@ class TestRegistriesUnreachable:
 
     def test_empty_scan_is_not_unreachable(self):
         # No dependencies to resolve is a clean (empty) scan, not an outage.
-        assert _registries_unreachable([], attempted=0, succeeded=0) is False
+        assert _registries_unreachable([], attempted=0, answered=False) is False
 
     def test_no_requests_issued_is_not_unreachable(self):
         # Every dep short-circuited (git / path / workspace spec, or resolved
         # from a lockfile / batch / index): no request was issued, so there
         # was nothing to be unreachable.
         assert (
-            _registries_unreachable([self._info(from_registry=False)], attempted=0, succeeded=0)
+            _registries_unreachable([self._info(from_registry=False)], attempted=0, answered=False)
             is False
         )
 
     def test_reached_but_unresolved_is_not_unreachable(self):
-        # A registry that answered (succeeded > 0) but yielded no license — e.g.
-        # a git-sourced dep whose metadata fetch returned 200 yet matched no
-        # version — is reachable. It must not read as a connectivity failure.
+        # A registry that answered but yielded no license (its metadata matched
+        # no version, or it has no such package) is reachable. It must not read
+        # as a connectivity failure.
         assert (
-            _registries_unreachable([self._info(from_registry=False)], attempted=2, succeeded=1)
+            _registries_unreachable([self._info(from_registry=False)], attempted=2, answered=True)
             is False
         )
 
@@ -269,11 +269,11 @@ class TestRegistriesUnreachable:
         # A partial outage where some deps resolved (via batch / lockfile) but
         # the tail's fetches failed stays on the per-dep UNKNOWN / strict path.
         infos = [self._info(from_registry=True), self._info(from_registry=False)]
-        assert _registries_unreachable(infos, attempted=3, succeeded=0) is False
+        assert _registries_unreachable(infos, attempted=3, answered=False) is False
 
     def test_all_failed_and_nothing_resolved_is_unreachable(self):
         infos = [self._info(from_registry=False), self._info(from_registry=False)]
-        assert _registries_unreachable(infos, attempted=2, succeeded=0) is True
+        assert _registries_unreachable(infos, attempted=2, answered=False) is True
 
 
 class TestCheckCommand:
@@ -1531,6 +1531,103 @@ class TestCheckCommand:
         assert "Could not resolve any of the 1 dependencies" in result.output
         assert "registry request(s) failed" in result.output
 
+    @staticmethod
+    def _private_only(tmp_path: Path) -> None:
+        """A project whose only registry dependency is one no registry has."""
+        root = {"license": "MIT", "dependencies": {"@example/private": "1.0.0"}}
+        (tmp_path / "package.json").write_text(json.dumps(root), encoding="utf-8")
+        packages = {"": root, "node_modules/@example/private": {"version": "1.0.0"}}
+        (tmp_path / "package-lock.json").write_text(
+            json.dumps({"lockfileVersion": 3, "packages": packages}), encoding="utf-8"
+        )
+
+    @respx.mock
+    def test_only_dependency_is_a_package_the_registry_does_not_have(self, tmp_path):
+        # Every request is answered, with 404. That is an UNKNOWN row like any
+        # other: strict fails on it, --no-strict passes it, a review settles it.
+        self._private_only(tmp_path)
+        respx.get(host="registry.npmjs.org").mock(return_value=httpx.Response(404))
+        respx.get(host="api.deps.dev").mock(return_value=httpx.Response(404))
+        args = ["check", "--path", str(tmp_path), "-f", "json"]
+
+        strict = CliRunner().invoke(main, args)
+        assert strict.exit_code == 1
+        (row,) = json.loads(strict.stdout)["dependencies"]
+        assert (row["name"], row["verdict"]) == ("@example/private", "unknown")
+        assert CliRunner().invoke(main, [*args, "--no-strict"]).exit_code == 0
+
+        scaffold = CliRunner().invoke(main, ["init-review-file", "--path", str(tmp_path)])
+        assert scaffold.exit_code == 0, scaffold.output
+        review = tmp_path / "licenseal.review.toml"
+        template = review.read_text(encoding="utf-8")
+        assert 'package = "@example/private"' in template
+        review.write_text(
+            template.replace('license = ""', 'license = "Apache-2.0"'), encoding="utf-8"
+        )
+        reviewed = CliRunner().invoke(main, args)
+        assert reviewed.exit_code == 0, reviewed.output
+        assert json.loads(reviewed.stdout)["summary"]["reviewed"] == 1
+
+    @respx.mock
+    def test_only_dependency_is_a_maven_artifact_the_registries_do_not_have(self, tmp_path):
+        # A POM is fetched as text, and a 404 for it is an answer as well.
+        (tmp_path / "pom.xml").write_text(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>"
+            "<artifactId>app</artifactId><version>1</version><dependencies><dependency>"
+            "<groupId>com.example.internal</groupId><artifactId>lib</artifactId>"
+            "<version>1.0.0</version></dependency></dependencies></project>",
+            encoding="utf-8",
+        )
+        respx.route(method="GET").mock(return_value=httpx.Response(404))
+        result = CliRunner().invoke(
+            main,
+            ["check", "--path", str(tmp_path), "--no-transitive", "--no-strict", "-f", "json"],
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["summary"]["unknown"] == 1
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param({"side_effect": httpx.ConnectError("refused")}, id="no-connection"),
+            pytest.param({"side_effect": httpx.ReadTimeout("slow")}, id="timeout"),
+            pytest.param({"return_value": httpx.Response(503)}, id="server-error"),
+            # What a filtering proxy that inspects TLS answers for a blocked host.
+            pytest.param({"return_value": httpx.Response(403)}, id="refused-by-a-filter"),
+            pytest.param(
+                {"return_value": httpx.Response(200, text="<html>Sign in</html>")},
+                id="page-of-a-captive-portal",
+            ),
+        ],
+    )
+    def test_no_answer_from_any_registry_aborts(self, tmp_path, monkeypatch, failure):
+        monkeypatch.setattr("licenseal.resolvers.http._INITIAL_BACKOFF_SECONDS", 0.0)
+        self._private_only(tmp_path)
+        respx.route(method="GET").mock(**failure)
+        result = CliRunner().invoke(main, ["check", "--path", str(tmp_path), "--no-strict"])
+        assert result.exit_code == 1
+        assert result.stdout == ""
+        assert "Could not resolve any of the 1 dependencies" in result.stderr
+
+    @pytest.mark.no_default_deps_dev_mock
+    @respx.mock
+    def test_an_answer_of_the_license_batch_is_an_answer(self, tmp_path, monkeypatch):
+        # deps.dev answers that it does not know the version; the package's own
+        # registry cannot be reached. That is an outage of one registry.
+        monkeypatch.setattr("licenseal.resolvers.http._INITIAL_BACKOFF_SECONDS", 0.0)
+        self._private_only(tmp_path)
+        key = {"system": "NPM", "name": "@example/private", "version": "1.0.0"}
+        respx.post("https://api.deps.dev/v3alpha/versionbatch").mock(
+            return_value=httpx.Response(200, json={"responses": [{"request": {"versionKey": key}}]})
+        )
+        respx.route(method="GET").mock(side_effect=httpx.ConnectError("refused"))
+        result = CliRunner().invoke(
+            main, ["check", "--path", str(tmp_path), "--no-strict", "-f", "json"]
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["summary"]["unknown"] == 1
+
     @respx.mock
     def test_reachable_but_unresolved_dep_does_not_trip_gate(self, tmp_path):
         # A reachable registry that can't yield a license must NOT be mistaken
@@ -1556,7 +1653,7 @@ class TestCheckCommand:
         runner = CliRunner()
         result = runner.invoke(main, ["check", "--path", str(tmp_path), "--no-transitive"])
         assert result.exit_code == 1
-        assert "Could not reach any package registry" not in result.output
+        assert "Could not resolve any of the" not in result.output
 
     @respx.mock
     def test_json_output(self, tmp_path):
@@ -3401,20 +3498,19 @@ class TestCheckWithUnusableRegistryAnswers:
             pytest.param("..", [], id="dot-segment"),
         ],
     )
-    def test_only_dependency_with_such_a_name_trips_the_nothing_resolved_gate(
-        self, tmp_path, name, requested
-    ):
-        # A failed lookup like any other: with no other dependency and no
-        # answered request, the scan reports that nothing could be resolved.
+    def test_only_dependency_with_such_a_name_is_an_unknown_row(self, tmp_path, name, requested):
+        # The registry answered that it has no such package, or nothing was
+        # asked of it: neither says that the registries cannot be reached.
         (tmp_path / "package.json").write_text(
             json.dumps({"name": "app", "dependencies": {name: "^1.0.0"}}),
             encoding="utf-8",
         )
         misses = respx.get(host="registry.npmjs.org").mock(return_value=httpx.Response(404))
-        result = CliRunner().invoke(main, ["check", "--path", str(tmp_path), "--no-strict"])
-        assert isinstance(result.exception, SystemExit)
-        assert result.exit_code == 1
-        assert "Could not resolve any of the 1 dependencies" in result.output
+        args = ["check", "--path", str(tmp_path), "-f", "json"]
+        lenient = CliRunner().invoke(main, [*args, "--no-strict"])
+        assert lenient.exit_code == 0, lenient.output
+        (row,) = json.loads(lenient.stdout)["dependencies"]
+        assert (row["name"], row["verdict"]) == (name, "unknown")
         assert [call.request.url.raw_path for call in respx.calls] == requested
         assert misses.call_count == len(requested)
 

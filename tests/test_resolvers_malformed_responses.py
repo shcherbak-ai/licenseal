@@ -782,9 +782,7 @@ class TestCoordinateWithNoEncoding:
         assert result.from_registry is False
         assert result.dependency is dep
         assert respx.calls.call_count == 0
-        # Every registry tried counts as a failed lookup, none as answered.
-        assert cache.fetches_attempted >= 1
-        assert cache.fetches_succeeded == 0
+        assert (cache.fetches_attempted, cache.fetches_answered) == (0, 0)
 
     @respx.mock
     @pytest.mark.parametrize(

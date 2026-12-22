@@ -21,7 +21,7 @@ What to do about each is in [Fix a failing check](../guides/fix-a-failing-check.
 
 ## When the scan cannot run
 
-If every registry lookup fails and not one dependency resolves (no network, blocked egress, a registry-wide outage), `check` aborts with an error and a non-zero exit instead of reporting every dependency as `UNKNOWN`, with or without `--no-strict`. The hosts it has to reach are listed under [Network egress](../security/network.md).
+If no registry answers and not one dependency resolves (no network, blocked egress, a registry-wide outage), `check` aborts with an error and a non-zero exit instead of reporting every dependency as `UNKNOWN`, with or without `--no-strict`. A registry that says it has no such package has answered: a private package is an `UNKNOWN` row, even as the only dependency. The hosts it has to reach are listed under [Network egress](../security/network.md).
 
 ## Analysis gaps
 

@@ -338,38 +338,38 @@ def _failing_results(report: AnalysisReport, strict: bool) -> list[Compatibility
 
 
 def _registries_unreachable(
-    license_infos: list[LicenseInfo], *, attempted: int, succeeded: int
+    license_infos: list[LicenseInfo], *, attempted: int, answered: bool
 ) -> bool:
-    """Return whether every registry lookup failed and nothing resolved.
+    """Return whether no registry answered the scan and nothing resolved.
 
     True only when the scan issued at least one registry request, *not one*
-    returned usable data, and *not one* dependency resolved from any source.
+    got an answer, and *not one* dependency resolved from any source.
     That is a tooling failure ("the scan couldn't run") — no network, a proxy /
     firewall blocking egress, or a registry-wide outage — not a license finding,
     so it is handled as a hard error regardless of ``--strict``. Otherwise the
     whole dependency set would render as UNKNOWN and pass silently under
     ``--no-strict``: a green CI that audited nothing.
 
-    The fetch counts, not ``from_registry`` alone, are what make this safe: a
-    project whose only deps are unresolvable in principle (git / path / workspace
-    specs, or a metadata fetch that returned 200 but matched no version) also has
-    every ``from_registry`` False, yet the registry answered. ``succeeded > 0``
-    catches that reached-but-unresolved case; ``attempted == 0`` catches the
+    What the registries answered, not ``from_registry`` alone, is what makes this
+    safe: a project whose only deps are unresolvable in principle (git / path /
+    workspace specs, a private package, or a metadata fetch that returned 200 but
+    matched no version) also has every ``from_registry`` False, yet the registry
+    answered. ``answered`` is that reached-but-unresolved case: a usable body, or
+    a 404, which says that the registry has no such package
+    (``RegistryCache.fetches_answered``). ``attempted == 0`` catches the
     issued-no-request case (deps short-circuited, or resolved from a lockfile /
     batch / index with no per-dep fetch); and the ``from_registry`` guard keeps a
     partial outage — some deps resolved via the batch, the tail's per-package
     fetches failed — on the normal per-dep UNKNOWN / strict path instead of
     failing the whole scan.
 
-    A failed fetch here is any that returned no usable body — a connection
-    error, a timeout, or a persistent 4xx/5xx alike. Distinguishing a genuine
-    connection failure from a registry that answered with an error (so the
-    message could name the precise cause) is a deliberate follow-up; for the
-    gate decision the outcome is the same — nothing was audited.
+    Any other failed fetch is no answer: a connection error, a timeout, a server
+    error after the retries, a body that cannot be read, and a refusal such as
+    403, which a filtering proxy gives in the registry's place.
     """
     if not license_infos:
         return False
-    if attempted == 0 or succeeded > 0:
+    if attempted == 0 or answered:
         return False
     return not any(li.from_registry for li in license_infos)
 
@@ -1026,19 +1026,19 @@ def _resolve_license_infos(
                     err=True,
                 )
             # Wholesale-unreachability gate. The pool has joined, so the cache
-            # counters are final. If every registry request failed and nothing
-            # resolved, the scan didn't *run* — abort with a hard error (same
-            # tier as a refused request) rather than emit a report of
-            # all-UNKNOWN that would pass under --no-strict.
+            # counters are final. If no registry answered, the deps.dev batch
+            # included, and nothing resolved, the scan didn't *run* — abort with
+            # a hard error (same tier as a refused request) rather than emit a
+            # report of all-UNKNOWN that would pass under --no-strict.
             if _registries_unreachable(
                 results,
                 attempted=registry_cache.fetches_attempted,
-                succeeded=registry_cache.fetches_succeeded,
+                answered=registry_cache.fetches_answered > 0 or any(batch_caches.values()),
             ):
                 raise click.ClickException(
                     f"Could not resolve any of the {len(results)} dependencies: all "
                     f"{registry_cache.fetches_attempted} registry request(s) failed. The "
-                    "package registries are unreachable or not responding — typically no "
+                    "package registries are unreachable or not responding: typically no "
                     "network connectivity, a proxy or firewall blocking egress, or a "
                     "registry outage. Refusing to report every dependency as UNKNOWN from "
                     f"a scan that resolved nothing.\n{_REGISTRY_HOSTS_HINT}"

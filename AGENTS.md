@@ -219,7 +219,7 @@ A direct dependency must resolve to one version in both modes: the registry walk
 - Violations always fail, with or without `--no-strict`.
 - Warnings, unknowns, and analysis gaps fail in strict mode, the default; `--no-strict` stops them failing.
 - A reviewed dep (a `licenseal.review.toml` entry applied) never fails, whatever its verdict. It is re-classified by its reviewed license and counted under that verdict.
-- When every registry request fails and not one dependency resolves, `check` aborts with a `ClickException` in either mode (`_registries_unreachable` in `cli.py`, fed by `RegistryCache`'s per-scan fetch tallies). A partial failure (at least one dep resolved, or any fetch returned data) stays on the per-dep UNKNOWN path.
+- When no registry request gets an answer and not one dependency resolves, `check` aborts with a `ClickException` in either mode (`_registries_unreachable` in `cli.py`, fed by `RegistryCache`'s per-scan fetch tallies). A usable body is an answer, and so is a 404, which a private package gets; a refusal (403), a server error, and a failed connection are none. A partial failure (at least one dep resolved, or any request answered) stays on the per-dep UNKNOWN path.
 
 **Analysis gaps.** An analysis gap is something the scan could not read: a manifest or lockfile that could not be read, decoded, or parsed, a directory that could not be traversed, a reference to another file that was not followed, a value of a type its format does not allow, a requirement or a computed dependency list that could not be read, or a lockfile that cannot be used.
 

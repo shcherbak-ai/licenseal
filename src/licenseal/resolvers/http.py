@@ -678,7 +678,9 @@ def fetch_go_mod_text(url: str, client: httpx.Client) -> dict[str, str] | None:
     return fetch_registry_text(url, client)
 
 
-def fetch_registry_text(url: str, client: httpx.Client) -> dict[str, str] | None:
+def fetch_registry_text(
+    url: str, client: httpx.Client, *, not_found: set[str] | None = None
+) -> dict[str, str] | None:
     """Fetch raw text from a URL and wrap it for ``RegistryCache`` compatibility.
 
     Generic text-mode fetcher: returns ``{"text": "<body>"}`` on success,
@@ -686,7 +688,8 @@ def fetch_registry_text(url: str, client: httpx.Client) -> dict[str, str] | None
     :func:`fetch_registry_json`; overrides the client's default
     ``Accept: application/json`` to ``*/*`` so registries that serve XML
     or plain text don't 406. Used for raw POM XML from Maven Central and
-    raw go.mod text from the Go module proxy.
+    raw go.mod text from the Go module proxy. As in :func:`fetch_registry_json`,
+    ``url`` is added to ``not_found`` when the lookup ends on a 404.
     """
     if not _is_sendable(url):
         return None
@@ -706,6 +709,8 @@ def fetch_registry_text(url: str, client: httpx.Client) -> dict[str, str] | None
                 try:
                     response.raise_for_status()
                 except httpx.HTTPStatusError:
+                    if response.status_code == 404 and not_found is not None:
+                        not_found.add(url)
                     return None
 
                 text = _read_capped_text(response)
@@ -1428,16 +1433,16 @@ class RegistryCache:
         self._lock = threading.Lock()
         # Registry-reachability tallies, counted once per *owned* fetch (waiters
         # served from the cache don't re-count). ``fetches_attempted`` is every
-        # request that ran the retry loop to completion; ``fetches_succeeded``
-        # is the subset that returned a usable body (a 404 / 5xx / connection
-        # failure leaves them equal-but-for-one). The CLI reads these after
+        # request that ran the retry loop to completion; ``fetches_answered``
+        # is the subset that got an answer: a usable body, or a 404, which says
+        # that the registry has no such resource. The CLI reads these after
         # resolution to tell a wholesale connectivity failure (requests issued,
-        # none succeeded) from a scan that simply had nothing registry-
-        # resolvable to look up (no requests issued at all). Repeat URLs and
-        # short-circuited deps (git/path specs, batch/lockfile hits) never reach
-        # here, so they can't skew the ratio.
+        # none answered) from a scan that simply had nothing registry-
+        # resolvable to look up (no requests issued at all). Repeat URLs,
+        # short-circuited deps (git/path specs, batch/lockfile hits), and a URL
+        # that is never sent (``_is_sendable``) are not counted.
         self.fetches_attempted = 0
-        self.fetches_succeeded = 0
+        self.fetches_answered = 0
         # Per-host breakdown of ``fetches_attempted``, for the end-of-scan
         # traffic summary: a slow scan should explain itself (a large
         # crates.io count means the 1 req/s fallback tail dominated; a large
@@ -1449,9 +1454,9 @@ class RegistryCache:
         # ``rate_limits.abandoned`` after resolution to explain the lookups
         # that came back empty because a host was still rate limiting.
         self.rate_limits = RateLimitReport(on_rate_limit_pause)
-        # URLs a JSON or sidecar fetch ended on HTTP 404 for. A failed fetch
-        # returns ``None`` whatever its cause; this keeps the one cause that
-        # says the registry has no such resource (see :meth:`not_found`).
+        # URLs a fetch ended on HTTP 404 for. A failed fetch returns ``None``
+        # whatever its cause; this keeps the one cause that says the registry
+        # has no such resource (see :meth:`not_found`).
         self._not_found: set[str] = set()
 
     def fetch(self, url: str, client: httpx.Client) -> dict | None:
@@ -1472,12 +1477,11 @@ class RegistryCache:
     def not_found(self, url: str) -> bool:
         """Whether the registry answered a fetch of ``url`` with HTTP 404.
 
-        Told for :meth:`fetch` and :meth:`fetch_pep658`. True says the
-        registry has no such resource. False says nothing of the kind: the
-        fetch succeeded, was never made, or failed some other way (a retry
-        budget spent on server errors or on a connection that could not be
-        made, another error status, a body that could not be read), and after
-        such a failure the resource may well exist.
+        True says the registry has no such resource. False says nothing of the
+        kind: the fetch succeeded, was never made, or failed some other way (a
+        retry budget spent on server errors or on a connection that could not
+        be made, another error status, a body that could not be read), and
+        after such a failure the resource may well exist.
         """
         return url in self._not_found
 
@@ -1501,7 +1505,7 @@ class RegistryCache:
         a URL is at most one cache entry regardless of which method
         fetched it.
         """
-        return self._fetch(url, client, fetch_registry_text)
+        return self._fetch(url, client, partial(fetch_registry_text, not_found=self._not_found))
 
     def _fetch(
         self,
@@ -1545,10 +1549,11 @@ class RegistryCache:
             event.set()
             raise
         with self._lock:
-            self.fetches_attempted += 1
-            self.fetches_by_host[urlsplit(url).hostname or "?"] += 1
-            if data is not None:
-                self.fetches_succeeded += 1
+            if _is_sendable(url):
+                self.fetches_attempted += 1
+                self.fetches_by_host[urlsplit(url).hostname or "?"] += 1
+            if data is not None or url in self._not_found:
+                self.fetches_answered += 1
             self._results[url] = data
             self._done.add(url)
         event.set()

@@ -487,7 +487,7 @@ class TestBodyThatIsNotAJsonObject:
         assert {url: route.call_count for url, route in routes.items()} == dict.fromkeys(
             _JSON_ENDPOINTS, 1
         )
-        assert (cache.fetches_attempted, cache.fetches_succeeded) == (len(_JSON_ENDPOINTS), 0)
+        assert (cache.fetches_attempted, cache.fetches_answered) == (len(_JSON_ENDPOINTS), 0)
 
     @respx.mock
     @pytest.mark.parametrize("body", _NOT_A_JSON_OBJECT)
@@ -568,7 +568,7 @@ class TestUrlTheClientRefusesToBuild:
             assert cache.fetch(json_url, client) is None
             assert cache.fetch_text(text_url, client) is None
         assert respx.calls.call_count == 0
-        assert (cache.fetches_attempted, cache.fetches_succeeded) == (2, 0)
+        assert (cache.fetches_attempted, cache.fetches_answered) == (2, 0)
 
     @respx.mock
     def test_lone_surrogate_through_the_cache_is_a_cached_failed_lookup(self):
@@ -580,8 +580,9 @@ class TestUrlTheClientRefusesToBuild:
             assert cache.fetch(json_url, client) is None
             assert cache.fetch_text(text_url, client) is None
         assert respx.calls.call_count == 0
-        assert (cache.fetches_attempted, cache.fetches_succeeded) == (2, 0)
-        assert cache.fetches_by_host == {"registry.npmjs.org": 1, "proxy.golang.org": 1}
+        # Nothing was sent, so no registry had a chance to answer.
+        assert (cache.fetches_attempted, cache.fetches_answered) == (0, 0)
+        assert cache.fetches_by_host == {}
 
     def test_quote_coordinate_percent_encodes(self):
         assert registry_http.quote_coordinate("a b/c+d") == "a%20b%2Fc%2Bd"
@@ -643,8 +644,9 @@ class TestUrlWithADotSegment:
             assert cache.fetch(url, client) is None
         assert respx.calls.call_count == 0
         assert fake_registry_clock.sleeps == []
-        # Cached like any other failed lookup, and never as a 404.
-        assert (cache.fetches_attempted, cache.fetches_succeeded) == (1, 0)
+        # Cached like any other failed lookup, never as a 404, and not counted
+        # as a request.
+        assert (cache.fetches_attempted, cache.fetches_answered) == (0, 0)
         assert cache.not_found(url) is False
 
     @respx.mock
@@ -766,7 +768,7 @@ class TestTextBodyCharset:
         with httpx.Client() as client:
             assert cache.fetch_text(self._POM_URL, client) is None
             assert registry_http.fetch_pep658_metadata(sidecar, client) is None
-        assert (cache.fetches_attempted, cache.fetches_succeeded) == (1, 0)
+        assert (cache.fetches_attempted, cache.fetches_answered) == (1, 0)
 
     @respx.mock
     def test_utf16_charset_on_a_body_without_a_bom_does_not_raise(self):
@@ -841,7 +843,7 @@ class TestTextBodyCharset:
             assert cache.fetch_text(self._POM_URL, client) is None
             assert cache.fetch_text(nuspec, client) is None
             assert cache.fetch_pep658(sidecar, client) is None
-        assert (cache.fetches_attempted, cache.fetches_succeeded) == (2, 0)
+        assert (cache.fetches_attempted, cache.fetches_answered) == (2, 0)
 
 
 @pytest.mark.parametrize(
