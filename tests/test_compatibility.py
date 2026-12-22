@@ -1074,6 +1074,34 @@ class TestListWithAnUnrecognizedEntry:
         assert choice.license_info.license_id == "GPL-3.0-only OR MIT"
         assert choice.verdict == CompatibilityVerdict.COMPATIBLE
 
+    @pytest.mark.parametrize("separator", [", ", "/", " / "])
+    def test_list_of_any_length_is_judged_once(self, separator):
+        # Joined with ``AND``, the entries are longer than one declared
+        # expression may be.
+        permissive = ["0BSD", "AFL-3.0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0"]
+        permissive += ["CC0-1.0", "CC-BY-4.0", "ISC", "MIT", "NCSA", "OFL-1.1", "PostgreSQL"]
+        permissive += ["PSF-2.0", "Unlicense", "Zlib", "MPL-2.0"]
+        raw = separator.join([*permissive, "acme terms"])
+        assert len(" AND ".join(permissive)) > 200
+        result = self._check("MIT", raw)
+        assert result.verdict == CompatibilityVerdict.UNKNOWN
+        assert "did not resolve to a recognized license" in result.reason
+        # A violation in a list as long is still one.
+        copyleft = ["AGPL-3.0-only", "AGPL-3.0-or-later", "GPL-2.0-only", "GPL-2.0-or-later"]
+        copyleft += ["GPL-3.0-only", "GPL-3.0-or-later", "OSL-1.0", "OSL-2.0", "OSL-2.1", "OSL-3.0"]
+        copyleft += ["RPL-1.1", "RPL-1.5", "EUPL-1.0", "EUPL-1.1"]
+        assert len(" AND ".join(copyleft)) > 200
+        violation = self._check("MIT", separator.join([*copyleft, "acme terms"]))
+        assert violation.verdict == CompatibilityVerdict.INCOMPATIBLE
+
+    def test_short_list_whose_entries_are_names_of_several_licenses(self):
+        # Under 70 characters as declared, and over 200 once each name is
+        # written as the licenses it stands for.
+        raw = "gpl, lgpl, agpl, mpl, epl, cddl+gpl, apache, bsd, psf, zpl, cc0, x y"
+        result = self._check("MIT", raw)
+        assert result.verdict == CompatibilityVerdict.UNKNOWN
+        assert result.license_info.license_id == "UNKNOWN"
+
     @pytest.mark.parametrize(
         "declared, extra_args, exit_code, verdict, risk",
         [

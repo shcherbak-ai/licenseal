@@ -1258,7 +1258,7 @@ def unresolved_list_readings(raw: str) -> tuple[str, str]:
     items = sorted(set(found[0][1]), key=str.lower)
     if len(items) < 2:
         return "", ""
-    return _canon(" OR ".join(items)), normalize_license(and_join_licenses(items))
+    return _canon(" OR ".join(items)), _canon(and_join_licenses(items))
 
 
 def read_license_array(entries: Iterable[str]) -> tuple[str, str]:

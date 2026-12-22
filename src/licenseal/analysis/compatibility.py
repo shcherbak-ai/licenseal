@@ -482,15 +482,17 @@ def _check_compat(
     project_risk: RiskLevel,
     license_info: LicenseInfo,
 ) -> CompatibilityResult:
-    """Internal compatibility check with pre-computed project risk."""
+    """Internal compatibility check with pre-computed project risk.
+
+    Settles which expressions the license is judged as, and leaves each one
+    to :func:`_judge`, which never reads the declared string again: a
+    reading cannot lead back here, whatever the string holds.
+    """
     # A license list whose source does not say whether its entries are
     # alternatives is judged under both readings. A reviewed license is an
     # explicit expression and is judged as written.
     if license_info.all_apply_license_id and not license_info.reviewed:
         return _check_both_readings(project_spdx, project_risk, license_info)
-
-    dep_license = license_info.effective_license_id
-    is_dev = license_info.dependency.group == DependencyGroup.DEV
 
     # A declared string that is a malformed expression did not normalize, but
     # the licenses it names still bind: it is judged as all of them applying
@@ -500,7 +502,7 @@ def _check_compat(
     if license_info.is_unknown:
         conjunction = malformed_expression_conjunction(license_info.license_raw or "")
         if conjunction:
-            judged = _check_compat(
+            judged = _judge(
                 project_spdx, project_risk, replace(license_info, license_id=conjunction)
             )
             if judged.verdict == CompatibilityVerdict.INCOMPATIBLE:
@@ -541,10 +543,12 @@ def _check_compat(
     # strict mode, and there the unread operand may be a license the project
     # could have taken. Only a violation replaces the result the string has
     # below, so this reading never lowers a verdict.
-    if not license_info.reviewed and (license_info.is_unknown or dep_license == "Proprietary"):
+    if not license_info.reviewed and (
+        license_info.is_unknown or license_info.license_id == "Proprietary"
+    ):
         conjunction = unresolved_operand_expression(license_info.license_raw or "")
         if conjunction:
-            judged = _check_compat(
+            judged = _judge(
                 project_spdx, project_risk, replace(license_info, license_id=conjunction)
             )
             if judged.verdict == CompatibilityVerdict.INCOMPATIBLE:
@@ -554,6 +558,18 @@ def _check_compat(
                     verdict=judged.verdict,
                     reason=_unresolved_operand_reason(license_info, judged.reason),
                 )
+
+    return _judge(project_spdx, project_risk, license_info)
+
+
+def _judge(
+    project_spdx: str,
+    project_risk: RiskLevel,
+    license_info: LicenseInfo,
+) -> CompatibilityResult:
+    """Judge the effective license of ``license_info`` as the expression it is."""
+    dep_license = license_info.effective_license_id
+    is_dev = license_info.dependency.group == DependencyGroup.DEV
 
     # Proprietary deps short-circuit the matrix: every proprietary license
     # carries custom commercial terms (paid use, no-redistribution, royalties,
@@ -716,20 +732,14 @@ def _check_both_readings(
     the list as a choice would report. When they differ, electing either
     one would be a guess: the verdict is UNKNOWN and the reason names both.
     """
-    choice = _check_compat(
-        project_spdx, project_risk, replace(license_info, all_apply_license_id="")
-    )
-    all_apply = _check_compat(
+    choice = _judge(project_spdx, project_risk, license_info)
+    all_apply = _judge(
         project_spdx,
         project_risk,
-        replace(
-            license_info,
-            license_id=license_info.all_apply_license_id,
-            all_apply_license_id="",
-        ),
+        replace(license_info, license_id=license_info.all_apply_license_id),
     )
     if choice.verdict == all_apply.verdict:
-        return replace(choice, license_info=license_info)
+        return choice
     return CompatibilityResult(
         license_info=license_info,
         risk_level=choice.risk_level,
