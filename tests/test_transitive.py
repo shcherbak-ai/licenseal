@@ -8696,15 +8696,20 @@ class TestHexLockfileFirstPath:
         assert set(by_name) == {"phoenix", "plug", "dev_tool", "my_fork"}
         assert by_name["plug"].depth == 1
         assert by_name["plug"].direct_ancestors == ("phoenix",)
-        assert by_name["dev_tool"].group == DependencyGroup.DEV
+        # What the fork requires is not in the lockfile, and can be any package of it.
+        assert by_name["dev_tool"].group == DependencyGroup.PROD
         # git-sourced direct dep: depth 0, with the repository and locked commit.
         assert by_name["my_fork"].depth == 0
         assert by_name["my_fork"].origin == "git+https://github.com/me/my_fork.git@sha"
         assert by_name["my_fork"].source == "mix.exs"
 
     def test_dev_only_chain_dropped_under_no_dev(self, tmp_path):
-        (tmp_path / "mix.exs").write_text(_HEX_MIX_EXS)
-        (tmp_path / "mix.lock").write_text(_HEX_MIX_LOCK)
+        (tmp_path / "mix.exs").write_text(
+            _HEX_MIX_EXS.replace(',\n      {:my_fork, github: "me/my_fork"}', "")
+        )
+        (tmp_path / "mix.lock").write_text(
+            "".join(line for line in _HEX_MIX_LOCK.splitlines(True) if ":git" not in line)
+        )
         from licenseal.discovery import discover_all_dependencies
 
         direct_deps, _ = discover_all_dependencies(tmp_path)
@@ -8713,8 +8718,7 @@ class TestHexLockfileFirstPath:
                 direct_deps, tmp_path, include_dev=False, max_depth=50, client=client
             )
         names = {d.name for d in deps if d.ecosystem == Ecosystem.HEX}
-        assert "dev_tool" not in names
-        assert {"phoenix", "plug", "my_fork"} <= names
+        assert names == {"phoenix", "plug"}
 
     @respx.mock
     def test_manifest_only_falls_back_to_hex_pm(self, tmp_path):
@@ -10045,3 +10049,72 @@ class TestDependencyThatAManifestHides:
             "hidden": (self.DEV, 1),
             "test_tool": (self.DEV, 0),
         }
+
+
+class TestRequirementsThatAMixLockDoesNotList:
+    """What a git or a path dependency requires is locked, and not said to be its own.
+
+    ``leaf`` is known to be needed by the test dependency ``tool`` only.
+    """
+
+    _LOCK = (
+        '%{{\n  {}"leaf": {{:hex, :leaf, "1.0.0", "h", [:mix], [], "hexpm", "h"}},\n'
+        '  "tool": {{:hex, :tool, "1.0.0", "h", [:mix], '
+        '[{{:leaf, "~> 1.0", [hex: :leaf]}}], "hexpm", "h"}},\n}}\n'
+    )
+    _GIT = '"lib": {:git, "https://git.example.org/team/lib.git", "abc", []},\n  '
+    _HEX = '"lib": {:hex, :lib, "1.0.0", "h", [:mix], [], "hexpm", "h"},\n  '
+
+    @staticmethod
+    def _mix_exs(entries: str) -> str:
+        return (
+            "defmodule App.MixProject do\n  use Mix.Project\n"
+            f"  def project, do: [app: :app, deps: deps()]\n  defp deps, do: [{entries}]\nend\n"
+        )
+
+    @staticmethod
+    def _groups(root: Path) -> dict[str, str]:
+        """``name: group`` of each locked row, which a scan without ``--dev`` must agree with."""
+        rows, production = (_resolve(root, include_dev=dev)[0] for dev in (True, False))
+        assert production == {row for row in rows if row[2] == DependencyGroup.PROD}
+        return {name: group.value for name, _version, group in rows if name != "lib"}
+
+    @pytest.mark.parametrize(
+        ("lib", "locked"),
+        [
+            ('{:lib, git: "https://git.example.org/team/lib.git"}', _GIT),
+            ('{:lib, path: "../../lib"}', ""),
+            ('{:lib, path: "vendor/lib"}', ""),
+            # A path dependency was taken from hex.pm before.
+            ('{:lib, path: "../../lib"}', _HEX),
+            # The options are computed, and the lockfile has no entry.
+            ('{:lib, path: System.get_env("LIB")}', ""),
+            ('{:lib, "~> 1.0", lib_options()}', ""),
+        ],
+        ids=["git", "path", "skipped-directory", "stale-entry", "computed-path", "computed"],
+    )
+    @pytest.mark.parametrize("manifest", ["mix.exs", "apps/web/mix.exs"])
+    def test_nothing_is_dev_while_production_needs_them(self, tmp_path, lib, locked, manifest):
+        project = tmp_path / "project"
+        _write(project / "vendor/lib/mix.exs", self._mix_exs(""))
+        _write(project / manifest, self._mix_exs(f'{lib}, {{:tool, "~> 1.0", only: :test}}'))
+        _write(project / "mix.lock", self._LOCK.format(locked))
+        assert self._groups(project) == {"leaf": "prod", "tool": "prod"}
+
+    @pytest.mark.parametrize(
+        ("lib", "locked"),
+        [
+            ('{:lib, git: "https://git.example.org/team/lib.git", only: :test}', _GIT),
+            ('{:lib, path: "../../lib", only: :test}', ""),
+            ('{:lib, path: "lib"}', ""),
+            ('{:lib, "~> 1.0"}', _HEX),
+            ('{:lib, "~> 1.0", lib_options()}', _HEX),
+        ],
+        ids=["dev-git", "dev-path", "own-code", "registry", "computed-and-locked"],
+    )
+    def test_groups_are_told_apart_otherwise(self, tmp_path, lib, locked):
+        project = tmp_path / "project"
+        _write(project / "lib/mix.exs", self._mix_exs(""))
+        _write(project / "mix.exs", self._mix_exs(f'{lib}, {{:tool, "~> 1.0", only: :test}}'))
+        _write(project / "mix.lock", self._LOCK.format(locked))
+        assert self._groups(project) == {"leaf": "dev", "tool": "dev"}

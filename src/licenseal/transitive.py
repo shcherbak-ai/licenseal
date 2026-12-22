@@ -926,10 +926,23 @@ def resolve_transitive(
     rebar_locks = find_rebar_lockfiles(project_path, exclude_paths=exclude_paths)
     if mix_locks or rebar_locks:
         hex_workspace = workspace_hex_names(project_path, exclude_paths=exclude_paths)
-        direct_hex_names = {d.identity for d in direct_deps if d.ecosystem == Ecosystem.HEX}
-        dev_direct_hex_names = _collect_hex_dev_direct_names(
-            [d for d in direct_deps if d.ecosystem == Ecosystem.HEX]
-        )
+        direct_hex = [d for d in direct_deps if d.ecosystem == Ecosystem.HEX]
+        direct_hex_names = {d.identity for d in direct_hex}
+        dev_direct_hex_names = _collect_hex_dev_direct_names(direct_hex)
+
+        # Mix writes no ``mix.lock`` entry for a ``path:`` dependency. One whose
+        # source the mix.exs does not say in full can be on a path.
+        path_deps = [
+            d
+            for d in direct_hex
+            if d.origin and not is_remote(d.origin) and Path(d.source).name == "mix.exs"
+        ]
+        # What a production one requires is among the packages of the lockfiles,
+        # and nothing says which they are. One dep can stand for the same line
+        # of several manifests, so its ``source`` does not tell which lockfile.
+        production_paths = [d for d in path_deps if d.group == DependencyGroup.PROD]
+        on_a_path = any(d.origin != UNRECORDED for d in production_paths)
+        unlocated = {d.identity for d in production_paths if d.origin == UNRECORDED}
 
         locked = []
         partly_read = partly_read_files("mix.exs")
@@ -938,12 +951,15 @@ def resolve_transitive(
             # requires. While a mix.exs beside or below it can hide one, what
             # only a dev dependency is known to need can be that one: nothing
             # in the lockfile is DEV.
-            hides_a_root = any(mix_lock.parent in mix_exs.parents for mix_exs in partly_read)
+            hides_a_root = on_a_path or any(
+                mix_lock.parent in mix_exs.parents for mix_exs in partly_read
+            )
             locked.extend(
                 parse_mix_lock(
                     mix_lock,
                     direct_names=direct_hex_names,
                     dev_direct_names=set() if hides_a_root else dev_direct_hex_names,
+                    unlocated=unlocated,
                     include_dev=include_dev,
                     scan_root=project_path,
                 )
@@ -957,16 +973,10 @@ def resolve_transitive(
         )
         out.extend(locked)
 
-        def _mix_path_dep_is_locked(dep: Dependency) -> bool:
-            # Mix writes no ``mix.lock`` entry for a ``path:`` dependency.
-            return (
-                bool(dep.origin)
-                and not is_remote(dep.origin)
-                and Path(dep.source).name == "mix.exs"
-                and _lockfile_stands_for(dep, project_path, mix_locks)
-            )
+        def _is_locked_path_dep(dep: Dependency) -> bool:
+            return dep in path_deps and _lockfile_stands_for(dep, project_path, mix_locks)
 
-        out.extend(_walk_uncovered(Ecosystem.HEX, locked, set(), rowless=_mix_path_dep_is_locked))
+        out.extend(_walk_uncovered(Ecosystem.HEX, locked, set(), rowless=_is_locked_path_dep))
         record_locked_scripts(project_path, exclude_paths=exclude_paths, include_dev=include_dev)
         handled.add(Ecosystem.HEX)
 

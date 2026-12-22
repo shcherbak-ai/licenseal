@@ -26,12 +26,18 @@ is the DEV-root for reverse-BFS propagation through the lock's edge graph (a dep
 reachable from any PROD root is PROD; otherwise from a DEV root is DEV;
 otherwise — an orphan — PROD by conservative default, with what it requires).
 
+Mix locks what a git dependency requires without saying that it does: only a
+``:hex`` tuple has a list of requirements. While production needs a package
+whose requirements are not listed, any other can be one of them, and every
+package is PROD.
+
 A name that the map holds twice, as an unfinished merge leaves it, has a row for
 each version and source.
 """
 
 from __future__ import annotations
 
+from collections.abc import Set
 from pathlib import Path
 from typing import NamedTuple
 
@@ -64,13 +70,14 @@ class _Locked(NamedTuple):
     ``hex_name`` is the name of the package on hex.pm, which differs from the
     lock key when the dep was renamed via ``hex:`` in ``mix.exs``. Only a
     ``:hex`` entry has one, with a version and an empty origin. The origin is
-    ``None`` for a path that the scan reads.
+    ``None`` for a path that the scan reads. ``children`` is ``None`` for an
+    entry that does not list what its package requires.
     """
 
     hex_name: str
     version: str
     origin: str | None
-    children: tuple[str, ...] = ()
+    children: tuple[str, ...] | None = None
 
 
 def find_mix_lockfiles(
@@ -112,16 +119,19 @@ def _key_and_value(code: Code, start: int, end: int) -> tuple[str, Range]:
     return key.text if key.readable else "", value
 
 
-def _children(code: Code, parts: list[Range]) -> tuple[str, ...]:
+def _children(code: Code, parts: list[Range]) -> tuple[str, ...] | None:
     """The names in the ``{:child, "req", [opts]}`` tuples of the lists among ``parts``.
 
-    A ``:hex`` tuple holds a list of build tools as well (``[:mix]``), whose
-    elements are not tuples.
+    A ``:hex`` tuple holds a list of build tools before it (``[:mix]``), whose
+    elements are not tuples. ``None`` when that is its only list, or it has
+    none, as Hex wrote its first lockfiles.
     """
+    lists = [(start, end) for start, end in parts if code.enclosed(start, end, "[")]
+    if len(lists) < 2:
+        return None
     children = (
         tuple_parts(code, *element)
-        for start, end in parts
-        if code.enclosed(start, end, "[")
+        for start, end in lists
         for element in code.split(start + 1, end - 1)
     )
     names = (read_atom(code, *child[0]) for child in children if child)
@@ -162,6 +172,7 @@ def parse_mix_lock(
     *,
     direct_names: set[str],
     dev_direct_names: set[str],
+    unlocated: Set[str] = frozenset(),
     include_dev: bool,
     scan_root: Path | None = None,
 ) -> list[Dependency]:
@@ -172,6 +183,8 @@ def parse_mix_lock(
     declared only in ``:dev`` / ``:test`` (``only:``) envs. Both feed the
     reverse-BFS that attributes group + direct ancestors per package. With
     ``include_dev=False`` the DEV-attributed entries are filtered out.
+    ``unlocated`` names the production dependencies whose source could not be
+    read. One without an entry is on a path, for which Mix writes none.
 
     ``scan_root`` is the scanned directory, the lockfile's own directory when
     omitted. A ``:path`` entry that the scan reads gets no row.
@@ -186,6 +199,9 @@ def parse_mix_lock(
     # project.
     specs: dict[tuple[str, str, str, str | None], None] = {}
     edges: dict[str, set[str]] = {}
+    # The packages whose requirements the lockfile does not list. Those of a
+    # path that the scan reads are in its own mix.exs.
+    unlisted: set[str] = set()
     code = read_elixir(text)
     entries = _map_entries(path, code)
     read = 0
@@ -203,7 +219,9 @@ def parse_mix_lock(
         # Empty when not renamed.
         reg_name = locked.hex_name if _key(locked.hex_name) != normalized else ""
         specs[name, reg_name, locked.version, locked.origin] = None
-        edges.setdefault(normalized, set()).update(_key(child) for child in locked.children)
+        edges.setdefault(normalized, set()).update(map(_key, locked.children or ()))
+        if locked.children is None and locked.origin is not None:
+            unlisted.add(normalized)
 
     record_unread_entries(path, len(entries), read, _UNREAD_ENTRY)
     if not specs:
@@ -213,6 +231,8 @@ def parse_mix_lock(
     production = production_nodes(
         edges, name_case, direct_names - dev_direct_names, dev_direct_names
     )
+    if not (production.isdisjoint(unlisted) and unlocated <= name_case.keys()):
+        production = set(name_case)
 
     # Every root with a row in the report: without the dev dependencies, none
     # that only they need.

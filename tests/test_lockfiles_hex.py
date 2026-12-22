@@ -86,10 +86,18 @@ class TestMixLockLineThatTookForever:
         assert [d.name for d in deps] == names
 
 
+def _lock_without_the_fork(tmp_path: Path) -> Path:
+    """The simple fixture's mix.lock without its git entry, which lists no requirements."""
+    lines = (_FIXTURES / "simple" / "mix.lock").read_text().splitlines(keepends=True)
+    path = tmp_path / "mix.lock"
+    path.write_text("".join(line for line in lines if ":git" not in line))
+    return path
+
+
 class TestParseMixLock:
-    def test_prod_specs_no_dev_excluded(self):
+    def test_prod_specs_no_dev_excluded(self, tmp_path):
         deps = parse_mix_lock(
-            _FIXTURES / "simple" / "mix.lock",
+            _lock_without_the_fork(tmp_path),
             direct_names=_direct_names(),
             dev_direct_names=_dev_direct_names(),
             include_dev=False,
@@ -110,9 +118,9 @@ class TestParseMixLock:
         assert "ex_doc" not in names
         assert "bunt" not in names  # transitive of dev-only credo
 
-    def test_dev_included_when_flag_set(self):
+    def test_dev_included_when_flag_set(self, tmp_path):
         deps = parse_mix_lock(
-            _FIXTURES / "simple" / "mix.lock",
+            _lock_without_the_fork(tmp_path),
             direct_names=_direct_names(),
             dev_direct_names=_dev_direct_names(),
             include_dev=True,
@@ -315,6 +323,69 @@ class TestParseMixLock:
                 include_dev=False,
             )
             assert [(d.name, d.version_constraint) for d in deps] == [("jason", "==1.4.4")]
+
+
+class TestMixLockEntryWithoutRequirements:
+    """``leaf`` is known to be needed by the dev dependency ``tool`` only."""
+
+    _FORK = '{:git, "https://git.example.org/team/fork.git", "abc", []}'
+
+    @staticmethod
+    def _groups(root: Path, fork: str, *, dev: set[str], direct: set[str]) -> dict[str, str]:
+        """``name: group`` of each row, which ``--no-dev`` must hold for each production one."""
+        (root / "mix.lock").write_text(
+            "%{\n"
+            f'  "fork": {fork},\n'
+            '  "leaf": {:hex, :leaf, "1.0.0", "h", [:mix], [], "hexpm", "h"},\n'
+            '  "tool": {:hex, :tool, "1.0.0", "h", [:mix], [{:leaf, "~> 1.0", []}], "hexpm", "h"}'
+            "\n}\n"
+        )
+        rows, production = (
+            parse_mix_lock(
+                root / "mix.lock",
+                direct_names=direct,
+                dev_direct_names=dev,
+                include_dev=include_dev,
+                scan_root=root,
+            )
+            for include_dev in (True, False)
+        )
+        assert production == [row for row in rows if row.group == DependencyGroup.PROD]
+        return {row.name: row.group.value for row in rows}
+
+    @pytest.mark.parametrize(
+        "fork",
+        [
+            _FORK,
+            '{:path, "../fork", []}',
+            '{:git, "", "abc", []}',
+            # Hex wrote no list of requirements in its first lockfiles.
+            '{:hex, :fork, "1.0.0"}',
+            '{:hex, :fork, "1.0.0", "h", [:mix]}',
+        ],
+        ids=["git", "path", "git-without-a-url", "hex-version", "hex-build-tools"],
+    )
+    @pytest.mark.parametrize("direct", [{"tool", "fork"}, {"tool"}], ids=["declared", "orphan"])
+    def test_everything_is_production_while_production_needs_it(self, tmp_path, fork, direct):
+        assert self._groups(tmp_path, fork, dev={"tool"}, direct=direct) == dict.fromkeys(
+            ("fork", "leaf", "tool"), "prod"
+        )
+
+    def test_one_that_only_a_dev_dependency_needs_hides_nothing(self, tmp_path):
+        names = {"tool", "fork"}
+        assert self._groups(tmp_path, self._FORK, dev=names, direct=names) == dict.fromkeys(
+            ("fork", "leaf", "tool"), "dev"
+        )
+
+    def test_the_requirements_of_a_path_that_the_scan_reads_are_known(self, tmp_path):
+        (tmp_path / "fork").mkdir()
+        groups = self._groups(tmp_path, '{:path, "fork", []}', dev={"tool"}, direct={"tool"})
+        assert groups == {"leaf": "dev", "tool": "dev"}
+
+    def test_an_empty_list_is_a_list(self, tmp_path):
+        entry = '{:hex, :fork, "1.0.0", "h", [:mix], [], "hexpm", "h"}'
+        groups = self._groups(tmp_path, entry, dev={"tool"}, direct={"tool", "fork"})
+        assert groups == {"fork": "prod", "leaf": "dev", "tool": "dev"}
 
 
 class TestMixLockIsReadAsElixir:
