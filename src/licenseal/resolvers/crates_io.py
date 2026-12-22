@@ -44,18 +44,28 @@ def _extract_pinned_version(version_constraint: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _published_versions(data: dict) -> list[str]:
-    """The version numbers a crate response lists, without the yanked ones."""
+def _candidates(data: dict) -> tuple[str | None, list[str]]:
+    """The latest release and the releases that a crate response offers.
+
+    The versions it lists, without the yanked ones: Cargo selects a yanked
+    release for no requirement. The latest release is taken from the crate's
+    own fields, and only if it is one of those: a crate whose every version
+    is yanked names ``0.0.0``, which was never published. When the response
+    lists no version, the latest release is the only one known.
+    """
+    crate = object_field(data, "crate")
+    named = crate.get("max_stable_version") or crate.get("newest_version")
+    latest = named if isinstance(named, str) else None
     versions = data.get("versions")
-    if not isinstance(versions, list):
-        return []
-    return [
-        entry["num"]
-        for entry in versions
-        if isinstance(entry, dict)
-        and isinstance(entry.get("num"), str)
-        and entry.get("yanked") is not True
+    listed = [
+        entry
+        for entry in (versions if isinstance(versions, list) else ())
+        if isinstance(entry, dict) and isinstance(entry.get("num"), str)
     ]
+    if not listed:
+        return latest, [latest] if latest else []
+    offered = [entry["num"] for entry in listed if entry.get("yanked") is not True]
+    return latest if latest in offered else None, offered
 
 
 def _resolve_version(
@@ -66,11 +76,12 @@ def _resolve_version(
 ) -> str | None:
     """Resolve `spec` to a concrete version, or None when there is none to report.
 
-    A pinned spec (`=X.Y.Z` or `==X.Y.Z`) is returned verbatim. No spec at
-    all is the crate's latest stable release. Any other requirement, `=1.2`
-    included, resolves to the highest version satisfying it among those the
-    crate response lists. That response is the one the latest release is
-    read from, so a range costs no request of its own.
+    A pinned spec (`=X.Y.Z` or `==X.Y.Z`) is returned verbatim, a yanked
+    release included. No spec at all is the crate's latest stable release.
+    Any other requirement, `=1.2` included, resolves to the highest version
+    satisfying it among those the crate response offers. That response is
+    the one the latest release is read from, so a range costs no request of
+    its own.
 
     A requirement that is not Cargo syntax, or that no published version
     satisfies, resolves to nothing; it never falls back to the latest
@@ -82,15 +93,10 @@ def _resolve_version(
     data = fetcher(_crate_url(name), client)
     if data is None:
         return None
-    crate = object_field(data, "crate")
-    latest = crate.get("max_stable_version") or crate.get("newest_version")
-    if not isinstance(latest, str):
-        latest = None
-    if not spec.strip():
+    latest, offered = _candidates(data)
+    if latest and not spec.strip():
         return latest
-    # The latest release is a candidate even when the response lists none.
-    published = _published_versions(data) + ([latest] if latest else [])
-    return select_version(Ecosystem.RUST, spec, published)
+    return select_version(Ecosystem.RUST, spec.strip() or "*", offered)
 
 
 def resolve_rust_license(
@@ -179,8 +185,10 @@ def fetch_rust_dependencies(
 
     ``complete`` is False when the dependency list could not be determined:
     the fetch failed, ``dependencies`` is not a list, or an entry is not an
-    object naming a crate. The entries that could be read are returned all
-    the same. A ``dependencies`` that is absent or ``null`` declares nothing.
+    object naming a crate, a requirement on it, and a known kind. The entries
+    that could be read are returned all the same; one of an unknown kind is
+    among them, since it may ship. A ``dependencies`` that is absent or
+    ``null`` declares nothing.
 
     Entries flagged `optional` are skipped: they are built only when a
     feature enables them, and the registry walk has no feature resolution,
@@ -206,20 +214,19 @@ def fetch_rust_dependencies(
             complete = False
             continue
         kind = raw.get("kind", "normal")
+        if kind == "dev" or raw.get("optional") is True:
+            continue
         if kind not in ("normal", "build"):
-            continue
-        if raw.get("optional") is True:
-            continue
+            complete = False
         crate_id = raw.get("crate_id")
-        if not isinstance(crate_id, str):
+        req = raw.get("req")
+        if not isinstance(crate_id, str) or not crate_id or not isinstance(req, str):
             complete = False
             continue
-        req = raw.get("req", "")
-        spec = req if isinstance(req, str) else ""
         out.append(
             Dependency(
                 name=crate_id,
-                version_constraint=spec,
+                version_constraint=req,
                 ecosystem=Ecosystem.RUST,
                 group=parent_group,
                 depth=parent_depth + 1,

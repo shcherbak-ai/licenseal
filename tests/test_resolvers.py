@@ -1821,6 +1821,58 @@ def _rust_dep(name: str = "serde", version: str = "") -> Dependency:
     )
 
 
+class TestCratesIoYankedReleases:
+    """A yanked release is chosen for a requirement by nothing but an exact pin."""
+
+    @staticmethod
+    def _resolve(spec: str, crate: dict, versions: object) -> tuple[str, str]:
+        respx.get("https://crates.io/api/v1/crates/crate-a").mock(
+            return_value=httpx.Response(200, json={"crate": crate, "versions": versions})
+        )
+        respx.get(url__regex=r"https://crates\.io/api/v1/crates/crate-a/[^/]+$").mock(
+            return_value=httpx.Response(200, json={"version": {"license": "MIT"}})
+        )
+        with httpx.Client() as client:
+            info = resolve_rust_license(
+                _rust_dep("crate-a", spec), client, fetcher=RegistryCache().fetch
+            )
+        return info.resolved_version, info.license_id
+
+    _YANKED = {"num": "1.1.0", "yanked": True}
+    _KEPT = {"num": "1.0.0", "yanked": False}
+
+    @respx.mock
+    @pytest.mark.parametrize("spec", ["", "1", "^1.0", ">=1.0, <2", "*"])
+    @pytest.mark.parametrize("field", ["max_stable_version", "newest_version"])
+    def test_latest_release_that_is_yanked_is_passed_over(self, spec, field):
+        listed = [self._YANKED, self._KEPT]
+        assert self._resolve(spec, {field: "1.1.0"}, listed) == ("1.0.0", "MIT")
+
+    @respx.mock
+    @pytest.mark.parametrize("spec", ["", "1", "<2", "*"])
+    def test_every_release_yanked_selects_none(self, spec):
+        # The registry then gives 0.0.0, which was never published.
+        crate = {"max_stable_version": None, "newest_version": "0.0.0"}
+        assert self._resolve(spec, crate, [self._YANKED]) == ("", "UNKNOWN")
+
+    @respx.mock
+    def test_exact_pin_to_a_yanked_release_is_that_release(self):
+        crate = {"max_stable_version": "1.0.0"}
+        assert self._resolve("=1.1.0", crate, [self._YANKED, self._KEPT]) == ("1.1.0", "MIT")
+
+    @respx.mock
+    @pytest.mark.parametrize("versions", [None, [], "1.0.0", [5], [{"num": 5}]])
+    @pytest.mark.parametrize("spec", ["", "1"])
+    def test_latest_release_stands_when_the_response_lists_no_version(self, spec, versions):
+        assert self._resolve(spec, {"max_stable_version": "1.1.0"}, versions) == ("1.1.0", "MIT")
+
+    @respx.mock
+    def test_prerelease_is_the_latest_when_nothing_else_is_published(self):
+        crate = {"max_stable_version": None, "newest_version": "1.0.0-rc.1"}
+        listed = [{"num": "1.0.0-rc.1", "yanked": False}]
+        assert self._resolve("", crate, listed) == ("1.0.0-rc.1", "MIT")
+
+
 class TestCratesIoResolver:
     def test_extract_pinned_version_accepts_eq_form(self):
         assert extract_rust_pinned_version("=1.2.3") == "1.2.3"
@@ -2145,7 +2197,8 @@ class TestFetchRustDependencies:
                         42,
                         {"kind": "normal"},  # missing crate_id
                         {"crate_id": 123, "kind": "normal"},  # non-string crate_id
-                        {"crate_id": "good", "kind": "normal"},
+                        {"crate_id": "", "kind": "normal", "req": "^1.0"},
+                        {"crate_id": "good", "kind": "normal", "req": "^1.0"},
                     ]
                 },
             )
@@ -2156,19 +2209,44 @@ class TestFetchRustDependencies:
         assert [d.name for d in deps] == ["good"]
 
     @respx.mock
-    def test_uses_empty_spec_when_req_is_non_string(self):
-
+    @pytest.mark.parametrize("fields", [{"req": 42}, {"req": None}, {"req": ["^1.0"]}, {}])
+    def test_entry_without_a_requirement_is_unread(self, fields):
+        # With no requirement the entry would stand for the latest release.
+        entries = [
+            {"crate_id": "bar", "kind": "normal"} | fields,
+            {"crate_id": "good", "kind": "normal", "req": "^1.0"},
+        ]
         respx.get("https://crates.io/api/v1/crates/foo/1.0.0/dependencies").mock(
-            return_value=httpx.Response(
-                200,
-                json={"dependencies": [{"crate_id": "bar", "kind": "normal", "req": 42}]},
-            )
+            return_value=httpx.Response(200, json={"dependencies": entries})
         )
         with httpx.Client() as client:
             deps, complete = fetch_rust_dependencies("foo", "1.0.0", client, parent_depth=0)
-            assert complete is True
-        assert deps[0].name == "bar"
-        assert deps[0].version_constraint == ""
+        assert ([d.name for d in deps], complete) == (["good"], False)
+
+    @respx.mock
+    @pytest.mark.parametrize("kind", [None, 5, "", "runtime", ["dev"]])
+    def test_entry_of_an_unknown_kind_is_reported_and_leaves_the_list_incomplete(self, kind):
+        # It may be a dependency that ships, so it is not dropped.
+        entries = [
+            {"crate_id": "odd", "kind": kind, "req": "^1.0"},
+            {"crate_id": "tests-only", "kind": "dev", "req": "^1.0"},
+        ]
+        respx.get("https://crates.io/api/v1/crates/foo/1.0.0/dependencies").mock(
+            return_value=httpx.Response(200, json={"dependencies": entries})
+        )
+        with httpx.Client() as client:
+            deps, complete = fetch_rust_dependencies("foo", "1.0.0", client, parent_depth=0)
+        assert ([d.name for d in deps], complete) == (["odd"], False)
+
+    @respx.mock
+    def test_entry_without_a_kind_is_a_normal_dependency(self):
+        entries = [{"crate_id": "bar", "req": "^1.0"}]
+        respx.get("https://crates.io/api/v1/crates/foo/1.0.0/dependencies").mock(
+            return_value=httpx.Response(200, json={"dependencies": entries})
+        )
+        with httpx.Client() as client:
+            deps, complete = fetch_rust_dependencies("foo", "1.0.0", client, parent_depth=0)
+        assert ([d.name for d in deps], complete) == (["bar"], True)
 
     @respx.mock
     def test_skips_optional_dependencies_through_registry_cache(self):
