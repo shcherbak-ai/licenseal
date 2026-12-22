@@ -25,9 +25,10 @@ from licenseal.discovery.hex.mix_exs import (
     workspace_mix_names,
 )
 from licenseal.discovery.hex.rebar_config import (
-    _parse_dep,
+    _RebarConfigReader,
     discover_rebar_config_dependencies,
 )
+from licenseal.discovery.hex.rebar_lock import parse_rebar_lock
 from licenseal.models import DependencyGroup, Ecosystem
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "mix"
@@ -38,6 +39,7 @@ _NOT_A_LIST = "a dependency list that is not a literal"
 _NOT_A_NAME = "a dependency whose name is not a literal"
 _NOT_AN_ARGUMENT = "a dependency with an argument that is not a literal"
 _NOT_A_PROJECT = "a project configuration that is not a literal list"
+_NOT_A_PROFILE = "a `profiles` entry that is not a name and a list of options"
 
 
 def _gap(what: str) -> str:
@@ -823,12 +825,11 @@ class TestDiscoverRebarConfigDependencies:
         assert "shared" not in collect_dev_direct_names(deps)
 
     def test_duplicate_across_dev_profiles_deduped(self, tmp_path):
-        # Same (name, group) declared in both test and dev profiles → emitted
-        # once.
+        # Same (name, group) declared in both test and dev profiles → one dep.
         (tmp_path / "rebar.config").write_text(
             '{profiles, [{test, [{deps, [{meck, "1.0"}]}]}, {dev, [{deps, [{meck, "1.0"}]}]}]}.\n'
         )
-        deps, _ = discover_rebar_config_dependencies(tmp_path)
+        deps, _ = discover_all_dependencies(tmp_path)
         meck = [d for d in deps if d.name == "meck"]
         assert len(meck) == 1
         assert meck[0].group == DependencyGroup.DEV
@@ -974,8 +975,13 @@ class TestRebarConfigOwnCode:
 
 class TestParseRebarDep:
     @staticmethod
-    def _parse(entry: str, tmp_path: Path):
-        return _parse_dep(entry, tmp_path, tmp_path)
+    def _parse(entry: str, tmp_path: Path) -> tuple[str, str, str | None]:
+        reader = _RebarConfigReader("rebar.config", tmp_path, tmp_path)
+        reader.read(f"{{deps, [{entry}]}}.")
+        if reader.own:
+            return reader.own[0], "", None
+        rows = [(d.name, d.version_constraint, d.origin) for d in reader.deps]
+        return rows[0] if rows else ("", "", "")
 
     def test_bare_atom(self, tmp_path):
         assert self._parse("cowlib", tmp_path) == ("cowlib", "", "")
@@ -1058,6 +1064,105 @@ class TestParseRebarDep:
 
     def test_atomless_bare_entry(self, tmp_path):
         assert self._parse("123", tmp_path) == ("", "", "")
+
+
+class TestRebarConfigTerms:
+    @staticmethod
+    def _read(root: Path, text: str) -> tuple[list[tuple[str, str, str, str]], set[str]]:
+        """The dependencies of a ``rebar.config`` (name, constraint, group, origin) and its gaps."""
+        (root / "rebar.config").write_text(text, encoding="utf-8")
+        with collect_read_diagnostics() as diagnostics:
+            deps, _ = discover_rebar_config_dependencies(root)
+        assert all(d.is_gap and d.path == root / "rebar.config" for d in diagnostics)
+        rows = [(d.name, d.version_constraint, d.group.value, d.origin) for d in deps]
+        return rows, {d.reason for d in diagnostics}
+
+    @pytest.mark.parametrize(
+        "term",
+        [
+            pytest.param('%% {deps, [{no, "1"}]}. " \' {', id="comment"),
+            pytest.param("{sep, [$%, $x, $\\s, $\\^a]}.", id="percent-character"),
+            pytest.param('{quote, [$", $\', ${, $\\"]}.', id="quote-character"),
+            pytest.param("{name, 'a \" { %'}.", id="quoted-atom"),
+            pytest.param(r'{text, "19\" [ %"}.', id="escaped-quote"),
+            pytest.param('{bin, <<"{">>, <<1, 2>>}.', id="binary"),
+            pytest.param("{vsn, 1.5, 16#ff, a.b, -1, #{k => v}, Var}.", id="other-tokens"),
+            pytest.param("{'deps_dir', \"deps\"}.% end", id="dot-before-a-comment"),
+            pytest.param("{shell, [{apps, [a]}]}", id="missing-dot"),
+        ],
+    )
+    def test_terms_before_the_dependencies(self, tmp_path, term):
+        rows, gaps = self._read(tmp_path, f'{term}\n{{deps, [{{a, "1.0.0"}}, b]}}.\n')
+        assert rows == [("a", "1.0.0", "prod", ""), ("b", "", "prod", "")]
+        assert gaps == set()
+
+    @pytest.mark.parametrize(
+        ("term", "what"),
+        [
+            ('{erl_opts, [debug_info, {i, "include"]}.', UNPAIRED),
+            ("{erl_opts, [debug_info]]}.", UNPAIRED),
+            ("{deps, undefined}.", "a `deps` value that is not a list"),
+            ("{profiles, undefined}.", _NOT_A_PROFILE),
+            ("{profiles, [{test}]}.", _NOT_A_PROFILE),
+            ("{profiles, [{test, undefined}]}.", _NOT_A_PROFILE),
+            ('{deps, [{42, "1.0.0"}]}.', "a dependency whose name is not an atom"),
+        ],
+    )
+    def test_what_is_not_read_is_a_gap_and_the_rest_is_read(self, tmp_path, term, what):
+        rows, gaps = self._read(tmp_path, f'{term}\n{{deps, [{{a, "1.0.0"}}]}}.\n')
+        assert (rows, gaps) == ([("a", "1.0.0", "prod", "")], {_gap(what)})
+
+    def test_literal_that_does_not_end_is_a_gap(self, tmp_path):
+        rows, gaps = self._read(tmp_path, '{deps, [a]}.\n{text, "never closed}.\n')
+        assert _names(rows) == ["a"]
+        assert gaps == {_gap(UNENDED), _gap(UNPAIRED)}
+
+    def test_quoted_atoms(self, tmp_path):
+        text = "{deps, [{'a', \"1.0.0\"}, 'b', {c, {pkg, 'c_real', \"2.0.0\"}}]}.\n"
+        rows, gaps = self._read(tmp_path, text)
+        assert rows == [
+            ("a", "1.0.0", "prod", ""),
+            ("b", "", "prod", ""),
+            ("c_real", "2.0.0", "prod", ""),
+        ]
+        assert gaps == set()
+
+    @pytest.mark.parametrize("entry", ["{a, Vsn}", "{a, {pkg}}", "{a, {pkg, Name}}"])
+    def test_argument_that_is_not_a_literal(self, tmp_path, entry):
+        rows, gaps = self._read(tmp_path, f"{{deps, [{entry}]}}.\n")
+        assert (rows, gaps) == ([("a", "", "prod", UNRECORDED)], {_gap(_NOT_AN_ARGUMENT)})
+
+    def test_dep_declared_at_two_versions_has_both(self, tmp_path):
+        rows, _ = self._read(tmp_path, '{deps, [{a, "1.0.0"}]}.\n{deps, [{a, "2.0.0"}]}.\n')
+        assert [version for _, version, *_ in rows] == ["1.0.0", "2.0.0"]
+
+
+class TestErlangTermsThatTookForever:
+    """Text that was gone over again for each entry that could start in it."""
+
+    _LONG = 300_000
+    _MANY = 20_000
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '{<<"a">>,' * _MANY,
+            '{<<"a">>,{pkg,' * _MANY,
+            "{deps, [" * _MANY,
+            "{" * _MANY + "}" * _MANY,
+            '"' * (_LONG + 1),
+            "'a\n" * _LONG,
+            "{a}. " * _MANY,
+            "%" * _LONG,
+        ],
+        ids=lambda text: text[:16].replace(" ", "_"),
+    )
+    def test_reading_ends(self, tmp_path, text):
+        for name in ("rebar.config", "rebar.lock"):
+            (tmp_path / name).write_text(text, encoding="utf-8")
+        assert discover_all_dependencies(tmp_path)[0] == []
+        lock = tmp_path / "rebar.lock"
+        assert parse_rebar_lock(lock, dev_direct_names=set(), include_dev=True) == []
 
 
 class TestDiscoverErlangMk:

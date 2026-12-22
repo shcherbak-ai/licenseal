@@ -102,37 +102,6 @@ def _split_top_level(body: str) -> list[str]:
     return parts
 
 
-def _strip_line_comments(text: str, comment_char: str) -> str:
-    """Drop ``<comment_char> ...`` line comments, preserving the marker in strings.
-
-    Shared by the Elixir (``#``) and Erlang (``%``) manifest parsers. A
-    ``comment_char`` inside a double-quoted string (a URL fragment, ``#{}``
-    interpolation) is kept; comments are stripped before any bracket scan so a
-    bracket inside a comment can't corrupt parsing.
-    """
-    out: list[str] = []
-    in_str = False
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_str:
-            out.append(ch)
-            if ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-            out.append(ch)
-        elif ch == comment_char:
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        else:
-            out.append(ch)
-        i += 1
-    return "".join(out)
-
-
 def _first_atom(text: str) -> str:
     """Return the first ``:atom`` name in ``text`` (the leading tuple atom)."""
     m = _ATOM_RE.search(text)

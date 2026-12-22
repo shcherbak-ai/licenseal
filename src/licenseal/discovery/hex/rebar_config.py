@@ -21,152 +21,140 @@ looked up: ``{git, …}`` (also ``git_subdir``, ``hg``, and any other tuple
 that holds a location string) with the repository, ``{path, …}`` with the
 path, and a tuple that holds no location as an unrecorded source. A
 ``{path, …}`` that the scan reads is the project's own code and is not a
-dependency. The other entries resolve from hex.pm.
+dependency. The other entries resolve from hex.pm. A list or an entry of
+another shape, and a term with a bracket or a literal that is not closed, is
+an analysis gap; what can be read of the file is still reported.
 """
 
 from __future__ import annotations
 
-import re
+from collections.abc import Iterator
 from pathlib import Path
 
-from licenseal.discovery._read import decode_text
+from licenseal.discovery._origin import UNRECORDED
+from licenseal.discovery._read import decode_text, record_unread_declaration
+from licenseal.discovery._tokens import UNENDED, UNPAIRED, Code, Range
 from licenseal.discovery._walk import walk_project_files
-from licenseal.discovery.hex.mix_lock import (  # noqa: PLC2701
-    _split_top_level,
-    _strip_line_comments,
+from licenseal.discovery.hex._erlang import (
+    read_atom,
+    read_terms,
+    read_text,
+    source_origin,
+    tuple_parts,
 )
-from licenseal.discovery.hex.rebar_lock import _balanced_braces, source_origin  # noqa: PLC2701
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Key of a package name in the name sets below (see ``Ecosystem.identity``).
 _key = Ecosystem.HEX.identity
 
-# Leading lowercase atom (a dep name or the ``pkg`` hex-rename target).
-_ATOM_RE = re.compile(r"[a-z][a-zA-Z0-9_]*")
-# ``{pkg, hexname, ...}`` — the real hex package name to resolve.
-_PKG_NAME_RE = re.compile(r"\{\s*pkg\s*,\s*([a-z][a-zA-Z0-9_]*)")
-_STRING_RE = re.compile(r'"([^"]*)"')
-# The one source tuple that names a hex.pm package.
-_HEX_SOURCE_RE = re.compile(r"\{\s*pkg\b")
 # rebar3 profiles whose deps are development-only.
 _DEV_PROFILES = ("test", "dev")
 
 
-def _top_level_terms(text: str) -> list[str]:
-    """Return every top-level ``{...}`` term of an Erlang-terms file, braces included.
-
-    Stops at a term whose braces never close (a truncated file).
-    """
-    terms: list[str] = []
-    pos = 0
-    while (start := text.find("{", pos)) != -1:
-        body = _balanced_braces(text, start)
-        if body is None:
-            break
-        pos = start + len(body) + 2
-        terms.append(text[start:pos])
-    return terms
-
-
-def _elements(term: str, brackets: str) -> list[str]:
-    """Return the top-level elements of the ``[...]`` or ``{...}`` literal ``term``.
-
-    ``brackets`` is the pair expected around it. A term of any other shape has
-    no elements.
-    """
-    term = term.strip()
-    if not (term.startswith(brackets[0]) and term.endswith(brackets[1])):
-        return []
-    return _split_top_level(term[1:-1])
-
-
-def _values_for(terms: list[str], key: str) -> list[str]:
-    """Return ``Value`` from every ``{key, Value}`` 2-tuple among ``terms``."""
-    out: list[str] = []
+def _values_for(code: Code, terms: list[Range], key: str) -> Iterator[Range]:
+    """``Value`` from every ``{key, Value}`` 2-tuple among ``terms``."""
     for term in terms:
-        elements = _elements(term, "{}")
-        if len(elements) == 2 and elements[0] == key:
-            out.append(elements[1])
-    return out
+        parts = tuple_parts(code, *term)
+        if len(parts) == 2 and read_atom(code, *parts[0]) == key:
+            yield parts[1]
 
 
-def _parse_dep(entry: str, config_dir: Path, scan_root: Path) -> tuple[str, str, str | None]:
-    """Parse one dep entry of a ``rebar.config`` in ``config_dir`` → (name, version, origin).
+class _RebarConfigReader:
+    """The dependencies one ``rebar.config`` declares."""
 
-    The origin is empty for a hex.pm package and ``None`` for a ``{path, …}``
-    source that the scan reads.
-    """
-    entry = entry.strip()
-    if not entry.startswith("{"):
-        # Bare atom dep, e.g. ``cowlib`` (latest).
-        m = _ATOM_RE.match(entry)
-        return (m.group(0), "", "") if m else ("", "", "")
-    pkg = _PKG_NAME_RE.search(entry)
-    if pkg:
-        name = pkg.group(1)  # hex-rename target
-    else:
-        m = _ATOM_RE.match(entry[1:].strip())
-        name = m.group(0) if m else ""
-    if not name:
-        return "", "", ""
-    # The source is the tuple after the name, or after the version pattern
-    # that an entry can put between the two.
-    source = next((e for e in _elements(entry, "{}")[1:] if e.startswith("{")), "")
-    if source and not _HEX_SOURCE_RE.match(source):
-        return name, "", source_origin(source, config_dir, scan_root)
-    sm = _STRING_RE.search(entry)
-    return name, sm.group(1).strip() if sm else "", ""
+    def __init__(self, source: str, config_dir: Path, scan_root: Path) -> None:
+        self.source = source
+        self.config_dir = config_dir
+        self.scan_root = scan_root
+        self.deps: list[Dependency] = []
+        # The names of the entries whose source is a path that the scan
+        # reads, which are the project's own code.
+        self.own: list[str] = []
+        # What could not be read, in the words of a gap.
+        self.unread: list[str] = []
 
+    def read(self, text: str) -> None:
+        """Read every declaration of the file."""
+        for code in read_terms(text):
+            if not code.ended:
+                self.unread.append(UNENDED)
+            if not code.paired:
+                self.unread.append(UNPAIRED)
+            terms = []
+            at = 0
+            while at < len(code.tokens):
+                terms.append((at, code.closes[at] + 1))
+                at = code.closes[at] + 1
+            self._read_options(code, terms, DependencyGroup.PROD)
+            for profiles in _values_for(code, terms, "profiles"):
+                self._read_profiles(code, *profiles)
 
-def _parse_rebar_config_text(
-    text: str, source: str, config_dir: Path, scan_root: Path
-) -> tuple[list[Dependency], list[str]]:
-    """Parse the body of a ``rebar.config`` in ``config_dir`` into direct Dependencies.
+    def _read_profiles(self, code: Code, start: int, end: int) -> None:
+        """Read the deps of each ``{Name, [Options]}`` in a ``profiles`` list.
 
-    Returns ``(deps, own)``: ``own`` names the entries whose source is a path
-    that the scan reads, which are the project's own code.
-    """
-    terms = _top_level_terms(_strip_line_comments(text, "%"))
-
-    out: list[Dependency] = []
-    own: list[str] = []
-    seen: set[tuple[str, str]] = set()
-
-    def _emit(dep_list: str, group: DependencyGroup) -> None:
-        """Add the entries of one ``{deps, [...]}`` value, each once per group."""
-        for entry in _elements(dep_list, "[]"):
-            name, version, origin = _parse_dep(entry, config_dir, scan_root)
-            key = (_key(name), group.value)
-            if not name or key in seen:
+        Only ``test`` / ``dev`` are development profiles; every other name is
+        a production profile.
+        """
+        is_list = code.enclosed(start, end, "[")
+        for profile in code.split(start + 1, end - 1) if is_list else [(start, end)]:
+            parts = tuple_parts(code, *profile)
+            if len(parts) != 2 or not code.enclosed(*parts[1], "["):
+                self.unread.append("a `profiles` entry that is not a name and a list of options")
                 continue
-            seen.add(key)
-            if origin is None:
-                own.append(name)
+            name, (first, last) = parts
+            is_dev = read_atom(code, *name) in _DEV_PROFILES
+            group = DependencyGroup.DEV if is_dev else DependencyGroup.PROD
+            self._read_options(code, code.split(first + 1, last - 1), group)
+
+    def _read_options(self, code: Code, options: list[Range], group: DependencyGroup) -> None:
+        for start, end in _values_for(code, options, "deps"):
+            if not code.enclosed(start, end, "["):
+                self.unread.append("a `deps` value that is not a list")
                 continue
-            out.append(
-                Dependency(
-                    name=name,
-                    version_constraint=version,
-                    ecosystem=Ecosystem.HEX,
-                    group=group,
-                    source=source,
-                    origin=origin,
-                )
+            for entry in code.split(start + 1, end - 1):
+                self._read_dep(code, *entry, group)
+
+    def _read_dep(self, code: Code, start: int, end: int, group: DependencyGroup) -> None:
+        """Read one entry of a ``deps`` list."""
+        first, *arguments = tuple_parts(code, start, end) or [(start, end)]
+        name = package = read_atom(code, *first)
+        if not name:
+            self.unread.append("a dependency whose name is not an atom")
+            return
+        version = ""
+        origin: str | None = ""
+        computed = False
+        for argument in arguments:
+            source = tuple_parts(code, *argument)
+            if source and read_atom(code, *source[0]) == "pkg":
+                # ``{pkg, hexname}`` and ``{pkg, hexname, "version"}`` name
+                # the hex package to resolve.
+                package = read_atom(code, *source[1]) if len(source) > 1 else ""
+                arguments += source[2:3]
+            elif code.text(argument[0]) == "{":
+                origin = source_origin(code, *argument, self.config_dir, self.scan_root)
+                break
+            elif written := read_text(code, *argument):
+                version = version or written
+            elif code.text(argument[0]) != "[":
+                # ``[raw]`` holds options that say nothing of the source.
+                computed = True
+        if not package or (computed and origin == ""):
+            self.unread.append("a dependency with an argument that is not a literal")
+            origin = UNRECORDED
+        if origin is None:
+            self.own.append(name)
+            return
+        self.deps.append(
+            Dependency(
+                name=package or name,
+                version_constraint="" if origin else version,
+                ecosystem=Ecosystem.HEX,
+                group=group,
+                source=self.source,
+                origin=origin,
             )
-
-    for dep_list in _values_for(terms, "deps"):
-        _emit(dep_list, DependencyGroup.PROD)
-    for profiles in _values_for(terms, "profiles"):
-        for profile in _elements(profiles, "[]"):
-            # ``{Name, [Options]}``. Only ``test`` / ``dev`` are development
-            # profiles; every other name is a production profile.
-            elements = _elements(profile, "{}")
-            if len(elements) != 2:
-                continue
-            group = DependencyGroup.DEV if elements[0] in _DEV_PROFILES else DependencyGroup.PROD
-            for dep_list in _values_for(_elements(elements[1], "[]"), "deps"):
-                _emit(dep_list, group)
-    return out, own
+        )
 
 
 def discover_rebar_config_dependencies(
@@ -185,9 +173,12 @@ def discover_rebar_config_dependencies(
         if text is None:
             continue
         source = rebar_config.relative_to(project_path).as_posix()
-        deps, own = _parse_rebar_config_text(text, source, rebar_config.parent, project_path)
-        filtered += sum(_key(name) in workspace_names for name in own)
-        for dep in deps:
+        config = _RebarConfigReader(source, rebar_config.parent, project_path)
+        config.read(text)
+        filtered += sum(_key(name) in workspace_names for name in config.own)
+        for what in config.unread:
+            record_unread_declaration(rebar_config, what)
+        for dep in config.deps:
             if dep.identity in workspace_names:
                 filtered += 1
                 continue

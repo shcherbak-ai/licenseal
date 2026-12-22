@@ -29,12 +29,15 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin
 from licenseal.discovery._read import decode_text
+from licenseal.discovery._tokens import Code
 from licenseal.discovery._walk import walk_project_files
-from licenseal.discovery.hex.mix_lock import (  # noqa: PLC2701
-    _split_top_level,
-    _strip_line_comments,
+from licenseal.discovery.hex._erlang import (
+    read_atom,
+    read_terms,
+    read_text,
+    source_origin,
+    tuple_parts,
 )
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
@@ -42,50 +45,10 @@ from licenseal.models import Dependency, DependencyGroup, Ecosystem
 # ``Ecosystem.identity``).
 _key = Ecosystem.HEX.identity
 
-_BINARY_RE = re.compile(r'<<"([^"]*)">>')
 # A dependency level: ASCII digits only, and few of them. ``str.isdigit`` also
 # accepts characters ``int()`` rejects, and ``int()`` refuses very long digit
 # strings.
 _LEVEL_RE = re.compile(r"[0-9]{1,9}")
-# A source-control source: ``{git, "url", …}``, ``{git_subdir, "url", …}``,
-# ``{hg, "url", …}``.
-_SCM_SOURCE_RE = re.compile(r'\{\s*(?P<scm>[a-z][a-z0-9_]*)\s*,\s*"(?P<url>[^"]*)"')
-# The revision of one: ``{ref, "sha"}``, ``{tag, "v1"}``, ``{branch, "main"}``.
-_SCM_REVISION_RE = re.compile(r'\{\s*(?:ref|tag|branch)\s*,\s*"(?P<revision>[^"]*)"\s*\}')
-# A path source: ``{path, "dir"}``, with whatever a lockfile adds after the
-# directory.
-_PATH_SOURCE_RE = re.compile(r'\{\s*path\s*,\s*(?:"(?P<path>[^"]*)")?')
-
-
-def scm_origin(source: str) -> str:
-    """Origin of an Erlang-terms source-control source such as ``{git, "url", {ref, "sha"}}``.
-
-    ``git_subdir`` is a git repository; any other SCM keeps its own name.
-    When the term holds no URL string the origin says only that the source
-    is not recorded.
-    """
-    scm = _SCM_SOURCE_RE.search(source)
-    if scm is None or not scm.group("url"):
-        return UNRECORDED
-    revision = _SCM_REVISION_RE.search(source)
-    vcs = "git" if scm.group("scm").startswith("git") else scm.group("scm")
-    return git_origin(scm.group("url"), revision.group("revision") if revision else "", vcs=vcs)
-
-
-def source_origin(source: str, base_dir: Path, scan_root: Path) -> str | None:
-    """Origin of an Erlang-terms dependency source that is not a Hex package.
-
-    ``source`` is the source tuple of a ``rebar.config`` or ``rebar.lock``
-    entry in ``base_dir``. ``{path, "dir", …}`` is the path, or ``None`` when
-    the scan reads it. Every other tuple is read as a source-control source
-    (:func:`scm_origin`), so one that holds no location records no source.
-    """
-    path = _PATH_SOURCE_RE.match(source)
-    if path is None:
-        return scm_origin(source)
-    if not path.group("path"):
-        return UNRECORDED
-    return path_origin(path.group("path"), base_dir, scan_root)
 
 
 def find_rebar_lockfiles(
@@ -97,52 +60,30 @@ def find_rebar_lockfiles(
     return walk_project_files(project_path, "rebar.lock", exclude_paths=exclude_paths)
 
 
-def _balanced_braces(text: str, start: int) -> str | None:
-    """Return the inner text of the ``{...}`` beginning at ``start``.
-
-    Respects nested ``() [] {}`` and double-quoted strings. Returns None on an
-    unbalanced (truncated) tuple.
-    """
-    depth = 0
-    in_str = False
-    for j in range(start, len(text)):
-        ch = text[j]
-        if in_str:
-            if ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-        elif ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            depth -= 1
-            if depth == 0:
-                return text[start + 1 : j]
-    return None
-
-
 def _parse_lock_entry(
-    elements: list[str], lock_dir: Path, scan_root: Path
-) -> tuple[str, str, int, str | None]:
-    """``[<<"name">>, <source>, Level]`` → (name, version, level, origin).
+    code: Code, start: int, lock_dir: Path, scan_root: Path
+) -> tuple[str, str, int, str | None] | None:
+    """The tuple that starts at ``start`` → (name, version, level, origin).
 
-    The origin is empty for a ``{pkg, …}`` source and ``None`` for a
+    ``None`` unless it is an entry, ``{<<"name">>, <source>, Level}``. The
+    origin is empty for a ``{pkg, …}`` source and ``None`` for a
     ``{path, …}`` source that the scan reads.
     """
-    level = int(elements[2].strip())
-    # The caller has checked that elements[0] holds a complete ``<<"name">>``
-    # binary, so the name is always recoverable.
-    entry_name = _BINARY_RE.findall(elements[0])[0]
-    source = elements[1].strip()
-    if source.startswith("{pkg"):
-        # {pkg, <<"hexname">>, <<"version">>[, <<"hash">>]} — the hex package
-        # name is the first binary, the version the second.
-        bins = _BINARY_RE.findall(source)
-        name = bins[0] if bins else entry_name
-        version = bins[1] if len(bins) > 1 else ""
-        return name, version, level, ""
+    parts = tuple_parts(code, start, code.closes[start] + 1)
+    name = read_text(code, *parts[0]) if len(parts) == 3 else ""
+    if not name:
+        return None
+    level = code.tokens[slice(*parts[2])]
+    if len(level) != 1 or not _LEVEL_RE.fullmatch(level[0].text):
+        return None
+    source = tuple_parts(code, *parts[1])
+    if source and read_atom(code, *source[0]) == "pkg":
+        # {pkg, <<"hexname">>, <<"version">>[, <<"hash">>]}
+        name = (read_text(code, *source[1]) if len(source) > 1 else "") or name
+        version = read_text(code, *source[2]) if len(source) > 2 else ""
+        return name, version, int(level[0].text), ""
     # {git, ...} / other → not a hex.pm package, keyed by the entry name.
-    return entry_name, "", level, source_origin(source, lock_dir, scan_root)
+    return name, "", int(level[0].text), source_origin(code, *parts[1], lock_dir, scan_root)
 
 
 def parse_rebar_lock(
@@ -165,26 +106,18 @@ def parse_rebar_lock(
     text = decode_text(path)
     if text is None:
         return []
-    text = _strip_line_comments(text, "%")
     scan_root = scan_root or path.parent
 
+    # A lock entry is a 3-tuple that ends in the integer level; the 2-tuple
+    # ``{<<"name">>,<<"hash">>}`` hash entries are skipped by arity.
+    entries = [
+        _parse_lock_entry(code, at, path.parent, scan_root)
+        for code in read_terms(text)
+        for at in range(len(code.tokens))
+        if code.text(at) == "{" and code.text(at + 1) == "<<"
+    ]
     out: list[Dependency] = []
-    for match in re.finditer(r'\{<<"', text):
-        body = _balanced_braces(text, match.start())
-        if body is None:
-            continue
-        elements = _split_top_level(body)
-        # A lock entry is a 3-tuple that starts with a ``<<"name">>`` binary and
-        # ends in the integer level; the 2-tuple ``{<<"name">>,<<"hash">>}``
-        # hash entries are skipped by arity. The ``{<<"`` scan matches an
-        # unterminated binary too, so the name is checked here.
-        if (
-            len(elements) != 3
-            or not _BINARY_RE.search(elements[0])
-            or not _LEVEL_RE.fullmatch(elements[2].strip())
-        ):
-            continue
-        name, version, level, origin = _parse_lock_entry(elements, path.parent, scan_root)
+    for name, version, level, origin in filter(None, entries):
         if origin is None:
             continue
         is_direct = level == 0

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from licenseal.discovery.hex._erlang import read_terms
 from licenseal.discovery.hex.mix_lock import (
     _extract_edges,
     _first_atom,
@@ -17,7 +18,6 @@ from licenseal.discovery.hex.mix_lock import (
     parse_mix_lock,
 )
 from licenseal.discovery.hex.rebar_lock import (
-    _balanced_braces,
     _parse_lock_entry,
     find_rebar_lockfiles,
     parse_rebar_lock,
@@ -499,22 +499,17 @@ class TestParseRebarLock:
         assert parse_rebar_lock(path, dev_direct_names=set(), include_dev=False) == []
 
     def test_truncated_entry_skipped(self, tmp_path):
-        # A `{<<"` start with no closing brace → _balanced_braces returns None.
+        # An entry with no closing brace.
         (tmp_path / "rebar.lock").write_text('[{<<"truncated">>')
         deps = parse_rebar_lock(tmp_path / "rebar.lock", dev_direct_names=set(), include_dev=False)
         assert deps == []
 
 
 class TestRebarLockHelpers:
-    def test_balanced_braces(self):
-        assert _balanced_braces("{a, b}", 0) == "a, b"
-
-    def test_balanced_braces_unbalanced(self):
-        assert _balanced_braces("{a, b", 0) is None
-
     @staticmethod
     def _parse(elements: list[str], tmp_path: Path):
-        return _parse_lock_entry(elements, tmp_path, tmp_path)
+        (code,) = read_terms("{" + ",".join(elements) + "}")
+        return _parse_lock_entry(code, 0, tmp_path, tmp_path)
 
     def test_parse_lock_entry_pkg_three_tuple(self, tmp_path):
         elements = ['<<"cowlib">>', '{pkg,<<"cowlib">>,<<"2.12.1">>}', "0"]
