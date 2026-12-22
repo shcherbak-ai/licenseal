@@ -9561,6 +9561,134 @@ class TestMavenModules:
             for d in _resolve_tree(project, include_dev=include_dev)
         }
 
+    @respx.mock
+    @pytest.mark.parametrize("third_module", [False, True])
+    def test_version_another_module_pulls_in_is_a_row(self, tmp_path, third_module):
+        # Module one declares lib 1.0. Module two gets lib 2.0 from user.
+        _write(tmp_path / "pom.xml", self._pom("one", ("lib", "1.0", "compile")))
+        _write(tmp_path / "two" / "pom.xml", self._pom("two", ("user", "1.0", "compile")))
+        if third_module:
+            _write(tmp_path / "three" / "pom.xml", self._pom("three", ("lib", "2.0", "test")))
+        self._publish("lib", "1.0")
+        self._publish("lib", "2.0")
+        self._publish("user", "1.0", ("lib", "2.0"))
+
+        ancestors = ("org.example:user",)
+        assert self._rows(tmp_path, include_dev=False) == {
+            ("lib", "1.0"): (self.PROD, 0, (), "pom.xml"),
+            ("lib", "2.0"): (self.PROD, 1, ancestors, ""),
+            ("user", "1.0"): (self.PROD, 0, (), "two/pom.xml"),
+        }
+        with_dev = self._rows(tmp_path, include_dev=True)
+        assert {key: row[0] for key, row in with_dev.items()} == {
+            ("lib", "1.0"): self.PROD,
+            ("lib", "2.0"): self.PROD,
+            ("user", "1.0"): self.PROD,
+        }
+
+    @respx.mock
+    @pytest.mark.parametrize("declared_in", ["module", "parent"])
+    def test_version_the_pom_declares_takes_precedence_in_its_own_build(
+        self, tmp_path, declared_in
+    ):
+        lib, user = ("lib", "1.0", "compile"), ("user", "1.0", "compile")
+        in_parent, in_module = ([], [lib, user]) if declared_in == "module" else ([lib], [user])
+        _write(tmp_path / "pom.xml", self._pom("parent", *in_parent))
+        _write(tmp_path / "app" / "pom.xml", self._pom("app", *in_module, parent="parent"))
+        self._publish("lib", "1.0")
+        self._publish("user", "1.0", ("lib", "2.0"))
+
+        assert self._rows(tmp_path, include_dev=False).keys() == {("lib", "1.0"), ("user", "1.0")}
+
+        # Another module that declares user alone gets the version user asks for.
+        _write(tmp_path / "other" / "pom.xml", self._pom("other", user))
+        assert self._rows(tmp_path, include_dev=False)["lib", "2.0"][0] is self.PROD
+
+    @respx.mock
+    def test_test_scoped_version_takes_no_precedence_over_what_production_requires(self, tmp_path):
+        # Maven runs one version for both here; which one production ships is
+        # not known, and the version it asks for is reported.
+        deps = (("lib", "1.0", "test"), ("user", "1.0", "compile"))
+        _write(tmp_path / "pom.xml", self._pom("app", *deps))
+        self._publish("lib", "1.0")
+        self._publish("user", "1.0", ("lib", "2.0"))
+
+        assert self._rows(tmp_path, include_dev=False).keys() == {("lib", "2.0"), ("user", "1.0")}
+        assert {k: r[0] for k, r in self._rows(tmp_path, include_dev=True).items()} == {
+            ("lib", "1.0"): self.DEV,
+            ("lib", "2.0"): self.PROD,
+            ("user", "1.0"): self.PROD,
+        }
+
+    @respx.mock
+    def test_version_only_a_test_scoped_module_dependency_gets_is_dev(self, tmp_path):
+        # user is a production dependency of one module and a test one of the
+        # other, and only the second one gets lib 2.0 from it.
+        lib, user = ("lib", "1.0", "compile"), ("user", "1.0")
+        _write(tmp_path / "pom.xml", self._pom("one", lib, (*user, "compile")))
+        _write(tmp_path / "two" / "pom.xml", self._pom("two", (*user, "test")))
+        self._publish("lib", "1.0")
+        self._publish("user", "1.0", ("lib", "2.0"))
+
+        assert self._rows(tmp_path, include_dev=False).keys() == {("lib", "1.0"), ("user", "1.0")}
+        with_dev = self._rows(tmp_path, include_dev=True)
+        assert with_dev["lib", "2.0"][0] is self.DEV
+        assert with_dev["user", "1.0"][0] is self.PROD
+
+    @respx.mock
+    def test_gradle_build_gives_no_precedence_to_what_it_declares(self, tmp_path):
+        _write(
+            tmp_path / "build.gradle",
+            "dependencies {\n  implementation 'org.example:lib:1.0'\n"
+            "  implementation 'org.example:user:1.0'\n}\n",
+        )
+        self._publish("lib", "1.0")
+        self._publish("user", "1.0", ("lib", "2.0"))
+
+        assert self._rows(tmp_path, include_dev=False).keys() == {
+            ("lib", "1.0"),
+            ("lib", "2.0"),
+            ("user", "1.0"),
+        }
+
+    @respx.mock
+    @pytest.mark.parametrize("stated", ["", "${lib.version}"])
+    def test_lockfile_covers_a_managed_version_and_not_an_open_one(self, tmp_path, stated):
+        # The parent manages lib at 2.0. Another build locks lib 1.0.
+        managed = (
+            "<project><groupId>net.example</groupId><artifactId>parent</artifactId>"
+            "<version>1</version><properties><lib.version>2.0</lib.version></properties>"
+            "<dependencyManagement><dependencies><dependency><groupId>org.example</groupId>"
+            "<artifactId>lib</artifactId><version>2.0</version></dependency></dependencies>"
+            "</dependencyManagement></project>"
+        )
+        _write(tmp_path / "pom.xml", managed)
+        _write(
+            tmp_path / "app" / "pom.xml",
+            self._pom("app", ("lib", stated, "compile"), parent="parent"),
+        )
+        _write(
+            tmp_path / "tool" / "build.gradle",
+            "dependencies {\n  implementation 'org.example:lib:1.0'\n}\n",
+        )
+        lock = tmp_path / "tool" / "gradle.lockfile"
+        _write(lock, "org.example:lib:1.0=runtimeClasspath\n")
+        self._publish("lib", "2.0", ("below", "5.0"))
+
+        locked = (self.PROD, 0, (), "tool/build.gradle")
+        assert self._rows(tmp_path, include_dev=False) == {
+            ("lib", "1.0"): locked,
+            ("lib", "2.0"): (self.PROD, 0, (), "app/pom.xml"),
+            ("below", "5.0"): (self.PROD, 1, ("org.example:lib",), ""),
+        }
+
+        # At the managed version, the lockfile covers it: nothing is walked.
+        _write(lock, "org.example:lib:2.0=runtimeClasspath\n")
+        _write(tmp_path / "tool" / "build.gradle", "")
+        assert self._rows(tmp_path, include_dev=False) == {
+            ("lib", "2.0"): (self.PROD, 0, (), "app/pom.xml")
+        }
+
 
 class TestRenamedHexPackage:
     """A dependency renamed with ``hex:`` and the package of its local name are two."""

@@ -87,6 +87,9 @@ from licenseal.discovery.java.pom_xml import (
     _parse_pom,  # noqa: PLC2701
     _PomData,  # noqa: PLC2701
     _project_properties,  # noqa: PLC2701
+    _Reactor,  # noqa: PLC2701
+    _read_reactor,  # noqa: PLC2701
+    discover_pom_xml_dependencies,
 )
 from licenseal.discovery.npm.lockfiles import find_npm_lockfiles, parse_npm_lockfile
 from licenseal.discovery.php.lockfiles import (
@@ -1986,6 +1989,32 @@ def resolve_declared_versions(
     ]
 
 
+def _effective_pom_dependencies(
+    project_path: Path, exclude_paths: frozenset[Path], reactor: _Reactor
+) -> list[Dependency]:
+    """What each ``pom.xml`` of the tree depends on: its own declarations and inherited ones.
+
+    Discovery reports a declaration that several modules make under the
+    first of them. Here each POM has its own, with the POM as ``source``. A
+    POM inherits what a parent in the tree declares, except for a package
+    that it, or a parent nearer to it, declares itself.
+    """
+    stated: dict[str, list[Dependency]] = {}
+    for dep in discover_pom_xml_dependencies(project_path, exclude_paths=exclude_paths)[0]:
+        stated.setdefault(dep.source, []).append(dep)
+    sources = {
+        id(pom): path.relative_to(project_path).as_posix() for path, pom in reactor.poms.items()
+    }
+    out: list[Dependency] = []
+    for pom in reactor.poms.values():
+        nearer: set[str] = set()
+        for level in (pom, *reactor.ancestors(pom)):
+            declared = [d for d in stated.get(sources[id(level)], ()) if d.identity not in nearer]
+            out.extend(replace(d, source=sources[id(pom)]) for d in declared)
+            nearer.update(d.identity for d in declared)
+    return out
+
+
 def _resolve_java_transitive(
     *,
     direct_java_deps: list[Dependency],
@@ -2019,6 +2048,10 @@ def _resolve_java_transitive(
        PROD rows of a walk that includes the DEV directs are therefore
        the rows of a walk without them.
 
+    Both compare versions, so a ``pom.xml`` dependency whose version its
+    parent chain supplies is given that version first
+    (:func:`_with_parent_chain_version`).
+
     Workspace-local filter: multi-module Maven projects link parent →
     submodule via ``<modules>``; sibling artifact coordinates aren't
     published on Maven Central, so any in-tree ``groupId:artifactId``
@@ -2031,10 +2064,14 @@ def _resolve_java_transitive(
     so the license resolver gets a chance with the raw value — it'll
     typically UNKNOWN out, which is the right signal.
 
-    A node of the same name as a direct is not a second row when that
-    direct's own row stands for it: any version for a PROD direct, the
-    declared version for a DEV direct. Another version of a DEV direct's
-    artifact that a PROD direct pulls in is a PROD transitive.
+    A node at the version of a direct is not a second row: the direct's own
+    row stands for it. Another version of a direct's artifact is a row,
+    except where Maven does not use it: in the build of one POM, what the POM
+    declares, or inherits from a parent in the tree, takes precedence over
+    what its dependencies require. So the node is left out when each POM that
+    declares the parent of the subgraph has a declaration of its own for the
+    node's artifact, a production one if the parent is production's. Gradle
+    has no such rule, and one module's declaration says nothing of another's.
 
     ``deps_fetcher`` returns a structured ``(nodes, edges, unread)`` tuple
     rather than a raw response dict, so the ``fetcher`` JSON-fetcher is passed
@@ -2045,17 +2082,36 @@ def _resolve_java_transitive(
     custom ``deps_fetcher`` to drive the merge and attribution paths without
     going through respx.
     """
-    workspace_local_poms = _discover_workspace_local_pom_paths(
-        project_path, exclude_paths=exclude_paths
-    )
+    reactor = _read_reactor(project_path, exclude_paths)
+    workspace_local_poms = reactor.paths
     workspace_local = set(workspace_local_poms)
 
-    declarations = _declarations(direct_java_deps)
+    # ---- Declared versions ----
+    # Deps from the same POM share the same parent chain, and the
+    # ``RegistryCache`` dedupes the Maven Central fetches across sibling poms.
+    # ``declared_by`` keeps, for each package and version, the declarations
+    # that come to it, each with the build file that makes it.
+    in_poms: dict[tuple[str, str], list[Dependency]] = {}
+    for d in _effective_pom_dependencies(project_path, exclude_paths, reactor):
+        in_poms.setdefault((d.identity, d.version_constraint.strip()), []).append(d)
+    directs: list[Dependency] = []
+    declared_by: dict[tuple[str, str], list[Dependency]] = {}
+    for d in direct_java_deps:
+        if d.group == DependencyGroup.DEV and not include_dev:
+            continue
+        direct = _with_parent_chain_version(
+            d, project_path, workspace_local_poms, client, pom_fetcher
+        )
+        directs.append(direct)
+        declared_by.setdefault((direct.identity, direct.version_constraint), []).extend(
+            [d, *in_poms.get((d.identity, d.version_constraint.strip()), [])]
+        )
 
     # ---- Gradle lockfile path ----
     # The file lists coordinates without telling direct from transitive, so
     # a row stays as listed unless a declaration admits its version, and
     # then takes that declaration's build file as its source.
+    declarations = _declarations(directs)
     listed = [
         dep
         for lockfile in find_gradle_lockfiles(project_path, exclude_paths=exclude_paths)
@@ -2067,11 +2123,7 @@ def _resolve_java_transitive(
     ]
 
     # ---- deps.dev :dependencies path for uncovered directs ----
-    direct_uncovered = [
-        d
-        for d in _uncovered_by(out, direct_java_deps)
-        if d.name not in workspace_local and (include_dev or d.group != DependencyGroup.DEV)
-    ]
+    direct_uncovered = [d for d in _uncovered_by(out, directs) if d.name not in workspace_local]
     # A dependency with an origin is a local file: it is a row as it stands,
     # with no managed version to look up and no subgraph to walk.
     out.extend(d for d in direct_uncovered if d.origin)
@@ -2081,12 +2133,6 @@ def _resolve_java_transitive(
     # Recorded for Gradle build files only: Maven has no lockfile format.
     _record_missing_lockfiles(project_path, direct_uncovered)
 
-    # ---- Parent-chain version resolution ----
-    # A ``pom.xml`` dependency whose version its parent chain supplies gets
-    # that version (:func:`_with_parent_chain_version`). Deps from the same
-    # POM share the same parent chain, and the ``RegistryCache`` dedupes the
-    # Maven Central fetches across sibling poms.
-    #
     # A Gradle coordinate declared with no version (the build leaves it to a
     # BOM or a dependency-management plugin) has no POM to walk. It is given
     # its artifact's latest release, marked as an estimate, and is then
@@ -2096,9 +2142,7 @@ def _resolve_java_transitive(
         lambda d: estimate_gradle_version(d, client, pom_fetcher), direct_uncovered, max_workers
     )
     direct_uncovered = [
-        replace(d, version_constraint=estimate, version_estimated=True)
-        if estimate
-        else _with_parent_chain_version(d, project_path, workspace_local_poms, client, pom_fetcher)
+        replace(d, version_constraint=estimate, version_estimated=True) if estimate else d
         for d, estimate in zip(direct_uncovered, gradle_estimates, strict=True)
     ]
 
@@ -2137,6 +2181,13 @@ def _resolve_java_transitive(
     prod_owners: dict[tuple[str, str], set[str]] = {}
     dev_owners: dict[tuple[str, str], set[str]] = {}
     node_names: dict[tuple[str, str], str] = {}
+    # The group in which each build file declares a package at a version. A
+    # declaration that comes to no version takes no precedence over one.
+    declared_groups: dict[tuple[str, str], set[DependencyGroup]] = {}
+    for (identity, version), declaring in declared_by.items():
+        if concrete_maven_version(version) is not None:
+            for d in declaring:
+                declared_groups.setdefault((d.source, identity), set()).add(d.group)
     # Carry the caller's context into the fetch workers (see
     # licenseal._concurrency): a bare pool fetches in an empty context.
     subgraphs = map_with_context(_one, walkable, max_workers)
@@ -2144,46 +2195,37 @@ def _resolve_java_transitive(
         # deps.dev did not return this direct's whole graph: a gap on the
         # manifest that declares it, Maven ``pom.xml`` included.
         _record_unread_dependencies(project_path, direct.source, unread)
-        owners = prod_owners if direct.group == DependencyGroup.PROD else dev_owners
+        declaring = declared_by.get((direct.identity, direct.version_constraint), [direct])
         for node_name, node_version in nodes:
             if node_name in workspace_local:
                 continue
-            key = (Ecosystem.JAVA.identity(node_name), node_version)
-            node_names.setdefault(key, node_name)
-            owners.setdefault(key, set()).add(direct.name)
+            identity = Ecosystem.JAVA.identity(node_name)
+            key = (identity, node_version)
+            for d in declaring:
+                beside = declared_groups.get((d.source, identity), set())
+                if d.source.endswith("pom.xml") and beside & {DependencyGroup.PROD, d.group}:
+                    continue
+                node_names.setdefault(key, node_name)
+                owners = prod_owners if d.group == DependencyGroup.PROD else dev_owners
+                owners.setdefault(key, set()).add(direct.name)
 
-    prod_direct_names = {d.identity for d, _ in walkable if d.group == DependencyGroup.PROD}
-    dev_direct_keys = {
-        (d.identity, pinned) for d, pinned in walkable if d.group == DependencyGroup.DEV
-    }
-    dev_direct_names = {name for name, _ in dev_direct_keys}
     # A DEV direct ships when a PROD direct pulls in the version it declares.
-    _promote_directs_reached_from_prod(out, first_direct, dev_direct_keys & prod_owners.keys())
+    _promote_directs_reached_from_prod(out, first_direct, prod_owners.keys())
 
+    direct_keys = {(d.identity, pinned) for d, pinned in walkable}
     for key, node_name in node_names.items():
-        identity, node_version = key
-        if identity in prod_direct_names or key in dev_direct_keys:
-            # A direct's own row stands for the node: a PROD direct's for any
-            # version of its artifact, a DEV direct's for the version it
-            # declares (promoted above when a PROD direct pulls that in).
+        if key in direct_keys:
+            # The row of the direct at this version stands for the node.
             continue
-        if key in prod_owners:
-            group = DependencyGroup.PROD
-        elif identity in dev_direct_names:
-            # Another version of a DEV direct, pulled in by DEV directs only.
+        group = DependencyGroup.PROD if key in prod_owners else DependencyGroup.DEV
+        if group == DependencyGroup.DEV and not include_dev:
+            # Only a module that declares a production dependency for its
+            # tests gets this version.
             continue
-        else:
-            group = DependencyGroup.DEV
-
-        # No emission-time ``include_dev`` filter here: DEV direct deps
-        # are already filtered out of ``direct_uncovered`` upstream, so
-        # ``dev_owners`` is empty when ``include_dev=False`` — no DEV
-        # transitive can reach this point under that mode.
-
         out.append(
             Dependency(
                 name=node_name,
-                version_constraint=f"=={node_version}",
+                version_constraint=f"=={key[1]}",
                 ecosystem=Ecosystem.JAVA,
                 group=group,
                 depth=1,
