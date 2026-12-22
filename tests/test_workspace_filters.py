@@ -251,7 +251,7 @@ _MEMBER_IN_ANOTHER_CASE: dict[str, dict[str, str]] = {
     },
     "ruby": {
         "core_lib.gemspec": 'Gem::Specification.new do |spec|\n  spec.name = "core_lib"\nend\n',
-        "Gemfile": 'source "https://rubygems.org"\ngem "Core_Lib"\n',
+        "app.gemspec": 'Gem::Specification.new { |s| s.add_dependency "Core_Lib" }\n',
     },
     "go": {
         "core/go.mod": "module example.com/Core\n\ngo 1.22\n",

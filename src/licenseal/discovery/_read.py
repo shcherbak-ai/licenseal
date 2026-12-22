@@ -82,6 +82,7 @@ __all__ = [
     "record_unfollowed_reference",
     "record_unlisted_dependencies",
     "record_unmapped_repositories",
+    "record_unread_declaration",
     "record_unread_dependencies",
     "record_unread_entries",
     "record_walk_error",
@@ -411,6 +412,22 @@ def record_unmapped_repositories(
         f"declares repositories ({listed}) without naming their packages, and no {lockfile} "
         "was read for it: those packages cannot be told from registry packages and may have "
         f"been resolved from {registry}",
+        is_gap=True,
+    )
+
+
+def record_unread_declaration(manifest: Path, what: str) -> None:
+    """Record that ``manifest`` declares dependencies in a form that is not read (a gap).
+
+    For the manifests that are program code (a Gemfile, a ``mix.exs``, a
+    Makefile): the parser recognised a declaration, or code that produces
+    some, whose value is known only when the code runs. What could be read of
+    it is in the report. ``what`` names the construct in the parser's own
+    words, never with text of the manifest.
+    """
+    _record(
+        manifest,
+        f"holds {what}, which is not read; dependencies may be missing or incomplete",
         is_gap=True,
     )
 

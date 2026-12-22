@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-from pathlib import Path  # noqa: F401 - used by monkeypatch in tests
+import textwrap
+from pathlib import Path
 
 import pytest
 
 from licenseal.discovery import ProjectLicense, detect_project_license, discover_all_dependencies
+from licenseal.discovery._origin import UNRECORDED
+from licenseal.discovery._read import collect_read_diagnostics
+from licenseal.discovery._tokens import UNENDED, UNPAIRED
 from licenseal.discovery.ruby.gemfile import (
     collect_dev_direct_names,
     discover_gemfile_dependencies,
 )
 from licenseal.discovery.ruby.gemspec import (
-    _license_array_body_to_raw,
     detect_project_license_gemspec,
     discover_gemspec_dependencies,
     workspace_gemspec_names,
@@ -20,6 +23,38 @@ from licenseal.discovery.ruby.gemspec import (
 from licenseal.models import DependencyGroup, Ecosystem
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "gemfile"
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(textwrap.dedent(text), encoding="utf-8")
+    return path
+
+
+def _gap(what: str) -> str:
+    return f"holds {what}, which is not read; dependencies may be missing or incomplete"
+
+
+def _gemfile(root: Path, text: str) -> tuple[dict[str, tuple[str, str, str]], set[str]]:
+    """Read ``text`` as a Gemfile: ``{gem: (constraint, group, origin)}`` and the gaps."""
+    _write(root / "Gemfile", text)
+    with collect_read_diagnostics() as diagnostics:
+        deps, _ = discover_gemfile_dependencies(root)
+    assert all(d.is_gap and d.path == root / "Gemfile" for d in diagnostics)
+    rows = {d.name: (d.version_constraint, d.group.value, d.origin) for d in deps}
+    assert len(rows) == len(deps)
+    return rows, {d.reason for d in diagnostics}
+
+
+def _gemspec(root: Path, body: str) -> tuple[dict[str, tuple[str, str]], set[str]]:
+    """Read a gemspec with ``body``: ``{gem: (constraint, group)}`` and the gaps."""
+    text = f"Gem::Specification.new do |s|\n{textwrap.dedent(body)}\nend\n"
+    gemspec = _write(root / "acme.gemspec", text)
+    with collect_read_diagnostics() as diagnostics:
+        deps, _ = discover_gemspec_dependencies(root)
+    assert all(d.is_gap and d.path == gemspec for d in diagnostics)
+    rows = {d.name: (d.version_constraint, d.group.value) for d in deps}
+    return rows, {d.reason for d in diagnostics}
 
 
 class TestDiscoverGemfileDependencies:
@@ -83,15 +118,24 @@ class TestDiscoverGemfileDependencies:
         assert "Gemfile" in sources
         assert any("apps/api/Gemfile" in s for s in sources)
 
-    def test_workspace_internal_filter(self, tmp_path):
+    def test_only_a_path_makes_a_gem_the_projects_own(self, tmp_path):
+        # Bundler takes a gem without a source from rubygems.org, whatever
+        # gems the tree holds. The one with a path is counted as the
+        # project's own.
+        (tmp_path / "components" / "by-path").mkdir(parents=True)
         (tmp_path / "Gemfile").write_text(
-            'source "https://rubygems.org"\ngem "internal"\ngem "external"\n'
+            'source "https://rubygems.org"\n'
+            'gem "by-name"\n'
+            'gem "by-path", path: "components/by-path"\n'
+            'gem "forked", git: "https://git.example.org/team/forked.git"\n'
         )
         deps, filtered = discover_gemfile_dependencies(
-            tmp_path, workspace_names=frozenset({"internal"})
+            tmp_path, workspace_names=frozenset({"by-name", "by-path", "forked"})
         )
-        names = {d.name for d in deps}
-        assert names == {"external"}
+        assert {d.name: d.origin for d in deps} == {
+            "by-name": "",
+            "forked": "git+https://git.example.org/team/forked.git",
+        }
         assert filtered == 1
 
     def test_comment_stripping(self, tmp_path):
@@ -164,12 +208,10 @@ class TestDiscoverGemfileDependencies:
         assert by_name["b"] == DependencyGroup.DEV
         assert by_name["c"] == DependencyGroup.DEV
 
-    def test_stray_end_at_depth_zero_ignored(self, tmp_path):
-        # A spurious ``end`` with no open block must not underflow; the gem
-        # after it still parses.
-        (tmp_path / "Gemfile").write_text('source "https://rubygems.org"\ngem "a"\nend\ngem "b"\n')
-        deps, _ = discover_gemfile_dependencies(tmp_path)
-        assert {d.name for d in deps} == {"a", "b"}
+    def test_stray_end_is_recorded_and_the_gems_are_read(self, tmp_path):
+        rows, gaps = _gemfile(tmp_path, 'gem "a"\nend\ngem "b"\n')
+        assert set(rows) == {"a", "b"}
+        assert gaps == {_gap(UNPAIRED)}
 
     def test_top_level_do_block_gems_are_prod(self, tmp_path):
         # A ``do`` block at top level (no enclosing group) → gems PROD; the
@@ -192,25 +234,52 @@ class TestDiscoverGemfileDependencies:
         assert deps == []
         assert filtered == 0
 
-    def test_empty_gem_call_skipped(self, tmp_path):
-        (tmp_path / "Gemfile").write_text('source "https://rubygems.org"\ngem ""\ngem "real"\n')
-        deps, _ = discover_gemfile_dependencies(tmp_path)
-        assert {d.name for d in deps} == {"real"}
+    @pytest.mark.parametrize("name", ['""', '"   "'])
+    def test_blank_gem_name_has_no_row_and_is_recorded(self, tmp_path, name):
+        rows, gaps = _gemfile(tmp_path, f'gem {name}\ngem "real"\n')
+        assert set(rows) == {"real"}
+        assert gaps == {_gap("a `gem` call whose name is not a string literal")}
 
-    def test_whitespace_only_gem_name_skipped(self, tmp_path):
-        # Regex matches whitespace-only content between quotes; the strip
-        # step empties it and the `if not name` branch fires.
-        (tmp_path / "Gemfile").write_text('source "https://rubygems.org"\ngem "   "\ngem "real"\n')
-        deps, _ = discover_gemfile_dependencies(tmp_path)
-        assert {d.name for d in deps} == {"real"}
-
-    def test_duplicate_gem_lines_deduped(self, tmp_path):
-        (tmp_path / "Gemfile").write_text(
-            'source "https://rubygems.org"\ngem "rails"\ngem "rails", "7.0"\n'
+    def test_gem_declared_twice(self, tmp_path):
+        # Two lines that ask for the same are one dependency; two that ask
+        # for different versions, or name different sources, are two.
+        _write(
+            tmp_path / "Gemfile",
+            """\
+            gem "same", "1.0"
+            gem "same", "1.0"
+            gem "versions"
+            gem "versions", "7.0"
+            if ENV["EDGE"]
+              gem "sources", git: "https://git.example.org/team/sources.git"
+            else
+              gem "sources", "~> 7.0"
+            end
+            """,
         )
-        deps, _ = discover_gemfile_dependencies(tmp_path)
-        rails = [d for d in deps if d.name == "rails"]
-        assert len(rails) == 1
+        deps, _ = discover_all_dependencies(tmp_path)
+        assert [(d.name, d.version_constraint, d.origin) for d in deps] == [
+            ("same", "1.0", ""),
+            ("versions", "", ""),
+            ("versions", "7.0", ""),
+            ("sources", "", "git+https://git.example.org/team/sources.git"),
+            ("sources", "~> 7.0", ""),
+        ]
+
+    def test_own_gem_with_a_released_alternative(self, tmp_path):
+        (tmp_path / "engines" / "engine").mkdir(parents=True)
+        rows, gaps = _gemfile(
+            tmp_path,
+            """\
+            if ENV["LOCAL"]
+              gem "engine", path: "engines/engine"
+            else
+              gem "engine", "~> 1.0"
+            end
+            """,
+        )
+        assert rows == {"engine": ("~> 1.0", "prod", "")}
+        assert gaps == set()
 
     def test_pending_continuation_at_eof(self, tmp_path):
         # File ends mid-continuation (trailing comma, no closing line) —
@@ -288,7 +357,8 @@ class TestGemfileGroupClassification:
             ("group :test, EXTRA_GROUP do", DependencyGroup.PROD),
             ("group *DEV_GROUPS do", DependencyGroup.PROD),
             ('group "test" + SUFFIX do', DependencyGroup.PROD),
-            ("group *%w|development test| do", DependencyGroup.PROD),
+            # Any delimiter opens a word list, and only its own closes it.
+            ("group *%w|development test| do", DependencyGroup.DEV),
             ("group *%w[development test) do", DependencyGroup.PROD),
             # No names at all: Bundler's implicit default group.
             ("group do", DependencyGroup.PROD),
@@ -340,7 +410,7 @@ class TestGemfileGroupClassification:
             # Values the parser can't read are never assumed dev.
             ("groups: []", DependencyGroup.PROD),
             ("groups: %w[]", DependencyGroup.PROD),
-            ("groups: %w|development test|", DependencyGroup.PROD),
+            ("groups: %w|development test|", DependencyGroup.DEV),
             ("groups: %w[development test] + EXTRA_GROUPS", DependencyGroup.PROD),
             ("groups: %w[development test].map(&:to_sym)", DependencyGroup.PROD),
             ("groups: [%w[development test]]", DependencyGroup.PROD),
@@ -388,7 +458,7 @@ class TestGemfileGroupClassification:
             "group :development do\n"
             '  gem "block-dev-inline-test", group: :test\n'
             '  gem "block-dev-inline-custom", group: :database\n'
-            '  gem "block-dev-inline-unreadable", groups: [\n'
+            '  gem "block-dev-inline-unreadable", groups: BUILD_GROUPS\n'
             "end\n"
             "group :production do\n"
             '  gem "block-prod-inline-test", group: :test\n'
@@ -508,27 +578,23 @@ class TestDiscoverGemspecDependencies:
         deps, _ = discover_gemspec_dependencies(tmp_path)
         assert deps[0].version_constraint == ""
 
-    def test_duplicate_dep_calls_deduped(self, tmp_path):
-        (tmp_path / "x.gemspec").write_text(
-            "Gem::Specification.new do |s|\n"
-            '  s.add_dependency "rack"\n'
-            '  s.add_dependency "rack", "1.0"\n'
-            "end\n"
+    def test_dependency_added_twice(self, tmp_path):
+        # As the gemspecs RubyGems generates do, one call for each API.
+        _write(
+            tmp_path / "x.gemspec",
+            """\
+            Gem::Specification.new do |s|
+              if s.respond_to? :add_runtime_dependency then
+                s.add_runtime_dependency "rack", "1.0"
+              else
+                s.add_dependency "rack", "1.0"
+              end
+              s.add_dependency "rack", "2.0" if RUBY_VERSION >= "3"
+            end
+            """,
         )
-        deps, _ = discover_gemspec_dependencies(tmp_path)
-        assert sum(1 for d in deps if d.name == "rack") == 1
-
-    def test_whitespace_only_dep_name_skipped(self, tmp_path):
-        # The dep-call regex requires non-empty match but the captured
-        # name can be whitespace-only after stripping. Skipped silently.
-        (tmp_path / "x.gemspec").write_text(
-            "Gem::Specification.new do |s|\n"
-            '  s.add_dependency "   "\n'
-            '  s.add_dependency "real"\n'
-            "end\n"
-        )
-        deps, _ = discover_gemspec_dependencies(tmp_path)
-        assert {d.name for d in deps} == {"real"}
+        deps, _ = discover_all_dependencies(tmp_path)
+        assert [(d.name, d.version_constraint) for d in deps] == [("rack", "1.0"), ("rack", "2.0")]
 
     def test_read_error_swallowed(self, tmp_path, monkeypatch):
         (tmp_path / "x.gemspec").write_text(
@@ -585,8 +651,8 @@ class TestDetectProjectLicenseGemspec:
         )
         assert detect_project_license_gemspec(tmp_path / "a.gemspec") == "MIT"
 
-    def test_plural_overrides_singular(self, tmp_path):
-        # Plural form preferred when both present.
+    def test_plural_after_singular(self, tmp_path):
+        # Both set the same field.
         (tmp_path / "a.gemspec").write_text(
             "Gem::Specification.new do |s|\n"
             '  s.license = "MIT"\n'
@@ -632,16 +698,435 @@ class TestDetectProjectLicenseGemspec:
         assert detect_project_license_gemspec(tmp_path / "a.gemspec") == ""
 
 
-class TestLicenseArrayBodyToRaw:
-    def test_single_string(self):
-        assert _license_array_body_to_raw('"MIT"') == "MIT"
+class TestGemspecSpellings:
+    """Every way a gemspec writes a string, and the ones that are not read."""
 
-    def test_multi_string(self):
-        assert _license_array_body_to_raw('"MIT", "Apache-2.0"') == "MIT OR Apache-2.0"
+    @pytest.mark.parametrize(
+        ("call", "expected"),
+        [
+            # What RubyGems itself generates.
+            ('add_runtime_dependency(%q<gem-a>.freeze, ["~> 1.0"])', "~> 1.0"),
+            ('add_dependency(%q<gem-a>, [">= 1.5", "< 3"])', ">= 1.5, < 3"),
+            ('add_dependency("gem-a".freeze, "~> 1.0".freeze)', "~> 1.0"),
+            ('add_dependency "gem-a", ["~> 1.0".freeze].freeze', "~> 1.0"),
+            ("add_dependency 'gem-a', %w[>=1.5 <3]", ">=1.5, <3"),
+            ('add_dependency "gem-a", *["~> 1.0"]', "~> 1.0"),
+            ('add_dependency "gem-a",\n  "~> 1.0"', "~> 1.0"),
+            ('add_dependency "gem-a", # why\n\n  # and more\n  "~> 1.0"', "~> 1.0"),
+            ('add_dependency "gem-a", \\\n  "~> 1.0"', "~> 1.0"),
+            ('add_dependency(\n  "gem-a",\n  "~> 1.0",\n)', "~> 1.0"),
+            ('add_dependency ("gem-a"), "~> 1.0"', "~> 1.0"),
+            ('add_dependency "gem-a", "~> 1.0" if RUBY_VERSION > "3"', "~> 1.0"),
+            ('add_dependency "gem-a", "~> 1.0"; s.version = "1"', "~> 1.0"),
+            ("add_dependency %Q(gem-a), %|~> 1.0|", "~> 1.0"),
+            ("add_dependency 'gem-a', []", ""),
+        ],
+    )
+    def test_name_and_constraint(self, tmp_path, call, expected):
+        assert _gemspec(tmp_path, f"s.{call}") == ({"gem-a": (expected, "prod")}, set())
 
-    def test_mixed_quotes(self):
-        assert _license_array_body_to_raw("'MIT', \"Apache-2.0\"") == "MIT OR Apache-2.0"
+    @pytest.mark.parametrize(
+        "requirement", ["Acme::RACK", '"~> #{Acme::RACK}"', '["~> 1.0", LIMIT].compact', '"a" "b"']
+    )
+    def test_requirement_that_is_not_a_literal(self, tmp_path, requirement):
+        rows, gaps = _gemspec(tmp_path, f's.add_dependency "gem-a", {requirement}, "< 9"')
+        assert rows == {"gem-a": ("< 9", "prod")}
+        assert gaps == {_gap("a version requirement that is not a string literal")}
 
-    def test_empty_body(self):
-        assert _license_array_body_to_raw("") == ""
-        assert _license_array_body_to_raw("   ") == ""
+    @pytest.mark.parametrize(
+        "body",
+        [
+            '%w[a-gem b-gem].each { |name| s.add_dependency name, "~> 1.0" }',
+            's.add_dependency "gem-#{suffix}"',
+            's.add_dependency ""',
+            's.add_dependency "   "',
+            "s.add_dependency",
+        ],
+    )
+    def test_name_that_is_not_a_literal(self, tmp_path, body):
+        rows, gaps = _gemspec(tmp_path, f'{body}\ns.add_development_dependency "real"')
+        assert rows == {"real": ("", "dev")}
+        assert gaps == {_gap("a dependency whose name is not a string literal")}
+
+    def test_own_gem_with_a_computed_version_is_not_a_gap(self, tmp_path):
+        # The gems of a multi-gem repository require each other at the
+        # version they share, which is a constant. Nothing is missing.
+        _write(tmp_path / "core.gemspec", 'Gem::Specification.new { |s| s.name = "acme-core" }\n')
+        _write(
+            tmp_path / "web.gemspec",
+            'Gem::Specification.new { |s| s.add_dependency "acme-core", Acme::VERSION }\n',
+        )
+        with collect_read_diagnostics() as diagnostics:
+            deps, filtered = discover_all_dependencies(tmp_path)
+        assert (deps, filtered[Ecosystem.RUBY], diagnostics) == ([], 1, [])
+
+    def test_methods_and_symbols_of_the_same_name_are_not_calls(self, tmp_path):
+        rows, gaps = _gemspec(
+            tmp_path,
+            """
+            s.respond_to?(:add_dependency)
+            add_dependency "no-receiver"
+            s.name = "acme"
+            """,
+        )
+        assert (rows, gaps) == ({}, set())
+
+
+# Comments and literals that hold what would be a dependency, a license, or a
+# name if it were code. Whatever comes after each of them is still read.
+_NOT_CODE = {
+    "comment": '# s.add_dependency "gone"\n# s.license = "GPL-3.0-only"',
+    "trailing comment": 's.version = "1" # s.license = "GPL-3.0-only"',
+    "hash sign in a string": "s.summary = 'C# and F#' # s.license = \"GPL-3.0-only\"",
+    "line that starts like a marker": "_x = 1\n=begins",
+    "block comment": '\n=begin\ns.add_dependency "gone"\ns.license = "GPL-3.0-only"\n=end',
+    "string": "s.summary = 's.license = \"GPL-3.0-only\"'",
+    "escaped quote": r's.summary = "a 19\" rack: s.license = \"GPL-3.0-only\""',
+    "interpolation": 's.summary = "#{names.map { |n| "s.license = \'}\'" }.join("}")} \\#{x}"',
+    "single quotes": r"s.summary = 'it\'s \\'",
+    "percent literal": 's.summary = %q{it\'s {s.license = "GPL-3.0-only"}}',
+    "percent literal with a line of its own": '%(\ns.add_dependency "gone"\n)',
+    "heredoc": 's.description = <<~TEXT\n  It\'s\n  s.add_dependency "gone"\n  TEXT',
+    "two heredocs": (
+        's.description = [<<-A, <<"B"]\n  s.add_dependency "gone"\n  A\n  s.license = "GPL-2.0"\nB'
+    ),
+    "command": "s.files = `git ls-files \"s.license = 'GPL-3.0-only'\"`.split($\\)",
+    "regular expression": 's.files = files.grep(/[\'"#]/i) + files.grep_v(%r{^(test|"spec)/}x)',
+    "regular expression without parentheses": 's.files = Dir["*"].grep /[\'"]/',
+    "character": 's.summary = [?", ?\'].join(?")',
+    "global variable": "s.files = $\".map { |f| f } + [$', $:]",
+    "symbol": "s.metadata = { :\"it's\" => 1, :'b' => 2, \"c's\": 3 }",
+    "division": 's.version = (10 / 2).to_s + "/" + (9 % 4 / 2).to_s',
+    "shift": 's.files << "a" << NAME',
+    "after the program": "",
+}
+
+
+class TestRubyCommentsAndLiterals:
+    @pytest.mark.parametrize("text", _NOT_CODE.values(), ids=_NOT_CODE)
+    def test_gemspec(self, tmp_path, text):
+        gemspec = _write(tmp_path / "acme.gemspec", "")
+        gemspec.write_text(
+            'Gem::Specification.new do |s|\ns.name = "real-name"\ns.license = "MIT"\n'
+            f'{text}\ns.add_dependency "kept", "~> 1.0"\nend\n'
+            '__END__\ns.license = "GPL-3.0-only"\ns.add_dependency "gone"\n',
+            encoding="utf-8",
+        )
+        with collect_read_diagnostics() as diagnostics:
+            deps, _ = discover_gemspec_dependencies(tmp_path)
+        assert [(d.name, d.version_constraint) for d in deps] == [("kept", "~> 1.0")]
+        assert diagnostics == []
+        assert detect_project_license_gemspec(gemspec) == "MIT"
+        assert workspace_gemspec_names(tmp_path) == {"real-name"}
+
+    @pytest.mark.parametrize("text", _NOT_CODE.values(), ids=_NOT_CODE)
+    def test_gemfile(self, tmp_path, text):
+        (tmp_path / "Gemfile").write_text(
+            f'group :test do\n{text.replace("s.add_dependency", "gem")}\ngem "kept"\nend\n'
+            'gem "after"\n__END__\ngem "gone"\n',
+            encoding="utf-8",
+        )
+        with collect_read_diagnostics() as diagnostics:
+            deps, _ = discover_gemfile_dependencies(tmp_path)
+        assert [(d.name, d.group.value) for d in deps] == [("kept", "dev"), ("after", "prod")]
+        assert diagnostics == []
+
+    @pytest.mark.parametrize(
+        ("unended", "after"),
+        [
+            ('s.summary = "never closed', ["after"]),
+            ("s.summary = %q{ {}", ["after"]),
+            ("s.summary = \"never closed\ns.authors = 'a', 'b', 'c", ["after"]),
+            ("s.description = <<~TEXT", ["after"]),
+            ("=begin", []),
+        ],
+    )
+    def test_literal_without_an_end(self, tmp_path, unended, after):
+        # Ruby does not load such a file. What comes before the literal and
+        # on the lines after it is reported, and the file is a gap.
+        _write(
+            tmp_path / "acme.gemspec",
+            f"s.add_dependency 'before'\n{unended}\ns.add_dependency 'after'\n",
+        )
+        with collect_read_diagnostics() as diagnostics:
+            deps, _ = discover_gemspec_dependencies(tmp_path)
+        assert [d.name for d in deps] == ["before", *after]
+        assert [d.reason for d in diagnostics] == [_gap(UNENDED)]
+
+
+class TestGemspecLicense:
+    @pytest.mark.parametrize(
+        ("body", "expected"),
+        [
+            ('s.licenses = ["MIT".freeze]', "MIT"),
+            ("s.licenses = ['MIT', \"Apache-2.0\"]", "MIT OR Apache-2.0"),
+            ("s.licenses = %w[MIT Ruby]", "MIT OR Ruby"),
+            ("s.licenses = [\n  'MIT', # ours\n  'Ruby',\n]", "MIT OR Ruby"),
+            ("s.license = %q(MIT)", "MIT"),
+            ('s.license     = "MIT".freeze', "MIT"),
+            # Both set one field, so the last one counts.
+            ('s.licenses = ["GPL-3.0-only"]\ns.license = "MIT"', "MIT"),
+            ('# s.license = "MIT"\ns.license = "GPL-3.0-only"', "GPL-3.0-only"),
+            # A part that is not read could be the strictest one.
+            ('s.licenses = ["MIT", Acme::LICENSE]', ""),
+            ('s.license = "MIT #{x}"', ""),
+            ("s.licenses = []", ""),
+            ("s.licenses = ", ""),
+            ('puts s.license if s.license == "MIT"', ""),
+        ],
+    )
+    def test_value(self, tmp_path, body, expected):
+        gemspec = _write(tmp_path / "a.gemspec", f"Gem::Specification.new do |s|\n{body}\nend\n")
+        assert detect_project_license_gemspec(gemspec) == expected
+
+
+class TestGemfileSpellings:
+    @pytest.mark.parametrize(
+        ("line", "expected"),
+        [
+            ('gem("gem-a", "~> 1.0")', ("~> 1.0", "prod", "")),
+            ('gem("gem-a")', ("", "prod", "")),
+            ('gem ("gem-a"), "~> 1.0"', ("~> 1.0", "prod", "")),
+            ('gem(\n  "gem-a",\n  "~> 1.0",\n)', ("~> 1.0", "prod", "")),
+            ('gem "gem-a", ["~> 1.0", ">= 1.2"]', ("~> 1.0, >= 1.2", "prod", "")),
+            ('gem %q<gem-a>.freeze, "~> 1.0"', ("~> 1.0", "prod", "")),
+            ('gem "gem-a", "~> 1.0" if RUBY_VERSION > "3"', ("~> 1.0", "prod", "")),
+            ('gem "gem-a", "~> 1.0", require: false unless ENV["CI"]', ("~> 1.0", "prod", "")),
+            ('gem "gem-a", { "require" => false, group: :test }', ("", "dev", "")),
+            ('gem "gem-a",\n\n  # why\n\n  "~> 1.0"', ("~> 1.0", "prod", "")),
+            ('gem "gem-a", \\\n  "~> 1.0"', ("~> 1.0", "prod", "")),
+            ('gem "gem-a",\n  # our patch\n  path: "../x"', ("", "prod", "../x")),
+            ('gem "gem-a",\n  path:\n    "../x"', ("", "prod", "../x")),
+            ('gem "gem-a", "path": "../x"', ("", "prod", "../x")),
+            ('gem "gem-a", gitlab: "team/x"', ("", "prod", "git+https://gitlab.com/team/x.git")),
+            ('gem "gem-a", source: "https://gems.example.org"', ("", "prod", "")),
+        ],
+    )
+    def test_gem_call(self, tmp_path, line, expected):
+        assert _gemfile(tmp_path, line + "\n") == ({"gem-a": expected}, set())
+
+    @pytest.mark.parametrize(
+        ("argument", "expected"),
+        [
+            # These can only be a version.
+            ('"~> #{RAILS}"', ("", "prod", "")),
+            ('ENV["RAILS"]', ("", "prod", "")),
+            ('ENV.fetch("RAILS", "~> 7.0")', ("", "prod", "")),
+            ('ENV["RAILS"] || "~> 7.0", "< 9"', ("< 9", "prod", "")),
+            # These can hold a source.
+            ("version", ("", "prod", UNRECORDED)),
+            ("**options", ("", "prod", UNRECORDED)),
+            ('"~> 7.0", options', ("~> 7.0", "prod", UNRECORDED)),
+            ('ENV["EDGE"] ? { github: "team/x" } : "7.0"', ("", "prod", UNRECORDED)),
+            # The source is written, and the rest is not read.
+            (
+                'version, git: "https://git.example.org/x.git"',
+                ("", "prod", "git+https://git.example.org/x.git"),
+            ),
+        ],
+    )
+    def test_argument_that_is_not_a_literal(self, tmp_path, argument, expected):
+        rows, gaps = _gemfile(tmp_path, f'gem "gem-a", {argument}\n')
+        assert rows == {"gem-a": expected}
+        assert gaps == {_gap("a `gem` call with an argument that is not a literal")}
+
+    def test_argument_that_is_not_a_literal_inside_a_source_block(self, tmp_path):
+        rows, _ = _gemfile(tmp_path, 'path "../x" do\n  gem "gem-a", version\nend\n')
+        assert rows == {"gem-a": ("", "prod", "../x")}
+
+    @pytest.mark.parametrize(
+        ("text", "what"),
+        [
+            (
+                '%w[a-gem b-gem].each do |name|\n  gem name, "~> 1.0"\nend',
+                "a `gem` call whose name is not a string literal",
+            ),
+            ('eval_gemfile "shared.gemfile"', "a call of `eval_gemfile`"),
+            ('eval_gemfile("shared.gemfile") if ENV["X"]', "a call of `eval_gemfile`"),
+            ('instance_eval File.read("Gemfile.local")', "a call of `instance_eval`"),
+            ('eval(File.read("Gemfile.local"), binding)', "a call of `eval`"),
+            ('path "engines"', "a `path` source without a block"),
+            ('gemspec path: "../other"', "a `gemspec` call for a directory that is not scanned"),
+            ("gemspec path: DIR", "a `gemspec` call for a directory that is not scanned"),
+        ],
+    )
+    def test_construct_that_is_not_read(self, tmp_path, text, what):
+        rows, gaps = _gemfile(tmp_path, f'{text}\ngem "real"\n')
+        assert rows == {"real": ("", "prod", "")}
+        assert gaps == {_gap(what)}
+
+    def test_what_only_looks_like_a_declaration(self, tmp_path):
+        (tmp_path / "engines").mkdir()
+        rows, gaps = _gemfile(
+            tmp_path,
+            """\
+            gemspec
+            gemspec path: "engines", name: "engine"
+            path = File.expand_path("..", __dir__)
+            group = :test
+            Bundler.gem "no"
+            Bundler
+              .gem "no"
+            def gem(*) = super
+            specs.each { |gem| puts gem.name, git, gem }
+            git_source(:partial)
+            group :test
+            """,
+        )
+        assert (rows, gaps) == ({}, set())
+
+    @pytest.mark.parametrize(
+        "text", ["gem (", "gem ()", "gem", "gem *", "group", "git_source(:x) {"]
+    )
+    def test_call_without_its_arguments(self, tmp_path, text):
+        rows, gaps = _gemfile(tmp_path, text)
+        assert rows == {}
+        assert gaps <= {_gap(UNPAIRED), _gap("a `gem` call whose name is not a string literal")}
+
+
+class TestGemfileGitSource:
+    @pytest.mark.parametrize(
+        ("definition", "option", "origin"),
+        [
+            (
+                'git_source(:internal) { |repo| "https://git.example.org/#{repo}.git" }',
+                'internal: "team/x", tag: "v1"',
+                "git+https://git.example.org/team/x.git@v1",
+            ),
+            (
+                'git_source "internal" do |name|\n  "https://git.example.org/#{name}"\nend',
+                ':internal => "team/x"',
+                "git+https://git.example.org/team/x",
+            ),
+            (
+                'git_source(:github) { |repo| "https://mirror.example.org/#{repo}.git" }',
+                'github: "team/x"',
+                "git+https://mirror.example.org/team/x.git",
+            ),
+            # The block does more than put the value into a URL. The gem is
+            # still not one of rubygems.org.
+            (
+                'git_source(:internal) { |repo| "https://#{HOST}/#{repo}.git" }',
+                'internal: "team/x"',
+                UNRECORDED,
+            ),
+            ('git_source(:internal) { |repo| "https://x" }', 'internal: "team/x"', UNRECORDED),
+            ("git_source(:internal) { |repo| url(repo) }", 'internal: "team/x"', UNRECORDED),
+            ("git_source(NAME) { |repo| repo }", 'internal: "team/x"', UNRECORDED),
+            ("", 'internal: "team/x"', UNRECORDED),
+            # Bundler's own meaning stands where the block is not read.
+            (
+                "git_source(:github) do |repo|\n"
+                '  repo = "#{repo}/#{repo}" unless repo.include?("/")\n'
+                '  "https://github.com/#{repo}.git"\nend',
+                'github: "solo"',
+                "git+https://github.com/solo/solo.git",
+            ),
+        ],
+    )
+    def test_origin(self, tmp_path, definition, option, origin):
+        rows, gaps = _gemfile(tmp_path, f'{definition}\ngem "gem-a", {option}\n')
+        assert rows == {"gem-a": ("", "prod", origin)}
+        assert gaps == set()
+
+
+class TestGemfileBlocks:
+    @pytest.mark.parametrize(
+        "inside",
+        [
+            'if RUBY_VERSION >= "3.4" then gem "x" end',
+            'gem "x" if ENV["X"]\ngem "y" unless ENV["Y"]',
+            'x = if ENV["X"] then 1 else 2 end',
+            "while i < 3 do i += 1 end",
+            "until done? do step end",
+            "for i in 1..3 do puts i end",
+            "begin; step; end while pending?",
+            "case ENV['DB']\nwhen 'pg' then gem 'pg'\nelse gem 'sqlite'\nend",
+            "def helper(x)\n  return if x\n  x.end\nend",
+            "def short(x) = x + 1",
+            "[1, 2].each do |x| puts x end",
+            "platforms(:ruby) { gem 'x' }",
+            "class Helper; def self.if; end; end",
+            "install_if -> { true } do\n  gem 'x'\nend",
+            "x = { end: 1, if: 2, :end => 3 }",
+            "begin\n  step\nrescue\n  nil\nend",
+        ],
+    )
+    def test_block_ends_where_ruby_ends_it(self, tmp_path, inside):
+        rows, gaps = _gemfile(
+            tmp_path, f'group :test do\n{inside}\n  gem "in-group"\nend\ngem "after"\n'
+        )
+        assert (rows["in-group"][1], rows["after"][1]) == ("dev", "prod")
+        assert gaps == set()
+
+    @pytest.mark.parametrize("modifier", ['unless ENV["PRODUCTION"]', "if DEV"])
+    def test_end_with_a_modifier_closes_the_group(self, tmp_path, modifier):
+        rows, gaps = _gemfile(
+            tmp_path, f'group :test do\n  gem "in-group"\nend {modifier}\ngem "after"\n'
+        )
+        assert rows == {"in-group": ("", "dev", ""), "after": ("", "prod", "")}
+        assert gaps == set()
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'group :test do\n  gem "in-group"\ngem "after"\n',
+            'group :test do\n  if X\n    gem "in-group"\nend\ngem "after"\n',
+            'group :test do\n  gem "in-group", groups: [:test\nend\ngem "after"\n',
+        ],
+    )
+    def test_no_gem_is_dev_when_the_blocks_do_not_pair_up(self, tmp_path, text):
+        # Where the group ends is not known, so ``after`` may be a gem that
+        # is deployed.
+        rows, gaps = _gemfile(tmp_path, text)
+        assert {name: group for name, (_, group, _) in rows.items()} == {
+            "in-group": "prod",
+            "after": "prod",
+        }
+        assert gaps == {_gap(UNPAIRED)}
+
+
+class TestRubyInputThatTookForever:
+    """Text the line patterns went over again and again.
+
+    Each input is long enough that code that starts over for every character
+    of it, or for every token, does not come to an end.
+    """
+
+    _LONG = 300_000
+    _MANY = 20_000
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "group" + " " * _LONG + "x",
+            "x do" + " " * _LONG + "x",
+            ",\n" * _MANY,
+            "gem " * _MANY,
+            "gem(" * _MANY,
+            "group :test do\n" * _MANY + 'gem "x"\n' * _MANY,
+            "'" * (_LONG + 1),
+            "%(" * _LONG,
+            "'a' " * _MANY + '"',
+            "x <<A" * _MANY,
+            "=begin\n" * _LONG,
+            '"#{' * _LONG,
+            "[(" * _MANY + "]" * _MANY,
+            "end " * _MANY,
+            "def a " * _MANY,
+        ],
+        ids=lambda text: text[:8].replace(" ", "_"),
+    )
+    def test_gemfile_and_gemspec(self, tmp_path, text):
+        (tmp_path / "Gemfile").write_text(text + '\ngem "kept"\n', encoding="utf-8")
+        (tmp_path / "x.gemspec").write_text(text, encoding="utf-8")
+        discover_all_dependencies(tmp_path)
+        detect_project_license(tmp_path)
+
+    @pytest.mark.parametrize("call", ["s.add_dependency ", "s.licenses=[ ", "s.license = "])
+    def test_gemspec_calls(self, tmp_path, call):
+        gemspec = tmp_path / "x.gemspec"
+        for text in (call * self._MANY, call + " " * self._LONG + "x"):
+            gemspec.write_text(text, encoding="utf-8")
+            assert discover_gemspec_dependencies(tmp_path) == ([], 0)
+            assert detect_project_license_gemspec(gemspec) == ""

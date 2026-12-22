@@ -1,8 +1,8 @@
 """Static *.gemspec parser.
 
 A ``Gem::Specification.new do |spec| ... end`` block is Ruby source — same
-no-execution rule applies. We regex over the source text for the load-bearing
-fields:
+no-execution rule applies. The tokens of the source (``_code.py``) are
+searched for the load-bearing fields:
 
 * ``<receiver>.license = "X"`` (singular) and
   ``<receiver>.licenses = ["X", "Y"]`` (plural) — project license signal.
@@ -13,137 +13,116 @@ fields:
   gemspecs reference each other; we shouldn't try to resolve a sibling gem
   against rubygems.org).
 
-Anything that isn't a string literal (constants, ENV reads, method calls,
-interpolated strings) is rejected silently — the field becomes "" and the
-registry resolver backfills.
+Every spelling of a string literal is read, the ``%q<name>.freeze`` that
+RubyGems itself writes included. A name, license, or dependency that isn't
+one (a constant, an ENV read, a method call, an interpolated string) is not
+read: the name and the license count as undeclared, and a dependency is
+recorded as an analysis gap.
 """
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
-from licenseal.discovery._read import decode_text
+from licenseal.discovery._read import decode_text, record_unread_declaration
+from licenseal.discovery._tokens import UNENDED, Code
 from licenseal.discovery._walk import walk_project_files_matching
+from licenseal.discovery.ruby._code import (
+    assigned_value,
+    read_call,
+    read_ruby,
+    read_string,
+    read_strings,
+)
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
 # Key of a gem name in the name sets and graphs below. Gem names are compared
 # as written: two that differ only in case are two gems.
 _key = Ecosystem.RUBY.identity
 
-# Match ``spec.license = "MIT"`` / ``s.license = 'MIT'`` (singular).
-# Receiver is any identifier; we only need the RHS string.
-_LICENSE_SINGULAR_RE = re.compile(
-    r"""\b\w+\.license\s*=\s*(['"])([^'"]+)\1""",
-)
-
-# Match ``spec.licenses = ["MIT", "Apache-2.0"]`` (plural).
-_LICENSES_PLURAL_RE = re.compile(
-    r"""\b\w+\.licenses\s*=\s*\[(?P<body>[^\]]*)\]""",
-)
-
-# Extract each quoted token from the plural array body.
-_LITERAL_STRING_RE = re.compile(r"""(['"])([^'"]+)\1""")
-
-# Match ``spec.name = "foo"`` (workspace-internal name).
-_SPEC_NAME_RE = re.compile(
-    r"""\b\w+\.name\s*=\s*(['"])([^'"]+)\1""",
-)
-
-# Match dependency-add calls. The ``add_dependency`` form is an alias for
-# ``add_runtime_dependency``; both → PROD. ``add_development_dependency`` →
-# DEV. The constraint args are optional.
-_DEP_CALL_RE = re.compile(
-    r"""
-    \b\w+\.
-    (?P<kind>add_dependency|add_runtime_dependency|add_development_dependency)
-    \s*\(?\s*
-    (?P<quote>['"])
-    (?P<name>[^'"]+)
-    (?P=quote)
-    (?P<rest>[^\n]*)
-    """,
-    re.VERBOSE,
-)
-
-_CONSTRAINT_TOKEN_RE = re.compile(r"""\s*,\s*(['"])([^'"]+)\1""")
-
-
-def _license_array_body_to_raw(body: str) -> str:
-    """``"MIT", "Apache-2.0"`` → ``MIT OR Apache-2.0``.
-
-    Mirrors the PHP convention: array form is disjunctive (consumer picks
-    one), joined with ``OR`` so the SPDX normalizer can parse it as an
-    expression. Empty body → "".
-    """
-    items = [m.group(2).strip() for m in _LITERAL_STRING_RE.finditer(body)]
-    items = [item for item in items if item]
-    if not items:
-        return ""
-    if len(items) == 1:
-        return items[0]
-    return " OR ".join(items)
+# The calls that add a dependency. ``add_dependency`` and
+# ``add_runtime_dependency`` are one method under two names.
+_DEPENDENCY_CALLS = {
+    "add_dependency": DependencyGroup.PROD,
+    "add_runtime_dependency": DependencyGroup.PROD,
+    "add_development_dependency": DependencyGroup.DEV,
+}
 
 
 def _extract_license_from_text(text: str) -> str:
-    """Return the first license value found in gemspec source.
+    """Return the license gemspec source declares, as one expression.
 
-    Plural form is preferred when both are present (newer gemspec convention).
+    ``license =`` and ``licenses =`` set the same field, so the last of them
+    decides. An array is disjunctive (the consumer picks one) and is joined
+    with ``OR``, as for PHP. A value that is not made of string literals is
+    no license: one arm that could not be read may be the strictest one.
     """
-    plural = _LICENSES_PLURAL_RE.search(text)
-    if plural is not None:
-        raw = _license_array_body_to_raw(plural.group("body"))
-        if raw:
-            return raw
-    singular = _LICENSE_SINGULAR_RE.search(text)
-    if singular is not None:
-        return singular.group(2).strip()
-    return ""
+    code = read_ruby(text)
+    value = assigned_value(code, ("license", "licenses"))
+    return " OR ".join(read_strings(code, *value) or ()) if value else ""
 
 
 def _extract_name_from_text(text: str) -> str:
     """Return the gem's declared name (``spec.name = "..."``) if a literal."""
-    m = _SPEC_NAME_RE.search(text)
-    if m is None:
-        return ""
-    return m.group(2).strip()
+    code = read_ruby(text)
+    value = assigned_value(code, ("name",))
+    return read_string(code, *value) if value else ""
 
 
-def _parse_gemspec_text(text: str, source: str) -> list[Dependency]:
-    """Extract Dependency entries from a gemspec source body."""
+def _read_dependency(
+    code: Code, method: str, arguments: list[tuple[int, int]], source: str
+) -> tuple[Dependency | None, str]:
+    """The dependency one call adds, and what of it could not be read."""
+    name = read_string(code, *arguments[0]) if arguments else ""
+    if not name:
+        return None, "a dependency whose name is not a string literal"
+    constraints: list[str] = []
+    unread = ""
+    for argument in arguments[1:]:
+        strings = read_strings(code, *argument)
+        if strings is None:
+            unread = "a version requirement that is not a string literal"
+        else:
+            constraints.extend(strings)
+    dependency = Dependency(
+        name=name,
+        version_constraint=", ".join(constraints),
+        ecosystem=Ecosystem.RUBY,
+        group=_DEPENDENCY_CALLS[method],
+        source=source,
+    )
+    return dependency, unread
+
+
+def _parse_gemspec_text(
+    text: str, source: str, workspace_names: frozenset[str] = frozenset()
+) -> tuple[list[Dependency], int, list[str]]:
+    """Read the dependencies of a gemspec source body.
+
+    Returns the dependencies, how many were left out because
+    ``workspace_names`` holds them, and the constructs that could not be
+    read. A gemspec cannot say where a gem comes from, so a dependency on a
+    gem of the tree is taken for that gem, and nothing about it is missing.
+    """
     out: list[Dependency] = []
-    seen: set[tuple[str, str]] = set()
-    for m in _DEP_CALL_RE.finditer(text):
-        name = m.group("name").strip()
-        if not name:
+    filtered = 0
+    code = read_ruby(text)
+    unread = [] if code.ended else [UNENDED]
+    at = 0
+    while at < len(code.tokens):
+        method = code.text(at)
+        if method not in _DEPENDENCY_CALLS or code.text(at - 1) not in (".", "&."):
+            at += 1
             continue
-        kind = m.group("kind")
-        rest = m.group("rest") or ""
-        constraints: list[str] = []
-        remaining = rest
-        while True:
-            v = _CONSTRAINT_TOKEN_RE.match(remaining)
-            if v is None:
-                break
-            constraints.append(v.group(2).strip())
-            remaining = remaining[v.end() :]
-        group = (
-            DependencyGroup.DEV if kind == "add_development_dependency" else DependencyGroup.PROD
-        )
-        key = (_key(name), group.value)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(
-            Dependency(
-                name=name,
-                version_constraint=", ".join(constraints),
-                ecosystem=Ecosystem.RUBY,
-                group=group,
-                source=source,
-            )
-        )
-    return out
+        call = read_call(code, at)
+        dependency, missing = _read_dependency(code, method, call.positional, source)
+        if dependency is not None and dependency.identity in workspace_names:
+            filtered += 1
+        else:
+            out.extend([dependency] if dependency else [])
+            unread.extend([missing] if missing else [])
+        at = call.end
+    return out, filtered, unread
 
 
 def workspace_gemspec_names(
@@ -162,14 +141,9 @@ def workspace_gemspec_names(
         text = decode_text(gemspec)
         if text is None:
             continue
-        spec_name = _extract_name_from_text(text)
-        if spec_name:
-            names.add(_key(spec_name))
-        else:
-            # Fall back to the file stem: ``activerecord.gemspec`` → ``activerecord``.
-            stem = gemspec.stem
-            if stem:  # pragma: no branch - *.gemspec always has a non-empty stem
-                names.add(_key(stem))
+        # Without a readable name, the file's: ``activerecord.gemspec`` →
+        # ``activerecord``.
+        names.add(_key(_extract_name_from_text(text) or gemspec.stem))
     return frozenset(names)
 
 
@@ -204,18 +178,15 @@ def discover_gemspec_dependencies(
         if text is None:
             continue
         source = gemspec.relative_to(project_path).as_posix()
-        for dep in _parse_gemspec_text(text, source):
-            if dep.identity in workspace_names:
-                filtered += 1
-                continue
-            out.append(dep)
+        deps, own, unread = _parse_gemspec_text(text, source, workspace_names)
+        out.extend(deps)
+        filtered += own
+        for what in unread:
+            record_unread_declaration(gemspec, what)
     return out, filtered
 
 
 def detect_project_license_gemspec(gemspec: Path) -> str:
-    """Return the ``license`` / ``licenses`` value of one gemspec, or ``""``.
-
-    Plural form preferred (modern convention); array values OR-joined.
-    """
+    """Return the ``license`` / ``licenses`` value of one gemspec, or ``""``."""
     text = decode_text(gemspec)
     return "" if text is None else _extract_license_from_text(text)
