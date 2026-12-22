@@ -563,6 +563,7 @@ class TestPyPIResolver:
         assert extract_python_pinned_version("==2.28.1") == "2.28.1"
         assert extract_python_pinned_version("===2.28.1") == "2.28.1"
         assert extract_python_pinned_version("2.28.1") == "2.28.1"
+        assert extract_python_pinned_version("=2.28.1") == "2.28.1"
         assert extract_python_pinned_version("==v2.28.1") == "2.28.1"
         assert extract_python_pinned_version("==2.6.0+cu124") == "2.6.0+cu124"
         assert extract_python_pinned_version("==1!2.0") == "1!2.0"
@@ -580,7 +581,7 @@ class TestPyPIResolver:
     def test_non_exact_constraint_does_not_count_as_pinned(self):
         assert extract_python_pinned_version(">=2.28") is None
         assert extract_python_pinned_version("2.*") is None
-        assert extract_python_pinned_version("=2.28.1") is None
+        assert extract_python_pinned_version("=2.*") is None
         assert extract_python_pinned_version("==final") is None
         assert extract_python_pinned_version("==v") is None
 

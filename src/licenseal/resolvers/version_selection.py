@@ -47,6 +47,7 @@ _NPM_RUN_OF_WHITESPACE_RE = re.compile(r"\s+")
 # What npm lets stand before the version of a comparator: an operator, with
 # ``~>`` another spelling of ``~``, then ``v`` and ``=`` that say nothing.
 _NPM_COMPARATOR_RE = re.compile(r"(?:(<=?|>=?|\^)|(~)>?)?[v=]*([\dxX*].*)")
+_NPM_ANY_VERSION_RE = re.compile(r"[xX*](?:\.[xX*]){0,2}")
 
 # One comparator: an operator and a version that may stop early (``1.2``) or
 # at a wildcard (``1.x``, ``*``). Build metadata is read and dropped.
@@ -55,6 +56,10 @@ _SEMVER_COMPARATOR_RE = re.compile(
     rf"(<=|>=|<|>|=|\^|~)?{_SEMVER_PART}(?:\.{_SEMVER_PART}(?:\.{_SEMVER_PART})?)?"
     r"(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
 )
+
+# What a manifest can write beside a range without naming a version: a tag, a
+# URL, a workspace reference. npm passes over it and reads the range alone.
+_NPM_NO_VERSION_RE = re.compile(r"(?!v\d)[A-Za-z]\S*")
 
 # A comparison operator and the version it compares with.
 _SemverBound = tuple[str, SemVer]
@@ -90,8 +95,9 @@ def _has_too_many_words(constraint: str) -> bool:
 
 def select_python_version(version_constraint: str, published_versions: list[str]) -> str | None:
     """Select the highest published Python version that matches the constraint."""
-    specifiers = _python_specifiers(version_constraint)
-    if specifiers is None or _has_too_many_words(version_constraint):
+    alternatives = _python_alternatives(version_constraint)
+    specifiers = [specifier for specifier in alternatives if specifier is not None]
+    if len(specifiers) < len(alternatives) or _has_too_many_words(version_constraint):
         return None
     candidates: dict[PackagingVersion, str] = {}
     for raw_version in published_versions:
@@ -194,31 +200,51 @@ def _in_semver_set(version: SemVer, bounds: list[_SemverBound], *, prereleases: 
     )
 
 
-def _npm_range(spec: str, *, prereleases: bool = False) -> Callable[[SemVer], bool] | None:
-    """Parse an npm range into a predicate, or None when it is not one.
+def _npm_set(text: str, *, prereleases: bool) -> list[_SemverBound] | None:
+    """Read an npm comparator set, or None when it is not one.
 
-    Comparator sets are joined by ``||``, the comparators of a set by a
-    space; ``A - B`` is the set ``>=A <=B``. The predicate takes a version
-    without build metadata. ``prereleases`` is node-semver's
-    ``includePrerelease``.
+    Its comparators are separated by a space; ``A - B`` is the set ``>=A <=B``.
+    """
+    low, hyphen, high = text.partition(" - ")
+    bounds: list[_SemverBound] = []
+    for comparator in [f">={low}", f"<={high}"] if hyphen else low.split(" "):
+        match = _NPM_COMPARATOR_RE.fullmatch(comparator)
+        if match is None:
+            return None
+        op, tilde, stated = match.groups("")
+        if _NPM_ANY_VERSION_RE.fullmatch(stated):
+            # ``^*`` and ``<=*`` are ``*``; ``<*`` and ``>*`` hold nothing, as ``<0.0.0-0`` does.
+            op, tilde, stated = ("<", "", "0") if op in ("<", ">") else ("", "", "*")
+        read = _semver_bounds(f"{op}{tilde}{stated}", from_prerelease=prereleases)
+        if read is None:
+            return None
+        bounds.extend(read)
+    return bounds
+
+
+def _npm_range(spec: str, *, prereleases: bool = False) -> Callable[[SemVer], bool | None]:
+    """Parse an npm range, comparator sets joined by ``||``, into a predicate.
+
+    It takes a version without build metadata, and answers None for one that
+    only a set which could not be read may hold (:func:`_unless_unread`).
+    ``prereleases`` is node-semver's ``includePrerelease``.
     """
     spec = _NPM_OPERATOR_SPACE_RE.sub(r"\1", spec)
     spec = _NPM_RUN_OF_WHITESPACE_RE.sub(" ", spec)
     sets: list[list[_SemverBound]] = []
-    for alternative in spec.split("||"):
-        low, hyphen, high = (alternative.strip() or "*").partition(" - ")
-        bounds: list[_SemverBound] = []
-        for comparator in [f">={low}", f"<={high}"] if hyphen else low.split(" "):
-            match = _NPM_COMPARATOR_RE.fullmatch(comparator)
-            if match is None:
-                return None
-            read = _semver_bounds("".join(match.groups("")), from_prerelease=prereleases)
-            if read is None:
-                return None
-            bounds.extend(read)
-        sets.append(bounds)
-    return lambda version: any(
-        _in_semver_set(version, bounds, prereleases=prereleases) for bounds in sets
+    unread = False
+    for alternative in (part.strip() or "*" for part in spec.split("||")):
+        bounds = _npm_set(alternative, prereleases=prereleases)
+        if bounds is not None:
+            sets.append(bounds)
+        elif _NPM_NO_VERSION_RE.fullmatch(alternative) is None:
+            unread = True
+    # A tag that stands alone names a version, and nothing here says which.
+    return _unless_unread(
+        lambda version: any(
+            _in_semver_set(version, bounds, prereleases=prereleases) for bounds in sets
+        ),
+        unread or not sets,
     )
 
 
@@ -228,14 +254,17 @@ def select_npm_version(version_constraint: str, published_versions: list[str]) -
     if not spec or spec.startswith(_UNSUPPORTED_NPM_PREFIXES):
         return None
 
-    in_range = _npm_range(spec)
-    if in_range is None or _has_too_many_words(spec):
+    if _has_too_many_words(spec):
         return None
 
+    in_range = _npm_range(spec)
     candidates: list[tuple[SemVer, str]] = []
     for raw_version in published_versions:
         parsed = _npm_version(raw_version)
-        if parsed is not None and in_range(parsed):
+        admitted = parsed is not None and in_range(parsed)
+        if admitted is None:
+            return None
+        if parsed is not None and admitted:
             candidates.append((parsed, raw_version))
 
     if not candidates:
@@ -275,8 +304,13 @@ def resolve_npm_spec(package_data: dict, version_constraint: str) -> str:
 # (Composer). Maven ranges and Go and R requirements are plain comparisons.
 # A matcher built with ``prereleases`` leaves that rule out: a prerelease
 # satisfies the constraint when it lies inside its bounds.
+#
+# A constraint of several alternatives is judged one by one. An alternative
+# that names no version (a branch, a tag beside a range) is one that no version
+# satisfies. A matcher answers None for a version that only an alternative
+# which could not be read may hold.
 
-_Matcher = Callable[[Any], bool]
+_Matcher = Callable[[Any], bool | None]
 
 _COMPARISONS: dict[str, Callable[[Any, Any], bool]] = {
     "=": operator.eq,
@@ -323,9 +357,14 @@ def _any_of(alternatives: list[list[_Matcher]]) -> _Matcher:
     return lambda version: any(all(test(version) for test in tests) for tests in alternatives)
 
 
+def _unless_unread(matcher: _Matcher, unread: bool) -> _Matcher:
+    """``matcher`` for the alternatives that were read; ``unread`` tells whether others were not."""
+    return lambda version: matcher(version) or (None if unread else False)
+
+
 # PEP 440 (Python), and Poetry's operators.
 
-_PYTHON_OPERATOR_SPACE_RE = re.compile(r"(===|==|~=|!=|<=|>=|<|>|\^|~)\s+")
+_PYTHON_OPERATOR_SPACE_RE = re.compile(r"(===|==|~=|!=|<=|>=|<|>|=|\^|~)\s+")
 
 
 def _python_version(text: str) -> PackagingVersion | None:
@@ -344,14 +383,16 @@ def _python_is_prerelease(version: PackagingVersion) -> bool:
 def _python_term(term: str) -> str:
     """One requirement as PEP 440 writes it.
 
-    A bare version pins it. ``*``, ``^`` and ``~`` are Poetry's: ``^`` keeps
-    the first segment that is not zero, and ``~`` the minor, or the major when
-    no minor is stated.
+    A bare version pins it. ``*``, ``=``, ``^`` and ``~`` are Poetry's: ``=``
+    is ``==``, ``^`` keeps the first segment that is not zero, and ``~`` the
+    minor, or the major when no minor is stated.
     """
     if term == "*":
         return ""
     if term[0].isdigit():
         return f"=={term}"
+    if term[0] == "=" and not term.startswith("=="):
+        return f"={term}"
     if term[0] not in "^~" or term.startswith("~="):
         return term
     version = _python_version(term[1:])
@@ -366,36 +407,37 @@ def _python_term(term: str) -> str:
     return f">={version},<{version.epoch}!{upper}"
 
 
-def _python_specifiers(constraint: str) -> list[SpecifierSet] | None:
+def _python_alternatives(constraint: str) -> list[SpecifierSet | None]:
     """Read a constraint as specifier sets, of which a version has to meet one.
 
     PEP 440, and what Poetry adds to it: its own operators
     (:func:`_python_term`), a space for a comma, and ``|`` or ``||`` between
-    alternatives.
+    alternatives. None stands for an alternative that cannot be read.
     """
-    if _has_oversized_number(constraint) or any(
-        marker in constraint for marker in _UNSUPPORTED_PYTHON_MARKERS
-    ):
-        return None
-    specifiers: list[SpecifierSet] = []
-    for alternative in re.split(r"\|\|?", constraint):
+
+    def _read(alternative: str) -> SpecifierSet | None:
         terms = _PYTHON_OPERATOR_SPACE_RE.sub(r"\1", alternative.replace(",", " ")).split()
-        if not terms:
+        if not terms or _has_oversized_number(alternative):
             return None
         try:
-            specifiers.append(SpecifierSet(",".join(map(_python_term, terms))))
+            return SpecifierSet(",".join(map(_python_term, terms)))
         except InvalidSpecifier:
             return None
-    return specifiers
+
+    if any(marker in constraint for marker in _UNSUPPORTED_PYTHON_MARKERS):
+        return [None]
+    return [_read(alternative) for alternative in re.split(r"\|\|?", constraint)]
 
 
-def _python_matcher(constraint: str, prereleases: bool) -> _Matcher | None:
-    specifiers = _python_specifiers(constraint)
-    if specifiers is None:
-        return None
-    return lambda version: any(
-        specifier.contains(version, prereleases=prereleases or bool(specifier.prereleases))
-        for specifier in specifiers
+def _python_matcher(constraint: str, prereleases: bool) -> _Matcher:
+    alternatives = _python_alternatives(constraint)
+    specifiers = [specifier for specifier in alternatives if specifier is not None]
+    return _unless_unread(
+        lambda version: any(
+            specifier.contains(version, prereleases=prereleases or bool(specifier.prereleases))
+            for specifier in specifiers
+        ),
+        len(specifiers) < len(alternatives),
     )
 
 
@@ -455,31 +497,39 @@ _HEX_COMPARATOR_RE = re.compile(
 )
 
 
-def _hex_matcher(constraint: str, prereleases: bool) -> _Matcher | None:
+def _hex_alternative(text: str) -> tuple[list[_Matcher], bool] | None:
+    """The tests of comparators joined by ``and``, and whether one names a prerelease."""
+    names_prerelease = False
+    tests: list[_Matcher] = []
+    for comparator in text.split(" and "):
+        match = _HEX_COMPARATOR_RE.fullmatch(comparator)
+        if match is None:
+            return None
+        op, major, minor, patch, prerelease = match.groups()
+        bound = _semver(f"{major}.{minor or 0}.{patch or 0}{prerelease or ''}")
+        # ``~>`` needs a minor to say which segment may grow.
+        if bound is None or (op == "~>" and minor is None):
+            return None
+        names_prerelease = names_prerelease or bool(bound.prerelease)
+        if op != "~>":
+            tests.append(_compare(op or "==", bound))
+        elif patch is None:
+            tests.append(lambda v, b=bound: v >= b and v.major == b.major)
+        else:
+            tests.append(lambda v, b=bound: v >= b and (v.major, v.minor) == (b.major, b.minor))
+    return tests, names_prerelease
+
+
+def _hex_matcher(constraint: str, prereleases: bool) -> _Matcher:
     """Elixir requirements: comparators joined by ``and`` / ``or``; bare means ``==``."""
-    names_prerelease = prereleases
-    alternatives: list[list[_Matcher]] = []
-    for alternative in " ".join(constraint.split()).split(" or "):
-        tests: list[_Matcher] = []
-        for comparator in alternative.split(" and "):
-            match = _HEX_COMPARATOR_RE.fullmatch(comparator)
-            if match is None:
-                return None
-            op, major, minor, patch, prerelease = match.groups()
-            bound = _semver(f"{major}.{minor or 0}.{patch or 0}{prerelease or ''}")
-            # ``~>`` needs a minor to say which segment may grow.
-            if bound is None or (op == "~>" and minor is None):
-                return None
-            names_prerelease = names_prerelease or bool(bound.prerelease)
-            if op != "~>":
-                tests.append(_compare(op or "==", bound))
-            elif patch is None:
-                tests.append(lambda v, b=bound: v >= b and v.major == b.major)
-            else:
-                tests.append(lambda v, b=bound: v >= b and (v.major, v.minor) == (b.major, b.minor))
-        alternatives.append(tests)
-    in_range = _any_of(alternatives)
-    return lambda version: (names_prerelease or not version.prerelease) and in_range(version)
+    parsed = [_hex_alternative(text) for text in " ".join(constraint.split()).split(" or ")]
+    read = [alternative for alternative in parsed if alternative is not None]
+    admitted = prereleases or any(names_prerelease for _, names_prerelease in read)
+    in_range = _any_of([tests for tests, _ in read])
+    return _unless_unread(
+        lambda version: (admitted or not version.prerelease) and in_range(version),
+        len(read) < len(parsed),
+    )
 
 
 def _go_version(text: str) -> SemVer | None:
@@ -622,6 +672,10 @@ _COMPOSER_VERSION_RE = re.compile(
 )
 _COMPOSER_WILDCARD_RE = re.compile(r"v?((?:\d+\.){0,3})[*x](?:\.[*x])*", re.IGNORECASE)
 _COMPOSER_OPERATOR_SPACE_RE = re.compile(r"(<=|>=|<>|!=|==|<|>|=|\^|~)\s+")
+# ``dev-main``, ``feature-dev``, ``1.x-dev``, and the commit it may name.
+_COMPOSER_BRANCH_RE = re.compile(
+    r"(?:dev-[^\s#]+|[0-9A-Za-z./*-]+-dev|master|trunk|default)(?:#\S+)?", re.IGNORECASE
+)
 
 # Four numeric segments, then the stability rank and its number.
 _ComposerVersion = tuple[int, int, int, int, int, int]
@@ -688,9 +742,10 @@ def _composer_bumped(numbers: list[int], index: int) -> _ComposerVersion:
 
 
 def _composer_atom(atom: str, flag: int) -> _ComposerAtom | None:
-    """Read one comparator: a wildcard, ``^`` / ``~``, a comparison, or a bare version.
+    """Read one comparator: a wildcard, ``^`` / ``~``, a comparison, a bare version, or a branch.
 
-    ``flag`` is the stability its ``@flag`` names, stable without one.
+    ``flag`` is the stability its ``@flag`` names, stable without one. No
+    numbered version satisfies a branch.
     """
     if _has_oversized_number(atom):
         return None
@@ -704,7 +759,9 @@ def _composer_atom(atom: str, flag: int) -> _ComposerAtom | None:
     op = next((o for o in _COMPOSER_OPERATORS if atom.startswith(o)), "")
     bound = _composer_bound(atom[len(op) :])
     if bound is None:
-        return None
+        if _COMPOSER_BRANCH_RE.fullmatch(atom) is None:
+            return None
+        return [lambda _version: False], _COMPOSER_STABILITY["dev"]
     numbers = list(bound.version[: bound.stated])
     named = min(bound.version[4], _COMPOSER_STABLE)
     if op == "^":
@@ -737,39 +794,46 @@ def _composer_hyphen(low: str, high: str) -> _ComposerAtom | None:
     return [_compare(">=", lower.edge), ceiling], named
 
 
-def _composer_matcher(constraint: str, prereleases: bool) -> _Matcher | None:
-    """Composer constraints: space or comma is AND, ``|`` / ``||`` is OR."""
-    floor = _COMPOSER_STABILITY["dev"] if prereleases else _COMPOSER_STABLE
-    alternatives: list[list[_Matcher]] = []
-    for alternative in re.split(r"\|\|?", constraint):
-        words = _COMPOSER_OPERATOR_SPACE_RE.sub(r"\1", alternative.replace(",", " ")).split()
-        atoms: list[_ComposerAtom | None] = []
-        index = 0
-        while index < len(words):
-            if words[index + 1 : index + 2] == ["-"] and index + 2 < len(words):
-                atoms.append(_composer_hyphen(words[index], words[index + 2]))
-                index += 3
-                continue
+def _composer_alternative(text: str) -> _ComposerAtom | None:
+    """Read comparators that all have to hold, separated by a space or a comma."""
+    words = _COMPOSER_OPERATOR_SPACE_RE.sub(r"\1", text.replace(",", " ")).split()
+    if not words:
+        return None
+    tests: list[_Matcher] = []
+    named = _COMPOSER_STABLE
+    index = 0
+    while index < len(words):
+        joint = words[index + 1] if index + 2 < len(words) else ""
+        if joint == "-":
+            atom = _composer_hyphen(words[index], words[index + 2])
+        else:
             version, _, flag = words[index].partition("@")
-            index += 1
             if flag and flag.lower() not in _COMPOSER_STABILITY_FLAGS:
                 return None
             stability = _COMPOSER_STABILITY[flag.lower() or "stable"]
-            floor = min(floor, stability)
-            atoms.append(_composer_atom(version or "*", stability))
-        tests: list[_Matcher] = []
-        for parsed in atoms:
-            if parsed is None:
-                return None
-            tests.extend(parsed[0])
-            floor = min(floor, parsed[1])
-        if not atoms:
+            named = min(named, stability)
+            atom = _composer_atom(version or "*", stability)
+        if atom is None:
             return None
-        alternatives.append(tests)
-    in_range = _any_of(alternatives)
+        tests.extend(atom[0])
+        named = min(named, atom[1])
+        # ``dev-main as 1.0`` asks for ``dev-main``; what others see it as is no condition.
+        index += 3 if joint in ("-", "as") else 1
+    return tests, named
+
+
+def _composer_matcher(constraint: str, prereleases: bool) -> _Matcher:
+    """Composer constraints: space or comma is AND, ``|`` / ``||`` is OR."""
+    parsed = [_composer_alternative(text) for text in re.split(r"\|\|?", constraint)]
+    read = [alternative for alternative in parsed if alternative is not None]
     # The stability a version must reach: what an ``@flag`` says, else that of
     # the least stable version the constraint names, else stable.
-    return lambda version: version[4] >= floor and in_range(version)
+    floor = min((named for _, named in read), default=_COMPOSER_STABLE)
+    in_range = _any_of([tests for tests, _ in read])
+    return _unless_unread(
+        lambda version: (prereleases or version[4] >= floor) and in_range(version),
+        len(read) < len(parsed),
+    )
 
 
 # NuGet.
@@ -837,8 +901,8 @@ class NugetRange:
     version or of ``[1.2.3]`` and the lower end of ``[1.0,2.0)``, in the
     normalized spelling nuget.org serves it under (``1.0.0`` for ``1.0``),
     and is empty when the range has no such bound (``(1.0,)``, ``(,2.0]``) or
-    floats (``1.*``). ``exact`` tells a range that names one version from one
-    that bounds several. A ``floating`` range, and one Paket writes
+    floats (``1.*``, ``[1.*,3.0)``). ``exact`` tells a range that names one
+    version from one that bounds several. A ``floating`` range, and one Paket writes
     (``~> 1.2``), resolves to its highest match; any other one to its lowest.
     """
 
@@ -854,6 +918,25 @@ def _nuget_bounded(bounds: list[tuple[str, _NugetVersion]], prereleases: bool) -
     return lambda version: (
         (names_prerelease or not _nuget_is_prerelease(version))
         and all(_COMPARISONS[op](version, bound) for op, bound in bounds)
+    )
+
+
+def _nuget_floating(text: str, prereleases: bool) -> _Matcher | None:
+    """Predicate for a floating version (``1.*``, ``1.0.0-beta.*``), None when it is not one."""
+    floating = _NUGET_FLOATING_RE.fullmatch(text)
+    if floating is None or not text.endswith("*"):
+        return None
+    leading, last, label = floating.groups()
+    prefix = tuple(int(part) for part in leading.split(".") if part)
+    if last != "*":
+        prefix = (*prefix, int(last), 0, 0, 0)[:4]
+    return lambda version: (
+        version[: len(prefix)] == prefix
+        and (
+            not _nuget_is_prerelease(version)
+            or (label is None and prereleases)
+            or (label is not None and _nuget_label(version).startswith(label.lower()))
+        )
     )
 
 
@@ -920,23 +1003,9 @@ def parse_nuget_range(constraint: str, *, prereleases: bool = False) -> NugetRan
         spec = f"[{spec.lstrip('=').strip()}]"
     if _has_oversized_number(spec):
         return None
-    floating = _NUGET_FLOATING_RE.fullmatch(spec)
-    if floating is not None and spec.endswith("*"):
-        leading, last, label = floating.groups()
-        prefix = tuple(int(part) for part in leading.split(".") if part)
-        if last != "*":
-            prefix = (*prefix, int(last), 0, 0, 0)[:4]
-        return NugetRange(
-            matches=lambda v: (
-                v[: len(prefix)] == prefix
-                and (
-                    not _nuget_is_prerelease(v)
-                    or (label is None and prereleases)
-                    or (label is not None and _nuget_label(v).startswith(label.lower()))
-                )
-            ),
-            floating=True,
-        )
+    floating = _nuget_floating(spec, prereleases)
+    if floating is not None:
+        return NugetRange(matches=floating, floating=True)
     if not (spec.startswith(("[", "(")) and spec.endswith(("]", ")"))):
         # A bare version is an inclusive minimum, and the version restored.
         bare = _nuget_parse(spec)
@@ -957,6 +1026,10 @@ def parse_nuget_range(constraint: str, *, prereleases: bool = False) -> NugetRan
     if len(ends) > 2:
         return None
     low, high = ends
+    # The lower end may float, the upper one may not: ``[2.*,3.0)``.
+    floating = _nuget_floating(low, prereleases) if opening == "[" else None
+    if floating is not None:
+        low = ""
     bounds: list[tuple[str, _NugetVersion]] = []
     spellings: dict[str, str] = {}
     for text, op in (
@@ -969,6 +1042,13 @@ def parse_nuget_range(constraint: str, *, prereleases: bool = False) -> NugetRan
                 return None
             bounds.append((op, bound[0]))
             spellings[text] = bound[1]
+    if floating is not None:
+        return NugetRange(
+            matches=lambda version: (
+                floating(version) and all(_COMPARISONS[op](version, bound) for op, bound in bounds)
+            ),
+            floating=True,
+        )
     if not bounds:
         return None
     # An inclusive lower bound that its own range excludes (``[2.0,1.0]``) is
@@ -1269,8 +1349,10 @@ def satisfies(
     An empty constraint is satisfied by anything.
 
     Returns None when the answer cannot be given: the constraint is not one
-    the ecosystem's grammar reads (a URL, a branch, a dist-tag, an unresolved
-    property), or ``version`` is not a version of that ecosystem.
+    the ecosystem's grammar reads (a URL, a dist-tag, an unresolved
+    property), or ``version`` is not a version of that ecosystem. Of a
+    constraint with alternatives, one that cannot be read matters only when
+    no other one holds ``version``. No version satisfies a Composer branch.
 
     Prereleases follow each ecosystem's resolver: ``2.0.0-rc.1`` satisfies
     ``^1.0`` nowhere, and satisfies a range that would include it by order
@@ -1344,7 +1426,8 @@ def select_version(
     An empty constraint picks the latest release.
 
     Returns None when the constraint is not understood or is too long to be
-    held against every version, or when nothing published satisfies it. It
+    held against every version, or when nothing published satisfies it. So it
+    does when an alternative that cannot be read may hold one of them. It
     never falls back to another version. Entries of ``published`` that are
     not versions are passed over.
     """
@@ -1355,7 +1438,10 @@ def select_version(
     candidates: list[tuple[bool, Any, str]] = []
     for raw in published:
         parsed = grammar.version(raw)
-        if parsed is not None and matcher(parsed):
+        admitted = parsed is not None and matcher(parsed)
+        if admitted is None:
+            return None
+        if admitted:
             candidates.append((not grammar.prerelease(parsed), parsed, raw))
     if release_first:
         candidates = [candidate for candidate in candidates if candidate[0]] or candidates

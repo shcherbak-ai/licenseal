@@ -106,7 +106,8 @@ def _extract_pinned_version(version_constraint: str) -> str | None:
     elif spec.startswith("=="):
         version = spec[2:]
     elif spec.startswith("="):
-        return None
+        # Poetry's spelling of ``==``.
+        version = spec[1:]
     else:
         version = spec
 

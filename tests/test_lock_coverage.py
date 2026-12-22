@@ -299,15 +299,24 @@ class TestStaleLockfile:
         assert missing == []
         assert respx.calls.call_count == 0
 
-    @pytest.mark.parametrize("constraint", ["2.5.0", "^2.0"])
+    @pytest.mark.parametrize(
+        ("constraint", "locked"),
+        [
+            # The lockfile is the evidence that a resolver took a prerelease,
+            # and none takes one for a declaration that it lies outside of.
+            ("2.5.0", "1.0.0-RC1"),
+            ("^2.0", "1.0.0-RC1"),
+            # The branch can be installed, and is not what the lockfile holds.
+            ("^2.0 || dev-main", "1.0.0"),
+            ("dev-main as 2.0.0 || ^2.0", "1.0.0-RC1"),
+        ],
+    )
     @respx.mock
-    def test_locked_prerelease_of_another_version_does_not_cover(self, tmp_path, constraint):
-        # The lockfile is the evidence that a resolver took a prerelease, and
-        # none takes one for a declaration that it lies outside of.
+    def test_locked_version_outside_the_constraint(self, tmp_path, constraint, locked):
         manifest = {"license": "MIT", "require": {"acme/shared": constraint}}
-        locked = {"name": "acme/shared", "version": "1.0.0-RC1", "license": ["MIT"]}
+        package = {"name": "acme/shared", "version": locked, "license": ["MIT"]}
         _write(tmp_path / "composer.json", json.dumps(manifest))
-        _write(tmp_path / "composer.lock", json.dumps({"packages": [locked]}))
+        _write(tmp_path / "composer.lock", json.dumps({"packages": [package]}))
         published = [{"name": "acme/shared", "version": "2.5.0", "license": ["GPL-3.0-only"]}]
         respx.get("https://repo.packagist.org/p2/acme/shared.json").mock(
             return_value=httpx.Response(200, json={"packages": {"acme/shared": published}})
@@ -318,13 +327,29 @@ class TestStaleLockfile:
 
         rows = [(d["resolved_version"], d["license"], d["source"]) for d in data["dependencies"]]
         assert sorted(rows) == [
-            ("1.0.0-RC1", "MIT", ""),
+            (locked, "MIT", ""),
             ("2.5.0", "GPL-3.0-only", "composer.json"),
         ]
         assert _file_diagnostics(data) == [
             {"path": "composer.json", "reason": _MISSING, "severity": "gap"}
         ]
         assert result.exit_code == 1
+
+    @respx.mock
+    def test_branch_that_the_lockfile_holds_is_covered(self, tmp_path):
+        manifest = {"license": "MIT", "require": {"acme/shared": "^2.0 || dev-main"}}
+        package = {"name": "acme/shared", "version": "dev-main", "license": ["MIT"]}
+        _write(tmp_path / "composer.json", json.dumps(manifest))
+        _write(tmp_path / "composer.lock", json.dumps({"packages": [package]}))
+        _refuse_everything_else()
+
+        rows, missing = _scan(tmp_path)
+
+        assert _shape(rows) == {
+            ("acme/shared", "==dev-main"): (0, "composer.json", False, ()),
+        }
+        assert missing == []
+        assert respx.calls.call_count == 0
 
 
 # ------------------------------- a sub-project lockfile beside an unlocked root
@@ -1173,6 +1198,13 @@ class TestCoverageRule:
             (Ecosystem.NPM, "==1.0.0", "workspace:*", None),
             (Ecosystem.JAVA, "==1.0", "${undefined.version}", None),
             (Ecosystem.PYTHON, "", ">=2", None),
+            (Ecosystem.PHP, "==dev-main", "dev-main", None),
+            # What a branch asks for is no numbered version.
+            (Ecosystem.PHP, "==1.0.0", "dev-main", False),
+            (Ecosystem.PHP, "==1.0.0", "^2.0 || dev-main", False),
+            # Alternatives of which one cannot be read.
+            (Ecosystem.PHP, "==2.0.0", "^2.0 || ^3.0@nightly", True),
+            (Ecosystem.PHP, "==1.0.0", "^2.0 || ^3.0@nightly", None),
             # A prerelease the constraint does not name: the resolver's call.
             (Ecosystem.PYTHON, "==2.0.0rc1", ">=1.0", None),
             (Ecosystem.PHP, "==1.0.0-beta3", "^1.0", None),

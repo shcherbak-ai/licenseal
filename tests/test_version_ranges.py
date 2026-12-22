@@ -79,9 +79,17 @@ _PYTHON = [
     ("3.9", "~2.7|^3.6", True),
     ("3.0b2", "^1.0 || ^3.0b1", True),
     ("2.0b2", "^2.0b1,<2.0b2 || ^1.0", False),
+    # Its ``=`` is ``==``.
+    ("2.0", "=2.0", True),
+    ("1.0", "=2.0", False),
+    ("1.0", "^2.0 || = 1.0", True),
     ("1.0", "^", None),
     ("1.0", "~x", None),
-    ("1.0", "^1.0 ||", None),
+    # An alternative that cannot be read matters when no other one holds.
+    ("1.0", "^1.0 ||", True),
+    ("2.0", "^1.0 ||", None),
+    ("1.5", "~x | ^1.0", True),
+    ("2.0", "~x | ^1.0", None),
     ("1.0", "^1.0 and more", None),
     ("1.0", "^1.*", None),
     ("1.0", ",", None),
@@ -207,10 +215,20 @@ _NPM = [
     ("1.2.3", "npm:other@^1", None),
     ("1.2.3", "https://example.invalid/pkg.tgz", None),
     ("1.2", "^1.0", None),
-    # Not comparators: an operator on ``*``, a prerelease on a version that
-    # stops early, a malformed prerelease, a hyphen range without two versions.
-    ("1.2.3", "<*", None),
-    ("1.2.3", "^x", None),
+    # An operator on ``*``: only ``<`` and ``>`` change what it holds.
+    ("1.2.3", "^x", True),
+    ("1.2.3", "~*", True),
+    ("1.2.3", "~> X", True),
+    ("1.2.3", "^x.x", True),
+    ("1.2.3", ">=1.0.0 >*.x.x", False),
+    ("1.2.3", "<=*", True),
+    ("1.2.3-rc.1", "^*", False),
+    ("1.2.3", "<*", False),
+    ("0.0.0", ">*", False),
+    ("1.2.3", ">=1.0.0 <x", False),
+    ("1.2.3", ">* || ^1.0.0", True),
+    # Not comparators: a prerelease on a version that stops early, a malformed
+    # prerelease, a hyphen range without two versions.
     ("1.2.3", "1.2-rc.1", None),
     ("1.2.3", "1.2.3-01", None),
     ("1.2.3", "1.2.3-", None),
@@ -218,7 +236,16 @@ _NPM = [
     ("1.2.3", "one - two", None),
     ("1.2.3", ">=1.0.0 - 2.0.0", None),
     ("1.2.3", "1.0.0 - 2.0.0 - 3.0.0", None),
-    ("1.2.3", "^1.0.0 || nonsense", None),
+    # npm passes over what names no version beside a range.
+    ("1.2.3", "^1.0.0 || latest", True),
+    ("2.0.0", "^1.0.0 || latest", False),
+    ("2.0.0", "next || ^1.0.0", False),
+    ("2.0.0", "^1.0.0 || https://example.invalid/pkg.tgz", False),
+    ("1.2.3", "next || latest", None),
+    # An alternative that cannot be read matters when no other one holds.
+    ("1.2.3", "^1.0.0 || 1.2.3.4", True),
+    ("2.0.0", "^1.0.0 || 1.2.3.4", None),
+    ("2.0.0", "^1.0.0 || v1.2.3.4 || latest", None),
 ]
 
 _RUST = [
@@ -350,6 +377,10 @@ _HEX = [
     ("1.5.0-rc.1", "~> 1.5.0-rc.0", True),
     ("1.5.0", "~> 1.5.0-rc.0", True),
     ("1.0.0+build", "== 1.0.0", True),
+    # An alternative that cannot be read matters when no other one holds.
+    ("1.0.0", "~> 1.0 or ~> 2", True),
+    ("2.0.0", "~> 1.0 or ~> 2", None),
+    ("1.5.0-rc.1", "~> 1.0 or ~> 2", None),
     ("1.0.0", "~> 1", None),
     ("1.0.0", ">= 1.0.0 && < 2", None),
     ("1.0.0", "~> 01.0", None),
@@ -456,12 +487,32 @@ _PHP = [
     ("1.0.0", "@dev", True),
     ("1.0.0-p1", ">=1.0", True),
     ("1.0.0+build", "1.0.0", True),
-    # A branch is not a range, and is not a version either.
-    ("1.0.0", "dev-main", None),
-    ("1.0.0", "1.x-dev", None),
-    ("1.0.0", "dev-main as 1.0.0", None),
+    # No numbered version satisfies a branch, whatever it is to be seen as.
+    ("1.0.0", "dev-main", False),
+    ("1.0.0", "1.x-dev", False),
+    ("1.0.0", "1.0.*-dev", False),
+    ("1.0.0", "feature-dev", False),
+    ("1.0.0", "master", False),
+    ("1.0.0", "dev-main#0a1b2c", False),
+    ("1.0.0", "dev-main as 1.0.0", False),
+    ("1.0.0", "1.0.0 as 2.0.0", True),
+    ("2.0.0", "1.0.0 as 2.0.0", False),
+    ("1.0.0", "^1.0 dev-main", False),
+    ("1.0.0", "^1.0 || dev-main", True),
+    ("2.0.0", "^1.0 || dev-main", False),
+    ("1.0.0", "dev-feature as 2.0.x-dev | ^1.0", True),
+    ("2.0.0", "dev-feature as 2.0.x-dev | ^1.0", False),
+    # It names the stability ``dev``, as Composer has it.
+    ("1.1.0-beta1", "^1.0 || dev-main", True),
+    # An alternative that cannot be read matters when no other one holds.
+    ("1.0.0", "^1.0 |", True),
+    ("2.0.0", "^1.0 |", None),
+    ("1.0.0", "^1.0 || ^2.0@nightly", True),
+    ("2.0.0", "^1.0 || ^2.0@nightly || dev-main", None),
+    ("1.1.0-beta1", "^1.0 || 2.0.0.0.0-beta1", None),
     ("1.0.0", "^1.0@nightly", None),
-    ("1.0.0", "^1.0 |", None),
+    ("1.0.0", "self.version", None),
+    ("1.0.0", ">=dev-main", None),
     ("1.0.0", "1.0 - dev-main", None),
     ("1.0.0", "1.0 - 2.0 - 3.0", None),
     ("1.0.0", "1.0 -", None),
@@ -527,6 +578,18 @@ _DOTNET = [
     ("1.5.0-rc.2", "1.*-rc.*", True),
     ("1.5.0-beta.2", "1.*-rc.*", False),
     ("1.5.0", "1.*-rc.*", True),
+    # The lower end of an interval may float, and no other.
+    ("2.5.0", "[2.*,3.0)", True),
+    ("1.0.0", "[2.*,3.0)", False),
+    ("3.0.0", "[2.*,3.0)", False),
+    ("2.5.0", "[2.*, 2.4]", False),
+    ("2.5.0-beta", "[2.*,3.0)", False),
+    ("2.5.0-beta", "[2.*-*,3.0)", True),
+    ("9.0.0", "[*,)", True),
+    ("2.5.0", "[2.*]", None),
+    ("2.5.0", "(2.*,3.0)", None),
+    ("2.5.0", "[2.0,3.*)", None),
+    ("2.5.0", "[2.*,3.*)", None),
     ("one", "1.0.0", None),
     # Paket: ``~>`` lets the last stated segment grow.
     ("1.9.0", "~> 1.2", True),
@@ -832,7 +895,7 @@ class TestPrereleasesAdmitted:
     @pytest.mark.parametrize(("ecosystem", "version", "constraint", "expected"), list(_cases()))
     def test_nothing_admitted_without_it_is_lost(self, ecosystem, version, constraint, expected):
         admitted = satisfies(ecosystem, version, constraint, prereleases=True)
-        assert admitted is expected or (expected is False and admitted is True)
+        assert admitted is expected or (expected is not True and admitted is True)
 
 
 _SEMVER_PUBLISHED = ["1.9.0", "2.0.0-rc.1", "2.0.0-rc.2", "2.0.0", "2.1.0"]
@@ -960,6 +1023,16 @@ class TestSelectVersion:
             (Ecosystem.HEX, "~> 3.0", ["2.0.0"], None),
             (Ecosystem.PHP, "^3.0", ["2.0.0"], None),
             (Ecosystem.PHP, "dev-main", ["2.0.0"], None),
+            # A branch or a tag beside a range: the range alone decides.
+            (Ecosystem.PHP, "^1.0 || dev-main", ["2.0.0", "1.9.0", "1.2.0"], "1.9.0"),
+            (Ecosystem.NPM, "^1.0.0 || next", ["2.0.0", "1.9.0", "1.2.0"], "1.9.0"),
+            # What cannot be read may hold any version that the rest does not.
+            (Ecosystem.PHP, "^1.0 || ^2.0@nightly", ["2.0.0", "1.9.0"], None),
+            (Ecosystem.NPM, "^1.0.0 || 1.2.3.4", ["2.0.0", "1.9.0"], None),
+            (Ecosystem.HEX, "~> 1.0 or ~> 2", ["2.0.0", "1.9.0"], None),
+            (Ecosystem.PYTHON, "^1.0 || ~x", ["2.0", "1.9"], None),
+            (Ecosystem.PYTHON, "=1.9", ["2.0", "1.9"], "1.9"),
+            (Ecosystem.DOTNET, "[1.*,3.0)", ["1.2.0", "1.9.0", "2.0.0"], "1.9.0"),
             (Ecosystem.DOTNET, "[3.0.0,)", ["2.0.0"], None),
             (Ecosystem.RUST, "nonsense", ["2.0.0"], None),
             (Ecosystem.RUST, "^1.0", [], None),
@@ -968,6 +1041,11 @@ class TestSelectVersion:
     )
     def test_highest_match(self, ecosystem, constraint, published, expected):
         assert select_version(ecosystem, constraint, published) == expected
+        # The two selectors of a registry of their own agree.
+        if constraint and ecosystem == Ecosystem.PYTHON:
+            assert select_python_version(constraint, published) == expected
+        if constraint and ecosystem == Ecosystem.NPM:
+            assert select_npm_version(constraint, published) == expected
 
     def test_lowest_match_for_a_registry_that_resolves_to_the_minimum(self):
         published = ["1.0.0", "1.0.1-beta", "1.0.1", "1.5.0", "2.0.0"]
@@ -1004,7 +1082,7 @@ _NUMBERS_IN_TEXT = {
     ),
     Ecosystem.NPM: (
         ["N.0.0", "1.0.N", "1.0.0-N", "1.0.0-rc.N", "v1.N.0"],
-        ["N", "^1.N", "~N", ">=1.0.0-rc.N", "1.0.0 - N", "^1 || N.x", "==1.0.N"],
+        ["N", "^1.N", "~N", ">=1.0.0-rc.N", "1.0.0 - N", "^9 || N.x", "==1.0.N"],
     ),
     Ecosystem.RUST: (
         ["N.0.0", "1.0.N", "1.0.0-N"],
@@ -1024,7 +1102,7 @@ _NUMBERS_IN_TEXT = {
     ),
     Ecosystem.PHP: (
         ["N", "v1.N", "1.0.0-betaN", "1.0.0.N"],
-        ["N", "^1.N", "N.*", "1.N.x", "1.0 - N", ">=1.0-RCN", "^1 || ~N"],
+        ["N", "^1.N", "N.*", "1.N.x", "1.0 - N", ">=1.0-RCN", "^9 || ~N"],
     ),
     Ecosystem.RUBY: (
         ["N", "1.N", "1.0.rcN", "1.0-N"],
@@ -1223,6 +1301,7 @@ class TestNugetRange:
             ("*", "", False, True),
             ("*-*", "", False, True),
             ("1.0.0-beta.*", "", False, True),
+            ("[1.*,3.0)", "", False, True),
             # Paket's exact version, and its ranges, which take the highest match.
             ("= 1.2", "1.2.0", True, False),
             ("~> 1.2", "", False, True),
@@ -1236,7 +1315,8 @@ class TestNugetRange:
 
     @pytest.mark.parametrize(
         "constraint",
-        ["", "(1.0)", "(,)", "[x]", "[1.0,x]", "[1.0,1.5,2.0]", "$(Version)", "1.0.0*", "^1.0"],
+        ["", "(1.0)", "(,)", "[x]", "[1.0,x]", "[1.0,1.5,2.0]", "$(Version)", "1.0.0*", "^1.0"]
+        + ["[1.*]", "[1.*,2.*)"],
     )
     def test_not_a_range(self, constraint):
         assert parse_nuget_range(constraint) is None

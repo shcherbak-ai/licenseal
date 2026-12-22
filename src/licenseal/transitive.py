@@ -325,8 +325,8 @@ def _meets(row: Dependency, declared: Dependency) -> bool | None:
 
     ``declared`` is a direct dep, or an unresolved requirement on the
     package. None when the two cannot be compared: the constraint is not one
-    the ecosystem's grammar reads (a branch, a dist-tag, an unresolved
-    property), or the row holds no version.
+    the ecosystem's grammar reads (a dist-tag, an unresolved property), or
+    the row holds no version.
 
     None as well for a prerelease that lies inside the bounds of a constraint
     that does not admit it (``2.1.0-rc.1`` beside ``^2.0``). Whether
