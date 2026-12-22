@@ -9817,8 +9817,25 @@ class TestGoToolsAndUnreadModules:
             *([name] if required else []),
         }
 
+    # Answers of the proxy that are no go.mod: every go.mod names its module.
+    _UNREAD = (
+        pytest.param(httpx.Response(404), id="not-served"),
+        pytest.param(httpx.Response(200, text=""), id="empty"),
+        pytest.param(httpx.Response(200, text="// Moved.\n"), id="comment"),
+        pytest.param(
+            httpx.Response(200, text="<!doctype html>\n<title>Sign in</title>\n"), id="web-page"
+        ),
+        pytest.param(
+            httpx.Response(200, json={"module": "example.org/private", "error": "gone"}), id="json"
+        ),
+        pytest.param(
+            httpx.Response(200, text="require example.org/shared v1.0.0\n"), id="no-module-line"
+        ),
+    )
+
     @respx.mock
-    def test_everything_is_production_while_a_production_module_is_unread(self, tmp_path):
+    @pytest.mark.parametrize("answer", _UNREAD)
+    def test_everything_is_production_while_a_production_module_is_unread(self, tmp_path, answer):
         modules = ("private", "tool", "shared")
         _write(tmp_path / "go.mod", self._go_mod("private", "tool"))
         _write(tmp_path / "go.sum", _go_sum(*((f"example.org/{m}", "v1.0.0") for m in modules)))
@@ -9830,8 +9847,8 @@ class TestGoToolsAndUnreadModules:
         )
         private = respx.get("https://proxy.golang.org/example.org/private/@v/v1.0.0.mod")
 
-        # Not served: private may require the tool, and anything the tool does.
-        private.mock(return_value=httpx.Response(404))
+        # Not read: private may require the tool, and anything the tool does.
+        private.mock(return_value=answer)
         for include_dev in (False, True):
             groups, diags = self._groups(tmp_path, include_dev=include_dev)
             assert groups == dict.fromkeys(modules, self.PROD)
@@ -9848,12 +9865,13 @@ class TestGoToolsAndUnreadModules:
         }
 
     @respx.mock
-    def test_unread_tool_leaves_production_as_it_is(self, tmp_path):
+    @pytest.mark.parametrize("answer", _UNREAD)
+    def test_unread_tool_leaves_production_as_it_is(self, tmp_path, answer):
         _write(tmp_path / "go.mod", self._go_mod("lib", "tool"))
         _write(tmp_path / "go.sum", _go_sum(("example.org/lib", "v1.0.0")))
         _mock_go_proxy({("example.org/lib", "v1.0.0"): ""})
         respx.get("https://proxy.golang.org/example.org/tool/@v/v1.0.0.mod").mock(
-            return_value=httpx.Response(404)
+            return_value=answer
         )
 
         assert self._groups(tmp_path, include_dev=False) == ({"lib": self.PROD}, [])

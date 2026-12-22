@@ -1963,8 +1963,8 @@ def _fetch_go_edge_graph(
     {child_module_path, ...}}``, keyed as written: each
     module's ``require`` entries, without that module's own ``replace``
     directives. ``unread`` holds the ``(module, version)`` of each ``go.mod``
-    that a path takes its edges from and that the proxy does not serve. It adds
-    no edge. ``go_mod_fetcher`` is decoupled
+    that a path takes its edges from and that the proxy does not serve, or
+    answers with something else for. It adds no edge. ``go_mod_fetcher`` is decoupled
     from the JSON-API ``fetcher`` because proxy.golang.org serves plain
     text, not JSON — the default ``fetch_go_mod_text`` wraps the body as
     ``{"text": "..."}`` for shape uniformity with the registry-cache layer.
@@ -1989,12 +1989,15 @@ def _fetch_go_edge_graph(
         url = f"{_GO_PROXY_URL}/{encoded_path}/@v/{encoded_version}.mod"
         data = go_mod_fetcher(url, client)
         text = data.get("text") if isinstance(data, dict) else None
-        if not isinstance(text, str) or not text:
+        go_mod = _parse_go_mod(text if isinstance(text, str) else "")
+        # Every go.mod names its module, and Go refuses one that does not. An
+        # answer without the name (a web page, JSON) is no go.mod.
+        if not go_mod.module:
             return None
         # The ``replace`` directives of this go.mod are not applied: Go honours
         # them only in the main module, so the module's requirements are its
         # edges as written.
-        return {_go_key(req_path) for req_path, _ in _parse_go_mod(text).requires}
+        return {_go_key(req_path) for req_path, _ in go_mod.requires}
 
     # Carry the caller's context into the go.mod-fetch workers (see
     # licenseal._concurrency): a bare pool fetches in an empty context.
