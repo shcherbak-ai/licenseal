@@ -332,14 +332,14 @@ nuget Newtonsoft.Json ~> 13.0
 
     def test_unreadable_file_skipped(self, tmp_path, monkeypatch):
         _write(tmp_path / "paket.dependencies", "nuget X\n")
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             if self.name == "paket.dependencies":
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         deps, _ = discover_paket_dependencies(tmp_path)
         assert deps == []
 
@@ -392,12 +392,12 @@ class TestParsePaketLockHelper:
     def test_unreadable_returns_empty(self, tmp_path, monkeypatch):
         path = tmp_path / "paket.lock"
         _write(path, "NUGET\n  remote: x\n    X (1.0)\n")
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             if self.name == "paket.lock":
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         assert parse_paket_lock(path, project_path=tmp_path) == []

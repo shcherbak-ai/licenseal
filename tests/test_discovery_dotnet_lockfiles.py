@@ -559,7 +559,7 @@ class TestParseNugetLockfile:
         def explode(self, *args, **kwargs):
             raise OSError("denied")
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         assert _parse(path, prod={"lib"}) == {}
 
     def test_malformed_lockfile_yields_nothing(self, tmp_path):

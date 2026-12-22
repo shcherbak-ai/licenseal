@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import textwrap
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -104,6 +106,48 @@ def _deny_listing(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
         return real_scandir(path)
 
     monkeypatch.setattr(os, "scandir", scandir)
+
+
+def _patch_stat(
+    monkeypatch: pytest.MonkeyPatch, answer: Callable[[Path, os.stat_result | None], object]
+) -> None:
+    """Let ``answer`` replace what ``Path.stat`` gives when it does not follow links.
+
+    ``answer`` gets the path and its real status (``None`` when there is no
+    such file) and returns a status, returns ``None`` to leave the call as it
+    is, or raises.
+    """
+    real_stat = Path.stat
+
+    def patched_stat(self: Path, *, follow_symlinks: bool = True) -> object:
+        if not follow_symlinks:
+            try:
+                real = real_stat(self, follow_symlinks=False)
+            except FileNotFoundError:
+                real = None
+            answered = answer(self, real)
+            if answered is not None:
+                return answered
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", patched_stat)
+
+
+def _link(monkeypatch: pytest.MonkeyPatch, links: dict[Path, str]) -> None:
+    """Make each path of ``links`` look like a symbolic link to the target given for it.
+
+    Windows lets an ordinary user create no symbolic link, so the tests of
+    what a link may lead to simulate them.
+    """
+    real_readlink = os.readlink
+    status = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)
+    _patch_stat(monkeypatch, lambda path, _real: status if path in links else None)
+
+    def readlink(path: Path) -> str:
+        """The target of a simulated link, or what the system says."""
+        return links[path] if path in links else real_readlink(path)
+
+    monkeypatch.setattr(os, "readlink", readlink)
 
 
 def _gaps(diags: list[ReadDiagnostic]) -> set[tuple[Path, str]]:

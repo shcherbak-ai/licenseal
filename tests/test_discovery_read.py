@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import io
+import itertools
+import os
+import stat
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from licenseal.discovery import detect_project_license, discover_all_dependencies
 from licenseal.discovery._read import (
     ReadDiagnostic,
     check_lockfile_version,
@@ -20,7 +26,18 @@ from licenseal.discovery._read import (
     record_walk_error,
     rejected_path_reference,
 )
-from tests._helpers import _DEEP, _NON_RELATIVE_PATH_VALUES, _record_path_io
+from licenseal.discovery._walk import scan_scope
+from licenseal.discovery.php.lockfiles import read_composer_lock_licenses
+from licenseal.models import DependencyGroup
+from tests._helpers import (
+    _DEEP,
+    _NON_RELATIVE_PATH_VALUES,
+    _link,
+    _patch_stat,
+    _record_path_io,
+    _resolve,
+    _write,
+)
 
 
 class TestDecodeText:
@@ -72,7 +89,7 @@ class TestDecodeText:
         def boom(self, *a, **k):
             raise OSError("denied")
 
-        monkeypatch.setattr(Path, "read_bytes", boom)
+        monkeypatch.setattr(Path, "open", boom)
         assert decode_text(p) is None
 
     @pytest.mark.parametrize(
@@ -165,7 +182,7 @@ class TestReadXmlBytes:
         def boom(self, *a, **k):
             raise OSError("denied")
 
-        monkeypatch.setattr(Path, "read_bytes", boom)
+        monkeypatch.setattr(Path, "open", boom)
         assert read_xml_bytes(p) is None
 
 
@@ -188,7 +205,7 @@ class TestDiagnostics:
         def boom(self, *a, **k):
             raise OSError("denied")
 
-        monkeypatch.setattr(Path, "read_bytes", boom)
+        monkeypatch.setattr(Path, "open", boom)
         with collect_read_diagnostics() as diags:
             assert decode_text(p) is None
             assert read_xml_bytes(p) is None
@@ -249,7 +266,7 @@ class TestStructuredLoaders:
     def test_load_json_unreadable_is_gap(self, tmp_path: Path, monkeypatch):
         p = tmp_path / "f.json"
         p.write_bytes(b"{}")
-        monkeypatch.setattr(Path, "read_bytes", lambda self: (_ for _ in ()).throw(OSError()))
+        monkeypatch.setattr(Path, "open", lambda *a, **k: (_ for _ in ()).throw(OSError()))
         with collect_read_diagnostics() as diags:
             assert load_json(p) is None
         assert len(diags) == 1 and diags[0].is_gap
@@ -269,7 +286,7 @@ class TestStructuredLoaders:
     def test_load_toml_unreadable_is_gap(self, tmp_path: Path, monkeypatch):
         p = tmp_path / "f.toml"
         p.write_bytes(b"a = 1\n")
-        monkeypatch.setattr(Path, "read_bytes", lambda self: (_ for _ in ()).throw(OSError()))
+        monkeypatch.setattr(Path, "open", lambda *a, **k: (_ for _ in ()).throw(OSError()))
         with collect_read_diagnostics() as diags:
             assert load_toml(p) is None
         assert len(diags) == 1 and diags[0].is_gap and "could not be read" in diags[0].reason
@@ -420,15 +437,184 @@ class TestStructuredLoaders:
     def test_load_yaml_unreadable_returns_none(self, tmp_path: Path, monkeypatch):
         p = tmp_path / "f.yaml"
         p.write_bytes(b"a: b\n")
-        monkeypatch.setattr(Path, "read_bytes", lambda self: (_ for _ in ()).throw(OSError()))
+        monkeypatch.setattr(Path, "open", lambda *a, **k: (_ for _ in ()).throw(OSError()))
         assert load_yaml(p) is None
 
 
+_LINK = "is a symbolic link that does not lead to a file inside the scanned directory; skipped"
+_NOT_REGULAR = "is not a regular file; skipped"
+
+
+def _refused(*args: object, **kwargs: object) -> object:
+    """Stand in for a call that must not be made."""
+    raise AssertionError("opened")
+
+
+class TestSymbolicLink:
+    """A link is followed to a file inside the scanned directory, and nowhere else."""
+
+    @staticmethod
+    def _read(project: Path, path: Path) -> tuple[bytes | None, list[str]]:
+        """Read ``path`` in a scan of ``project``; return the bytes and the gaps on it."""
+        with collect_read_diagnostics() as diags, scan_scope(project, frozenset()):
+            data = read_bytes(path)
+        assert all(d.is_gap and d.path == path for d in diags)
+        return data, [d.reason for d in diags]
+
+    @pytest.fixture
+    def project(self, tmp_path: Path) -> Path:
+        """A project with a file to link to, and one beside it that is not part of it."""
+        project = tmp_path / "project"
+        _write(project / "shared" / "base.txt", "inside")
+        _write(project / "app" / "own.txt", "own")
+        _write(tmp_path / "outside" / "base.txt", "outside")
+        return project
+
+    def test_link_to_a_file_inside_is_read(self, project, monkeypatch):
+        link = project / "app" / "requirements.txt"
+        prefix = "\\\\?\\" if os.name == "nt" else ""
+        for target in (
+            "own.txt",
+            "./own.txt",
+            "../shared/base.txt",
+            "../../project/shared/base.txt",  # out and back in
+            str(project / "shared" / "base.txt"),
+            prefix + str(project / "shared" / "base.txt"),
+        ):
+            with monkeypatch.context() as patch:
+                _link(patch, {link: target})
+                expected = b"own" if target.endswith("own.txt") else b"inside"
+                assert self._read(project, link) == (expected, []), target
+
+    def test_link_through_other_links_is_read(self, project, monkeypatch):
+        # ``..`` after a linked directory is the parent of what it links to.
+        link = project / "requirements.txt"
+        _write(project / "deep" / "er" / "leaf" / "x.txt", "")
+        _write(project / "deep" / "er" / "found.txt", "deep")
+        links = {
+            link: "second",
+            project / "second": "linked/../found.txt",
+            project / "linked": "deep/er/leaf",
+        }
+        _link(monkeypatch, links)
+        assert self._read(project, link) == (b"deep", [])
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "../outside/base.txt",
+            "../../../../../../../../../../../../../../etc/hostname",
+            "/etc/hostname",
+            "/dev/zero",
+            "..",
+            "/",
+            # Without the drive-relative value, which pathlib joins as a relative one.
+            *(v for v in _NON_RELATIVE_PATH_VALUES if v != "C:example.invalid"),
+        ],
+    )
+    def test_link_out_of_the_scanned_directory_is_a_gap(self, project, monkeypatch, target):
+        if os.name != "nt" and ("\\" in target or target.startswith("C:")):
+            pytest.skip("a relative name on this system")
+        link = project / "requirements.txt"
+        _link(monkeypatch, {link: target})
+        real_stat = Path.stat
+        looked_at = []
+
+        def recorded(self, *, follow_symlinks=True):
+            looked_at.append(self)
+            return real_stat(self, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "stat", recorded)
+        monkeypatch.setattr(Path, "open", _refused)
+        assert self._read(project, link) == (None, [_LINK])
+        # What the link names is not even looked at: it can be a share.
+        assert set(looked_at) <= {link, project}
+
+    def test_link_to_an_absolute_path_outside_is_a_gap(self, project, monkeypatch):
+        link = project / "requirements.txt"
+        _link(monkeypatch, {link: str(project.parent / "outside" / "base.txt")})
+        assert self._read(project, link) == (None, [_LINK])
+
+    def test_link_through_a_directory_link_that_leaves_is_a_gap(self, project, monkeypatch):
+        link = project / "requirements.txt"
+        _link(monkeypatch, {link: "linked/base.txt", project / "linked": "../outside"})
+        assert self._read(project, link) == (None, [_LINK])
+
+    def test_links_in_a_circle_are_a_gap(self, project, monkeypatch):
+        link = project / "requirements.txt"
+        _link(monkeypatch, {link: "other", project / "other": "requirements.txt"})
+        assert self._read(project, link) == (None, [_LINK])
+
+    def test_link_to_nothing_is_a_gap(self, project, monkeypatch):
+        link = project / "requirements.txt"
+        _link(monkeypatch, {link: "missing.txt"})
+        reason = "could not be read (FileNotFoundError); skipped"
+        assert self._read(project, link) == (None, [reason])
+
+    @pytest.mark.parametrize("target", ["shared", "."])
+    def test_link_to_a_directory_is_a_gap(self, project, monkeypatch, target):
+        link = project / "requirements.txt"
+        _link(monkeypatch, {link: target})
+        assert self._read(project, link) == (None, [_NOT_REGULAR])
+
+    def test_no_link_is_followed_outside_a_scan(self, project, monkeypatch):
+        link = project / "requirements.txt"
+        _link(monkeypatch, {link: "app/own.txt"})
+        with collect_read_diagnostics() as diags:
+            assert read_bytes(link) is None
+        assert [d.reason for d in diags] == [_LINK]
+
+    def test_every_stage_of_a_scan_follows_links(self, tmp_path, monkeypatch):
+        manifest = _write(
+            tmp_path / "files" / "manifest",
+            '{"name": "acme/app", "license": "MIT", "require": {"acme/lib": "^1.0"}}',
+        )
+        lock = _write(
+            tmp_path / "files" / "lock",
+            '{"packages": [{"name": "acme/lib", "version": "1.2.0", "license": ["MIT"]}]}',
+        )
+        links = {
+            _write(tmp_path / "composer.json", ""): str(manifest),
+            _write(tmp_path / "composer.lock", ""): str(lock),
+        }
+        _link(monkeypatch, links)
+        assert detect_project_license(tmp_path).license == "MIT"
+        assert _resolve(tmp_path) == ({("acme/lib", "==1.2.0", DependencyGroup.PROD)}, [])
+        assert list(read_composer_lock_licenses(project_path=tmp_path).values()) == ["MIT"]
+
+    def test_real_link(self, project):
+        inside, outside = project / "requirements.txt", project / "requirements-dev.txt"
+        try:
+            inside.symlink_to("shared/base.txt")
+            outside.symlink_to("../outside/base.txt")
+        except OSError:
+            pytest.skip("this user may not create symbolic links")
+        assert self._read(project, inside) == (b"inside", [])
+        assert self._read(project, outside) == (None, [_LINK])
+
+
+class TestFileThatIsNotRegular:
+    @pytest.mark.parametrize("kind", [stat.S_IFIFO, stat.S_IFCHR, stat.S_IFSOCK, stat.S_IFDIR])
+    def test_is_a_gap_and_is_not_opened(self, tmp_path, monkeypatch, kind):
+        manifest = _write(tmp_path / "requirements.txt", "x")
+        _patch_stat(monkeypatch, lambda path, _real: SimpleNamespace(st_mode=kind | 0o644))
+        monkeypatch.setattr(Path, "open", _refused)
+        with collect_read_diagnostics() as diags:
+            assert read_bytes(manifest) is None
+        assert [(d.path, d.reason, d.is_gap) for d in diags] == [(manifest, _NOT_REGULAR, True)]
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes in the filesystem")
+    def test_real_pipe(self, tmp_path):
+        os.mkfifo(tmp_path / "requirements.txt")
+        with collect_read_diagnostics() as diags:
+            assert discover_all_dependencies(tmp_path)[0] == []
+        assert [d.reason for d in diags] == [_NOT_REGULAR]
+
+
 class TestManifestSizeCap:
-    """Files past ``_MAX_MANIFEST_BYTES`` are stat-checked and skipped as a gap
-    before being read into memory — the size-cap sibling of the http-layer
-    decompression-bomb guard. Patched to a few bytes so the test needs only a
-    tiny file.
+    """Reading a file stops past ``_MAX_MANIFEST_BYTES``, and the file is a gap: the
+    size-cap sibling of the http-layer decompression-bomb guard. Patched to a
+    few bytes so the test needs only a tiny file.
     """
 
     def test_read_bytes_over_cap_is_gap(self, tmp_path: Path, monkeypatch):
@@ -438,6 +624,30 @@ class TestManifestSizeCap:
         with collect_read_diagnostics() as diags:
             assert read_bytes(p) is None
         assert len(diags) == 1 and diags[0].is_gap and "size cap" in diags[0].reason
+
+    def test_file_at_the_cap_is_read(self, tmp_path: Path, monkeypatch):
+        p = tmp_path / "big.lock"
+        p.write_bytes(b"x" * 64)
+        monkeypatch.setattr("licenseal.discovery._read._MAX_MANIFEST_BYTES", 64)
+        assert read_bytes(p) == b"x" * 64
+
+    def test_bytes_read_are_counted_not_the_reported_size(self, tmp_path: Path, monkeypatch):
+        # A kernel file reports no size, and a file can grow while it is read.
+        p = _write(tmp_path / "requirements.txt", "")
+        chunks = itertools.count()
+
+        class Endless(io.RawIOBase):
+            def read(self, size: int = -1) -> bytes:
+                next(chunks)
+                return b"x" * size
+
+        monkeypatch.setattr(Path, "open", lambda *a, **k: Endless())
+        monkeypatch.setattr("licenseal.discovery._read._MAX_MANIFEST_BYTES", 64)
+        monkeypatch.setattr("licenseal.discovery._read._CHUNK_BYTES", 16)
+        with collect_read_diagnostics() as diags:
+            assert read_bytes(p) is None
+        assert len(diags) == 1 and diags[0].is_gap and "size cap" in diags[0].reason
+        assert next(chunks) == 5
 
     def test_load_toml_over_cap_is_gap(self, tmp_path: Path, monkeypatch):
         p = tmp_path / "big.toml"

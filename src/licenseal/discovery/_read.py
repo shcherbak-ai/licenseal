@@ -51,6 +51,7 @@ import codecs
 import contextlib
 import contextvars
 import json
+import os
 import re
 import stat
 import tomllib
@@ -69,6 +70,7 @@ __all__ = [
     "decode_lockfile_text",
     "decode_text",
     "is_link",
+    "links_inside",
     "load_json",
     "load_toml",
     "load_yaml",
@@ -435,35 +437,101 @@ def rejected_path_reference(manifest: Path, value: str) -> bool:
     return False
 
 
-def _over_size_cap(path: Path) -> bool:
-    """Record a gap and return True when ``path`` exceeds the manifest size cap.
+# The scanned directory of the scan in progress, the only one a symbolic link
+# may lead into.
+_SCAN_ROOT: contextvars.ContextVar[Path | None] = contextvars.ContextVar("_SCAN_ROOT", default=None)
 
-    Checked via ``stat`` *before* the file is opened, so an oversized manifest
-    is never read into memory. May raise ``OSError`` (a missing/unstattable
-    path) — callers run it inside their existing read ``try`` so that surfaces
-    as the same "could not be read" gap.
+
+@contextlib.contextmanager
+def links_inside(scan_root: Path) -> Generator[None]:
+    """Let :func:`read_bytes` follow a symbolic link that stays inside ``scan_root``.
+
+    Outside this context no link is followed.
     """
-    if path.stat().st_size > _MAX_MANIFEST_BYTES:
-        _record(
-            path,
-            f"exceeds the {_MAX_MANIFEST_BYTES // (1024 * 1024)} MiB manifest size cap; skipped",
-            is_gap=True,
-        )
-        return True
-    return False
+    token = _SCAN_ROOT.set(scan_root)
+    try:
+        yield
+    finally:
+        _SCAN_ROOT.reset(token)
+
+
+# Links followed on the way to one file. Linux gives up after as many.
+_MAX_LINKS = 40
+
+
+def _link_target(link: Path) -> Path | None:
+    """Where the symbolic link ``link`` leads, or ``None`` when that is not in the scan.
+
+    ``Path.resolve`` would do, but it looks at every path on the way, and one
+    outside the scanned directory can be a network share or a device. So the
+    links are followed here, a path component at a time, and nothing outside
+    the scanned directory is looked at.
+    """
+    scan_root = _SCAN_ROOT.get()
+    if scan_root is None:
+        return None
+    root = scan_root.resolve()
+    path = link.parent.resolve() / link.name
+    for _ in range(_MAX_LINKS):
+        current = Path(path.anchor)
+        parts = path.parts[1:]
+        for index, part in enumerate(parts, 1):
+            current = current.parent if part == ".." else current / part
+            if root.is_relative_to(current):
+                continue
+            if not current.is_relative_to(root):
+                return None
+            if is_link(current):
+                # Windows writes an absolute target as ``\\?\C:\...``. The
+                # same prefix before anything else is a device or a share.
+                target = re.sub(r"^\\\\\?\\(?=[A-Za-z]:)", "", os.readlink(current))
+                path = current.parent.joinpath(target, *parts[index:])
+                break
+        else:
+            return current if current.is_relative_to(root) else None
+    return None
+
+
+# Bytes asked for at a time.
+_CHUNK_BYTES = 1024 * 1024
 
 
 def read_bytes(path: Path) -> bytes | None:
-    """Read raw bytes, recording an OS read failure (permission, I/O) as a gap.
+    """Read raw bytes; whatever keeps the file from being read is recorded as a gap.
 
-    The byte-level primitive behind every loader here. A file past the
-    manifest size cap is recorded as a gap and skipped without being read
-    into memory (see :func:`_over_size_cap`).
+    The byte-level primitive behind every loader here. What is in the scanned
+    directory is not trusted, down to the kind of file. A symbolic link is
+    followed only to a file inside the scanned directory. A file that is not
+    a regular one is not opened: a pipe can keep the reader waiting for ever,
+    a device can go on for ever. And the size cap counts the bytes read,
+    since a file need not hold as many as it reports.
     """
     try:
-        if _over_size_cap(path):
+        file = _link_target(path) if is_link(path) else path
+        if file is None:
+            _record(
+                path,
+                "is a symbolic link that does not lead to a file inside the scanned directory; "
+                "skipped",
+                is_gap=True,
+            )
             return None
-        return path.read_bytes()
+        if not stat.S_ISREG(file.stat(follow_symlinks=False).st_mode):
+            _record(path, "is not a regular file; skipped", is_gap=True)
+            return None
+        data = bytearray()
+        with file.open("rb") as stream:
+            while chunk := stream.read(_CHUNK_BYTES):
+                data += chunk
+                if len(data) > _MAX_MANIFEST_BYTES:
+                    _record(
+                        path,
+                        f"exceeds the {_MAX_MANIFEST_BYTES // (1024 * 1024)} MiB "
+                        "manifest size cap; skipped",
+                        is_gap=True,
+                    )
+                    return None
+        return bytes(data)
     except OSError as exc:
         _record(path, f"could not be read ({type(exc).__name__}); skipped", is_gap=True)
         return None

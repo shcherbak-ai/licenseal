@@ -224,14 +224,14 @@ class TestFindDirectoryPackagesProps:
   </ItemGroup>
 </Project>""",
         )
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             if self.name == "Directory.Packages.props":
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         result = find_directory_packages_props(tmp_path)
         assert result == {}
 

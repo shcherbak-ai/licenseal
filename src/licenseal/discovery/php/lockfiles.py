@@ -45,7 +45,7 @@ from licenseal.discovery._read import (
     root_table,
     typed_field,
 )
-from licenseal.discovery._walk import walk_project_files
+from licenseal.discovery._walk import walk_project_files, with_scan_scope
 from licenseal.discovery.php.composer_json import (
     VCS_REPOSITORY_TYPES,
     composer_map,
@@ -345,3 +345,14 @@ def extract_composer_lock_licenses(path: Path) -> LockfileLicenseMap:
                 continue
             out[(_key(name), version.lstrip("v"))] = _license_array_to_raw(entry.get("license"))
     return out
+
+
+@with_scan_scope
+def read_composer_lock_licenses(
+    project_path: Path, *, exclude_paths: frozenset[Path] = frozenset()
+) -> LockfileLicenseMap:
+    """The license map of every composer.lock in the project tree, in one."""
+    licenses: LockfileLicenseMap = {}
+    for lockfile in find_composer_lockfiles(project_path, exclude_paths=exclude_paths):
+        licenses.update(extract_composer_lock_licenses(lockfile))
+    return licenses

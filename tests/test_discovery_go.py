@@ -492,14 +492,14 @@ replace github.com/local => ./local
     def test_unreadable_go_mod_skipped(self, tmp_path, monkeypatch):
         (tmp_path / "go.mod").write_text("require github.com/x v1.0.0\n", encoding="utf-8")
         # Simulate IO error
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             if self.name == "go.mod":
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         deps, _filtered = discover_go_mod_dependencies(tmp_path)
         assert deps == []
 
@@ -669,14 +669,14 @@ class TestWorkspaceLocalFilter:
             "module example.com/root\nrequire github.com/external v1.0.0\n",
             encoding="utf-8",
         )
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             if self.name == "go.work":
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         deps, filtered = discover_go_mod_dependencies(tmp_path)
         # External dep present; nothing filtered (root's own module is the
         # only local one and external doesn't match it).
@@ -694,7 +694,7 @@ class TestWorkspaceLocalFilter:
             "module example.com/root\nrequire github.com/external v1.0.0\n",
             encoding="utf-8",
         )
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             # Only the use-target's go.mod fails — the root one still reads OK.
@@ -702,7 +702,7 @@ class TestWorkspaceLocalFilter:
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         deps, _filtered = discover_go_mod_dependencies(tmp_path)
         # external still present; the use-target's module name wasn't
         # added to the local set so nothing extra filtered.
@@ -746,7 +746,7 @@ class TestWorkspaceLocalFilter:
         (tmp_path / "sub").mkdir()
         bad = tmp_path / "sub" / "go.mod"
         bad.write_text("module example.com/sub\n", encoding="utf-8")
-        original = Path.read_bytes
+        original = Path.open
         first_call_for_bad = {"done": False}
 
         def explode(self, *args, **kwargs):
@@ -757,7 +757,7 @@ class TestWorkspaceLocalFilter:
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         deps, _ = discover_go_mod_dependencies(tmp_path)
         # external from root is present; sub's go.mod produced no requires
         # so nothing else.
@@ -798,7 +798,7 @@ class TestGoWorkUsePathConfinement:
         sub_go_mod = {
             method for method, path in calls if Path(path).parts[-2:] == ("sub", "go.mod")
         }
-        assert {"is_file", "read_bytes"} <= sub_go_mod
+        assert {"is_file", "open"} <= sub_go_mod
         assert [d.name for d in deps] == ["github.com/external"]
         assert filtered["go"] == 1
 

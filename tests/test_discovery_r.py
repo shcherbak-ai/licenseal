@@ -154,7 +154,7 @@ class TestDiscoverDescription:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         deps, filtered = discover_description_dependencies(tmp_path)
         assert deps == []
         assert filtered == 0
@@ -217,7 +217,7 @@ class TestDetectProjectLicense:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         assert detect_project_license_description(tmp_path / "DESCRIPTION") == ""
 
 
@@ -237,7 +237,7 @@ class TestWorkspaceRNames:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         assert workspace_r_names(tmp_path) == frozenset()
 
 

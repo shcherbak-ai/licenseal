@@ -24,7 +24,7 @@ from licenseal.discovery import discover_all_dependencies
 from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery._walk import is_walked_directory, walk_project_files
 from licenseal.models import DependencyGroup
-from tests._helpers import _deny_listing, _resolve, _write
+from tests._helpers import _deny_listing, _patch_stat, _resolve, _write
 
 
 class TestPackageJsonEdgeCases:
@@ -49,31 +49,6 @@ class TestPackageJsonEdgeCases:
 _NOT_TRAVERSED = (
     "directory could not be traversed (PermissionError); manifests under it were not scanned"
 )
-
-
-def _patch_stat(
-    monkeypatch: pytest.MonkeyPatch, answer: Callable[[Path, os.stat_result | None], object]
-) -> None:
-    """Let ``answer`` replace what ``Path.stat`` gives when it does not follow links.
-
-    ``answer`` gets the path and its real status (``None`` when there is no
-    such file) and returns a status, returns ``None`` to leave the call as it
-    is, or raises.
-    """
-    real_stat = Path.stat
-
-    def stat(self: Path, *, follow_symlinks: bool = True) -> object:
-        if not follow_symlinks:
-            try:
-                real = real_stat(self, follow_symlinks=False)
-            except FileNotFoundError:
-                real = None
-            answered = answer(self, real)
-            if answered is not None:
-                return answered
-        return real_stat(self, follow_symlinks=follow_symlinks)
-
-    monkeypatch.setattr(Path, "stat", stat)
 
 
 class TestDirectoryThatCannotBeLookedInto:

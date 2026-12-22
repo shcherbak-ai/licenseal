@@ -234,14 +234,14 @@ class TestDiscoverPackagesConfigDependencies:
             tmp_path / "packages.config",
             """<?xml version="1.0"?><packages><package id="X" version="1.0" /></packages>""",
         )
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             if self.name == "packages.config":
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         deps, _ = discover_packages_config_dependencies(tmp_path)
         assert deps == []
 

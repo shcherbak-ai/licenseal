@@ -758,7 +758,7 @@ class TestSetupPyParseGaps:
         def boom(self, *args, **kwargs):
             raise OSError("denied")
 
-        monkeypatch.setattr(Path, "read_bytes", boom)
+        monkeypatch.setattr(Path, "open", boom)
         with collect_read_diagnostics() as diags:
             deps, _ = discover_all_dependencies(tmp_path)
         assert deps == []

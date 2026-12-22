@@ -937,7 +937,7 @@ class TestRequirementsDiscovery:
         def boom(self, *args, **kwargs):
             raise OSError("denied")
 
-        monkeypatch.setattr(Path, "read_bytes", boom)
+        monkeypatch.setattr(Path, "open", boom)
         assert discover_requirements_dependencies(tmp_path) == []
 
     def test_dev_requirements_underscore(self, tmp_path):

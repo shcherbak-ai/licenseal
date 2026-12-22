@@ -12,14 +12,15 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import functools
+import inspect
 import os
 import re
 from collections.abc import Callable, Generator
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import ParamSpec, TypeVar, cast
+from typing import ParamSpec, TypeVar
 
-from licenseal.discovery._read import is_link, read_bytes, record_walk_error
+from licenseal.discovery._read import is_link, links_inside, read_bytes, record_walk_error
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
@@ -144,27 +145,31 @@ _EXCLUDED: contextvars.ContextVar[frozenset[Path]] = contextvars.ContextVar(
 
 
 @contextlib.contextmanager
-def scan_exclusions(exclude_paths: frozenset[Path]) -> Generator[None]:
-    """Make ``exclude_paths`` the exclusions :func:`is_walked_directory` applies.
+def scan_scope(project_path: Path, exclude_paths: frozenset[Path]) -> Generator[None]:
+    """Scan ``project_path`` without ``exclude_paths`` in the enclosed block.
 
-    ``exclude_paths`` holds pre-resolved absolute paths, as for the walk.
-    Outside this context no directory is excluded.
+    ``exclude_paths``, pre-resolved absolute paths as for the walk, are the
+    exclusions :func:`is_walked_directory` applies, and a symbolic link to a
+    file inside ``project_path`` is read. Outside this context no directory
+    is excluded and no link is followed.
     """
     token = _EXCLUDED.set(exclude_paths)
     try:
-        yield
+        with links_inside(project_path):
+            yield
     finally:
         _EXCLUDED.reset(token)
 
 
-def with_scan_exclusions(func: Callable[_P, _T]) -> Callable[_P, _T]:
-    """Run ``func`` with its ``exclude_paths`` keyword argument as the scan's exclusions."""
+def with_scan_scope(func: Callable[_P, _T]) -> Callable[_P, _T]:
+    """Run ``func`` in the :func:`scan_scope` its ``project_path`` and ``exclude_paths`` name."""
+    signature = inspect.signature(func)
 
     @functools.wraps(func)
     def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _T:
-        """Call ``func`` with its exclusions current."""
-        excluded = cast("frozenset[Path]", kwargs.get("exclude_paths", frozenset()))
-        with scan_exclusions(excluded):
+        """Call ``func`` in its scope."""
+        given = signature.bind(*args, **kwargs).arguments
+        with scan_scope(given["project_path"], given.get("exclude_paths", frozenset())):
             return func(*args, **kwargs)
 
     return wrapper
@@ -256,7 +261,7 @@ def is_walked_directory(directory: Path, project_path: Path) -> bool:
     it. The manifests of such a directory are read by the scan. A file, a
     path that does not exist, and a directory under one the walk skips (see
     :func:`_is_skipped`; the exclusions are those of the active
-    :func:`scan_exclusions`) are not.
+    :func:`scan_scope`) are not.
     """
     if not directory.is_dir():
         return False

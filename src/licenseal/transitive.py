@@ -49,7 +49,7 @@ from licenseal.discovery._read import (
     record_unlisted_dependencies,
     record_unread_dependencies,
 )
-from licenseal.discovery._walk import walk_project_files, with_scan_exclusions
+from licenseal.discovery._walk import walk_project_files, with_scan_scope
 from licenseal.discovery.dotnet import (
     find_nuget_lockfiles,
     find_paket_lockfiles,
@@ -495,7 +495,7 @@ def _record_unread_dependencies(
         record_unread_dependencies(manifest, name, version)
 
 
-@with_scan_exclusions
+@with_scan_scope
 def resolve_transitive(
     direct_deps: list[Dependency],
     project_path: Path,
@@ -2041,7 +2041,7 @@ def _with_parent_chain_version(
     return replace(dep, version_constraint=version) if version else dep
 
 
-@with_scan_exclusions
+@with_scan_scope
 def resolve_declared_versions(
     direct_deps: list[Dependency],
     project_path: Path,

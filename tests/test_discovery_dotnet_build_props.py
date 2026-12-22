@@ -197,14 +197,14 @@ class TestFindDirectoryBuildProps:
             tmp_path / "Directory.Build.props",
             """<Project><PropertyGroup><X>1</X></PropertyGroup></Project>""",
         )
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             if self.name == "Directory.Build.props":
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         result = find_directory_build_props(tmp_path)
         assert result == {}
 
@@ -548,14 +548,14 @@ class TestDirectoryBuildPackageReferences:
             tmp_path / "Directory.Build.targets",
             _project('<PackageReference Include="Read.Lib" Version="2.0.0" />'),
         )
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             if self.name == "Directory.Build.props":
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         with collect_read_diagnostics() as diags:
             rows = _dotnet_rows(tmp_path)
         assert rows == [("Read.Lib", "2.0.0", DependencyGroup.PROD, "Directory.Build.targets")]
@@ -835,14 +835,14 @@ class TestImportFollowing:
   </PropertyGroup>
 </Project>""",
         )
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             if self.name == "Sibling.props":
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         result = find_directory_build_props(tmp_path)
         # Sibling.props can't be read; the directory still surfaces with
         # only the local property.
@@ -915,7 +915,7 @@ class TestImportPathConfinement:
         # The recorder is live: the relative import beside it was resolved,
         # probed and read.
         followed = {method for method, path in calls if Path(path).name == "Versions.props"}
-        assert {"resolve", "is_file", "read_bytes"} <= followed
+        assert {"resolve", "is_file", "open"} <= followed
         assert result[tmp_path] == {"LibVersion": "3.1.1", "Local": "local"}
 
         gaps = [d for d in diags if d.is_gap]

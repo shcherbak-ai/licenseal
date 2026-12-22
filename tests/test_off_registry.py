@@ -27,7 +27,7 @@ from licenseal.discovery._origin import (
     url_origin,
 )
 from licenseal.discovery._read import collect_read_diagnostics
-from licenseal.discovery._walk import scan_exclusions
+from licenseal.discovery._walk import scan_scope
 from licenseal.discovery.npm._specs import npm_spec_origin
 from licenseal.discovery.r.description import _remote_origins
 from licenseal.models import Dependency, Ecosystem, LicenseInfo
@@ -199,13 +199,13 @@ class TestOriginStrings:
     def test_path_into_an_excluded_directory_is_not_own_code(self, tmp_path):
         _dirs(tmp_path, "generated/client", "kept")
         assert path_origin("generated/client", tmp_path, tmp_path) is None
-        with scan_exclusions(frozenset({(tmp_path / "generated").resolve()})):
+        with scan_scope(tmp_path, frozenset({(tmp_path / "generated").resolve()})):
             assert path_origin("generated/client", tmp_path, tmp_path) == "generated/client"
             assert path_origin("generated", tmp_path, tmp_path) == "generated"
             assert path_origin("kept", tmp_path, tmp_path) is None
         # The exclusions end with the scan they belong to.
         assert path_origin("generated", tmp_path, tmp_path) is None
-        with scan_exclusions(frozenset({tmp_path.resolve()})):
+        with scan_scope(tmp_path, frozenset({tmp_path.resolve()})):
             assert path_origin("kept", tmp_path, tmp_path) == "kept"
 
     def test_path_outside_the_scanned_directory_is_reported_as_written(self, tmp_path):

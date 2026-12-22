@@ -33,9 +33,7 @@ from licenseal.discovery import ProjectLicense, detect_project_license, discover
 from licenseal.discovery._read import ReadDiagnostic, collect_read_diagnostics
 from licenseal.discovery._walk import shared_walk_cache
 from licenseal.discovery.php.lockfiles import (
-    LockfileLicenseMap,
-    extract_composer_lock_licenses,
-    find_composer_lockfiles,
+    read_composer_lock_licenses,
 )
 from licenseal.models import (
     AnalysisReport,
@@ -779,9 +777,9 @@ def _resolve_license_infos(
             # index Packagist (only Cargo / Go / Maven / npm / NuGet / PyPI /
             # RubyGems), and Packagist has no batch endpoint — the lockfile
             # map is the equivalent batch-style pre-pass for PHP.
-            php_lockfile_licenses: LockfileLicenseMap = {}
-            for lockfile in find_composer_lockfiles(project_path, exclude_paths=exclude_paths):
-                php_lockfile_licenses.update(extract_composer_lock_licenses(lockfile))
+            php_lockfile_licenses = read_composer_lock_licenses(
+                project_path, exclude_paths=exclude_paths
+            )
 
             # R / CRAN license pre-pass. CRAN publishes the official PACKAGES
             # index (License + dependency edges for every current package);

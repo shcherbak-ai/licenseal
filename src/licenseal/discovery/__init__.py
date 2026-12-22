@@ -10,9 +10,10 @@ from pathlib import Path
 from licenseal.analysis.compatibility import is_recognised_project_license
 from licenseal.analysis.spdx import normalize_license, normalize_r_license
 from licenseal.discovery._walk import (
-    scan_exclusions,
+    scan_scope,
     shared_walk_cache,
     walk_project_files_matching,
+    with_scan_scope,
 )
 from licenseal.discovery.dotnet import (
     closest_build_props,
@@ -149,6 +150,7 @@ _PROJECT_LICENSE_MANIFESTS: tuple[
 )
 
 
+@with_scan_scope
 def detect_project_license(
     project_path: Path,
     *,
@@ -227,7 +229,7 @@ def discover_all_dependencies(
     wrapping them in :func:`shared_walk_cache` collapses the ~25 walks into a
     single one, so scan time no longer grows linearly with ecosystem count.
     """
-    with shared_walk_cache(), scan_exclusions(exclude_paths):
+    with shared_walk_cache(), scan_scope(project_path, exclude_paths):
         return _discover_all_dependencies(
             project_path, exclude_paths=exclude_paths, lockfiles_read=lockfiles_read
         )

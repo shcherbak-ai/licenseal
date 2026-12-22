@@ -276,7 +276,7 @@ class TestDiscoverMixExsDependencies:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         deps, filtered = discover_mix_exs_dependencies(tmp_path)
         assert deps == []
         assert filtered == 0
@@ -378,7 +378,7 @@ class TestDetectProjectLicenseMixExs:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         assert detect_project_license_mix_exs(tmp_path / "mix.exs") == ""
 
 
@@ -400,7 +400,7 @@ class TestWorkspaceMixNames:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         assert workspace_mix_names(tmp_path) == frozenset()
 
 
@@ -486,7 +486,7 @@ class TestDiscoverRebarConfigDependencies:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         deps, filtered = discover_rebar_config_dependencies(tmp_path)
         assert deps == []
         assert filtered == 0
@@ -760,7 +760,7 @@ class TestDiscoverErlangMk:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         deps, filtered = discover_erlang_mk_dependencies(tmp_path)
         assert deps == []
         assert filtered == 0
@@ -865,7 +865,7 @@ class TestWorkspaceErlangMkProjectNames:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         assert workspace_erlang_mk_project_names(tmp_path) == frozenset()
 
 

@@ -345,7 +345,7 @@ class TestParseRenvLock:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         assert (
             parse_renv_lock(
                 tmp_path / "renv.lock", direct_names=set(), dev_direct_names=set(), include_dev=True
@@ -445,7 +445,7 @@ class TestParsePackratLock:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         assert (
             parse_packrat_lock(
                 tmp_path / "packrat.lock",

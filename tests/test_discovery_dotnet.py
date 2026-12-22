@@ -801,14 +801,14 @@ class TestDiscoverCsprojDependencies:
 
     def test_unreadable_csproj_skipped(self, tmp_path, monkeypatch):
         _write(tmp_path / "A.csproj", """<Project Sdk="Microsoft.NET.Sdk" />""")
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             if self.name == "A.csproj":
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         deps, _ = discover_csproj_dependencies(tmp_path)
         assert deps == []
 
@@ -879,14 +879,14 @@ class TestDiscoverWorkspaceLocalProjectIds:
     def test_unreadable_file_skipped(self, tmp_path, monkeypatch):
         _write(tmp_path / "Good.csproj", """<Project Sdk="Microsoft.NET.Sdk" />""")
         _write(tmp_path / "Bad.csproj", """<Project Sdk="Microsoft.NET.Sdk" />""")
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             if self.name == "Bad.csproj":
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         ids = _discover_workspace_local_project_ids(tmp_path)
         assert ids == {"good"}
 
@@ -954,14 +954,14 @@ class TestDetectProjectLicenseCsproj:
             tmp_path / "Good.csproj",
             self._project("<PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>"),
         )
-        original = Path.read_bytes
+        original = Path.open
 
         def explode(self, *args, **kwargs):
             if self.name == "Bad.csproj":
                 raise OSError("denied")
             return original(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", explode)
+        monkeypatch.setattr(Path, "open", explode)
         # Bad.csproj cannot be read, so Good.csproj is the one that declares.
         assert detect_project_license_csproj(tmp_path / "Bad.csproj") == ""
         assert detect_project_license(tmp_path) == ProjectLicense(

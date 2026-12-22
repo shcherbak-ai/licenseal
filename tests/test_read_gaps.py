@@ -339,7 +339,7 @@ class TestNugetLockfileGaps:
     def test_unreadable_packages_lock_recorded(self, tmp_path: Path, monkeypatch):
         lock = tmp_path / "packages.lock.json"
         lock.write_text("{}", encoding="utf-8")
-        monkeypatch.setattr(Path, "read_bytes", _raise_oserror)
+        monkeypatch.setattr(Path, "open", _raise_oserror)
         with collect_read_diagnostics() as diags:
             deps = self._parse(lock)
         assert deps == []
@@ -380,7 +380,7 @@ class TestYarnLockGaps:
     def test_unreadable_yarn_lock_returns_empty(self, tmp_path: Path, monkeypatch):
         lock = tmp_path / "yarn.lock"
         lock.write_text("# yarn\n", encoding="utf-8")
-        monkeypatch.setattr(Path, "read_bytes", _raise_oserror)
+        monkeypatch.setattr(Path, "open", _raise_oserror)
         with collect_read_diagnostics() as diags:
             assert parse_yarn_lock(lock, set(), set(), include_dev=True) == []
         assert any(d.is_gap and "could not be read" in d.reason for d in diags)
@@ -506,7 +506,7 @@ class TestSetupCfgGaps:
 
     def test_unreadable_setup_cfg_skipped(self, tmp_path: Path, monkeypatch):
         (tmp_path / "setup.cfg").write_text("[metadata]\nlicense = MIT\n", encoding="utf-8")
-        monkeypatch.setattr(Path, "read_bytes", _raise_oserror)
+        monkeypatch.setattr(Path, "open", _raise_oserror)
         assert discover_setup_cfg_dependencies(tmp_path) == []
         assert detect_project_license_setup_cfg(tmp_path / "setup.cfg") == ""
 

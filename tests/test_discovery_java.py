@@ -853,14 +853,14 @@ class TestDiscoverPomXmlDependencies:
     def test_unreadable_pom_skipped(self, tmp_path, monkeypatch):
         _write_pom(tmp_path / "pom.xml", _BASIC_POM)
 
-        original_read_bytes = Path.read_bytes
+        original_open = Path.open
 
-        def failing_read_bytes(self, *args, **kwargs):
+        def failing_open(self, *args, **kwargs):
             if self.name == "pom.xml":
                 raise OSError("simulated")
-            return original_read_bytes(self, *args, **kwargs)
+            return original_open(self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", failing_read_bytes)
+        monkeypatch.setattr(Path, "open", failing_open)
         deps, filtered = discover_pom_xml_dependencies(tmp_path)
         assert deps == []
         assert filtered == 0
@@ -1172,10 +1172,10 @@ class TestDiscoverWorkspaceLocalArtifacts:
             "<project><groupId>g</groupId><artifactId>a</artifactId></project>",
         )
 
-        def failing_read_bytes(self, *args, **kwargs):
+        def failing_open(self, *args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", failing_read_bytes)
+        monkeypatch.setattr(Path, "open", failing_open)
         local = _discover_workspace_local_artifacts(tmp_path)
         assert local == set()
 
@@ -1312,10 +1312,10 @@ class TestDetectProjectLicensePomXml:
             "<project><licenses><license><name>X</name></license></licenses></project>",
         )
 
-        def failing_read_bytes(self, *args, **kwargs):
+        def failing_open(self, *args, **kwargs):
             raise OSError("nope")
 
-        monkeypatch.setattr(Path, "read_bytes", failing_read_bytes)
+        monkeypatch.setattr(Path, "open", failing_open)
         assert detect_project_license_pom_xml(tmp_path / "pom.xml") == ""
 
 
@@ -1414,9 +1414,7 @@ class TestGradleLockfile:
     def test_unreadable_lockfile_returns_empty(self, tmp_path, monkeypatch):
         lock = tmp_path / "gradle.lockfile"
         lock.write_text("g:a:1=compileClasspath\n", encoding="utf-8")
-        monkeypatch.setattr(
-            Path, "read_bytes", lambda self, *a, **kw: (_ for _ in ()).throw(OSError())
-        )
+        monkeypatch.setattr(Path, "open", lambda self, *a, **kw: (_ for _ in ()).throw(OSError()))
         assert parse_gradle_lockfile(lock) == []
 
 
@@ -1734,9 +1732,7 @@ class TestDiscoverBuildGradleDependencies:
         (tmp_path / "build.gradle").write_text(
             "dependencies { implementation 'g:a:1.0' }\n", encoding="utf-8"
         )
-        monkeypatch.setattr(
-            Path, "read_bytes", lambda self, *a, **kw: (_ for _ in ()).throw(OSError())
-        )
+        monkeypatch.setattr(Path, "open", lambda self, *a, **kw: (_ for _ in ()).throw(OSError()))
         deps, filtered = discover_build_gradle_dependencies(tmp_path)
         assert deps == []
         assert filtered == 0

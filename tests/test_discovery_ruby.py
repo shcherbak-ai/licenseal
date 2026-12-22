@@ -227,7 +227,7 @@ class TestDiscoverGemfileDependencies:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         deps, filtered = discover_gemfile_dependencies(tmp_path)
         assert deps == []
         assert filtered == 0
@@ -538,7 +538,7 @@ class TestDiscoverGemspecDependencies:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         deps, _ = discover_gemspec_dependencies(tmp_path)
         assert deps == []
 
@@ -570,7 +570,7 @@ class TestWorkspaceGemspecNames:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         assert workspace_gemspec_names(tmp_path) == frozenset()
 
 
@@ -628,7 +628,7 @@ class TestDetectProjectLicenseGemspec:
         def _raise(*args, **kwargs):
             raise OSError("simulated")
 
-        monkeypatch.setattr(Path, "read_bytes", _raise)
+        monkeypatch.setattr(Path, "open", _raise)
         assert detect_project_license_gemspec(tmp_path / "a.gemspec") == ""
 
 

@@ -27,7 +27,7 @@ If every registry lookup fails and not one dependency resolves (no network, bloc
 
 An **analysis gap** is something the scan could not read, so a dependency may be missing from the report. Each gap is a `Warning:` on stderr and is recorded in the report: an **Analysis gaps** section and a count on the summary line in the table and Markdown formats, `summary.gaps` and [`diagnostics`](../reference/json-diagnostics.md) in JSON. The kinds:
 
-- a manifest or lockfile that cannot be read (permission or I/O error, or larger than 128 MiB), decoded, or parsed, and a directory that cannot be traversed;
+- a manifest or lockfile that cannot be read (permission or I/O error, not a regular file, a symbolic link out of the scanned directory, or larger than 128 MiB), decoded, or parsed, and a directory that cannot be traversed;
 - a value of a type its format does not allow (`"dependencies": []` in `package.json`): the value is ignored and the rest of the file is read;
 - a lockfile that cannot be used: a format version licenseal does not read (`pnpm-lock.yaml` below `lockfileVersion` 6), no entry in a readable form, or merge-conflict markers.
     - The direct dependencies it would have covered are resolved through the registry instead.
