@@ -275,6 +275,27 @@ class TestRegistryWalkPerEcosystem:
     """No lockfile: the direct deps are walked, and the rows say what was picked."""
 
     @respx.mock
+    @pytest.mark.parametrize("constraints", [("1.0.0", "^1.0.0"), ("^1.0.0", "1.0.0")])
+    def test_version_that_one_manifest_pins(self, tmp_path: Path, constraints):
+        # Another manifest's range comes to the same version, read before the
+        # pin or after it.
+        for directory, constraint in zip(("a", "b"), constraints, strict=True):
+            (tmp_path / directory).mkdir()
+            _write(
+                tmp_path / directory / "package.json",
+                json.dumps({"dependencies": {"shared": constraint}}),
+            )
+        _json(
+            "https://registry.npmjs.org/shared",
+            {"dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": {}}},
+        )
+        _json("https://registry.npmjs.org/shared/1.0.0", {"version": "1.0.0"})
+
+        rows, _ = _scan(tmp_path)
+
+        assert rows == {"shared": ("==1.0.0", False)}
+
+    @respx.mock
     def test_npm(self, tmp_path: Path):
         (tmp_path / "package.json").write_text(
             json.dumps({"dependencies": {"ranged": "^1.0.0", "pinned": "2.0.0"}})

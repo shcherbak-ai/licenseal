@@ -2420,8 +2420,9 @@ def _walk_registry(
     same ``/pypi/{name}/json`` etc.). A :class:`RegistryCache`-backed
     ``fetcher`` collapses those into one round-trip.
 
-    Every row is marked ``version_estimated``, except a seed whose manifest
-    pins it exactly: the walk picks the versions, no lockfile does.
+    Every row is marked ``version_estimated``, except one at a version that a
+    seed's manifest pins exactly, whichever seed the walk came to it from
+    first: the walk picks the versions, no lockfile does.
 
     A node whose dependency list the registry did not give is a hole in the
     graph under every seed that reaches it. It is recorded as a gap on the
@@ -2466,6 +2467,8 @@ def _walk_registry(
     # Nodes whose dependency list could not be read, with the name and
     # version to report them under.
     unread: dict[DedupKey, tuple[str, str]] = {}
+    # Nodes at a version that a manifest pins exactly.
+    pinned: set[DedupKey] = set()
     depth_capped = False
     progress_total = 0
 
@@ -2496,29 +2499,28 @@ def _walk_registry(
             results = list(pool.map(_walk_one, snapshots, wave))
         next_level: list[Dependency] = []
         for dep, resolved_version, children, complete in results:
-            # Decided on the declared constraint, before it is rewritten to
-            # the version picked for it. A transitive is always the walk's
-            # pick; a seed is unless its manifest pins it exactly. A dep with
-            # an origin has no version picked for it at all.
-            estimated = not dep.origin and (dep.depth > 0 or not declares_exact_version(dep))
-            if not resolved_version:
-                node_of_spec[_key(dep)] = _key(dep)
-                out.append(replace(dep, version_estimated=estimated))
-                continue
-            resolved = replace(
-                dep, version_constraint=f"=={resolved_version}", version_estimated=estimated
+            resolved = (
+                replace(dep, version_constraint=f"=={resolved_version}")
+                if resolved_version
+                else dep
             )
             node = node_of_spec[_key(dep)] = _key(resolved)
+            # Decided on the declared constraint, not on the version picked for
+            # it. A transitive is always the walk's pick.
+            if dep.depth == 0 and declares_exact_version(dep):
+                pinned.add(node)
             if node in visited:
                 continue
             visited.add(node)
             out.append(resolved)
+            if not complete:
+                unread[node] = (dep.name, resolved_version)
+            if not resolved_version:
+                continue
             progress_total += 1
             if dep.depth >= max_depth:
                 depth_capped = True
                 continue
-            if not complete:
-                unread[node] = (dep.name, resolved_version)
             child_specs[node] = [_key(child) for child in children]
             next_level.extend(children)
         if on_wave is not None:
@@ -2572,12 +2574,12 @@ def _walk_registry(
         return DependencyGroup.DEV
 
     return [
-        replace(dep, group=_attributed_group(dep))
-        if dep.depth == 0
-        else replace(
+        replace(
             dep,
-            direct_ancestors=ancestors.get(_key(dep), ()),
             group=_attributed_group(dep),
+            direct_ancestors=ancestors.get(_key(dep), ()) if dep.depth else (),
+            # A dep with an origin has no version picked for it at all.
+            version_estimated=not dep.origin and _key(dep) not in pinned,
         )
         for dep in out
     ]
