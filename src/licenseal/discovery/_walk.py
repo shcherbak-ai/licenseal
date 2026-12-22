@@ -13,11 +13,13 @@ import contextlib
 import contextvars
 import functools
 import os
+import re
 from collections.abc import Callable, Generator
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import ParamSpec, TypeVar, cast
 
-from licenseal.discovery._read import is_link, record_walk_error
+from licenseal.discovery._read import is_link, read_bytes, record_walk_error
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
@@ -57,6 +59,10 @@ BASE_SKIP_DIRS: frozenset[str] = frozenset(
         ".eggs",
         "site-packages",
         "vendor",
+        # Mix and rebar3 compile the project and every fetched package into
+        # ``_build``; Bundler can be told to install into ``.bundle``.
+        "_build",
+        ".bundle",
         # PEP 582 (pdm) installs the full package tree — each with its own
         # ``pyproject.toml`` — under this directory at the project root. Same
         # failure mode as ``node_modules`` for npm.
@@ -75,6 +81,25 @@ BASE_SKIP_DIRS: frozenset[str] = frozenset(
         "jspm_packages",
     }
 )
+
+# Directories that hold the packages a package manager fetched, by the name of
+# the directory they are in. Read as project source, the manifest of a fetched
+# package makes it one of the project's own packages, which are not reported.
+# Unlike the names above, these are common names for a project's own source, so
+# where they are is part of the evidence. ``deps`` and Go's ``pkg/mod`` need a
+# look at what is there (:func:`_is_install_directory`).
+_INSTALL_DIRS: dict[str, tuple[str, ...]] = {
+    # CARGO_HOME, which CI jobs put into the checkout to cache it.
+    ".cargo": ("git", "registry"),
+    "packrat": ("lib*", "src"),
+    "renv": ("cache", "library", "python", "sandbox", "staging"),
+    # revdepcheck: the project's reverse dependencies and all they require.
+    "revdep": ("checks*", "library*"),
+}
+
+# The line that makes a Makefile an erlang.mk project, and the path it takes
+# erlang.mk from.
+_ERLANG_MK_INCLUDE_RE = re.compile(rb"include\s+(\S*)erlang\.mk")
 
 
 # Context-scoped cache for a single full-tree walk, shared across every
@@ -159,16 +184,52 @@ def _holds(directory: Path, name: str) -> bool:
     return True
 
 
-def _is_skipped(child: Path, exclude_paths: frozenset[Path]) -> bool:
-    """True when a walk does not enter the directory ``child``.
+def _erlang_mk_include(directory: Path) -> bytes | None:
+    """Where the Makefile of ``directory`` takes erlang.mk from, or ``None`` if it does not."""
+    if not _holds(directory, "Makefile"):
+        return None
+    include = _ERLANG_MK_INCLUDE_RE.search(read_bytes(directory / "Makefile") or b"")
+    return None if include is None else include.group(1)
+
+
+def _is_install_directory(directory: Path, project_path: Path) -> bool:
+    """True when ``directory`` holds packages a package manager fetched, or is one of them.
+
+    Mix, rebar, and erlang.mk fetch into a ``deps`` directory beside the
+    project file. A large erlang.mk project can keep its own applications
+    there as well, next to the fetched ones: they include the erlang.mk of a
+    directory above them, where a fetched package brings its own.
+    """
+    name, parent = directory.name, directory.parent
+    if parent == project_path:
+        # What the scanned directory is called says nothing about it.
+        return False
+    if parent.name == "deps":
+        project = parent.parent
+        fetches = (
+            _holds(project, "mix.exs")
+            or _holds(project, "rebar.config")
+            or _erlang_mk_include(project) is not None
+        )
+        return fetches and b".." not in (_erlang_mk_include(directory) or b"")
+    if parent.name == "pkg" and name == "mod":
+        # Go's module cache, in a GOPATH inside the project.
+        return _holds(directory, "cache/download")
+    return any(fnmatchcase(name, pattern) for pattern in _INSTALL_DIRS.get(parent.name, ()))
+
+
+def _is_skipped(child: Path, project_path: Path, exclude_paths: frozenset[Path]) -> bool:
+    """True when a walk of ``project_path`` does not enter the directory ``child``.
 
     Skipped: a name in ``BASE_SKIP_DIRS``; a symlinked directory or a
     Windows directory junction; a directory whose resolved path is in
     ``exclude_paths``; a directory with its own ``.git`` (file or dir: a
     nested repository or a submodule, which scanned as part of the parent
-    almost always produces noise); and a directory with a ``pyvenv.cfg``
-    (the PEP 405 marker every virtualenv carries at its root, so ``.venv/``,
-    ``venv/``, ``env-3.11/`` are caught by marker rather than by name).
+    almost always produces noise); a directory with a ``pyvenv.cfg`` (the
+    PEP 405 marker every virtualenv carries at its root, so ``.venv/``,
+    ``venv/``, ``env-3.11/`` are caught by marker rather than by name); and
+    a directory a package manager installs into
+    (:func:`_is_install_directory`).
 
     A directory that cannot be looked into is skipped too, and recorded as a
     gap unless it is skipped for its name or excluded by the user.
@@ -178,7 +239,11 @@ def _is_skipped(child: Path, exclude_paths: frozenset[Path]) -> bool:
     try:
         if is_link(child) or (exclude_paths and child.resolve() in exclude_paths):
             return True
-        return _holds(child, ".git") or _holds(child, "pyvenv.cfg")
+        return (
+            _holds(child, ".git")
+            or _holds(child, "pyvenv.cfg")
+            or _is_install_directory(child, project_path)
+        )
     except OSError as exc:
         record_walk_error(child, exc)
         return True
@@ -201,7 +266,7 @@ def is_walked_directory(directory: Path, project_path: Path) -> bool:
     current = project_path
     for part in directory.relative_to(project_path).parts:
         current /= part
-        if _is_skipped(current, exclude_paths):
+        if _is_skipped(current, project_path, exclude_paths):
             return False
     return True
 
@@ -264,7 +329,7 @@ def _walk(
             if not is_directory:
                 if predicate(name):
                     results.append(directory / name)
-            elif not _is_skipped(directory / name, exclude_paths):
+            elif not _is_skipped(directory / name, project_path, exclude_paths):
                 entered.append(directory / name)
         pending.extend(reversed(entered))
     return results

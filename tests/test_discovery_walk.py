@@ -22,8 +22,9 @@ import pytest
 
 from licenseal.discovery import discover_all_dependencies
 from licenseal.discovery._read import collect_read_diagnostics
-from licenseal.discovery._walk import walk_project_files
-from tests._helpers import _deny_listing
+from licenseal.discovery._walk import is_walked_directory, walk_project_files
+from licenseal.models import DependencyGroup
+from tests._helpers import _deny_listing, _resolve, _write
 
 
 class TestPackageJsonEdgeCases:
@@ -290,6 +291,148 @@ class TestSymlinkSkip:
         monkeypatch.setattr(os, "scandir", lambda _path: contextlib.nullcontext(iter([entry])))
         assert walk_project_files(tmp_path, "package.json") == []
         assert entry.followed == [False]
+
+
+class TestInstallDirectories:
+    """What a package manager fetched into the project is not the project's own source.
+
+    Read as such, the manifest of a fetched package makes that package one of
+    the project's own, and own packages are not reported.
+    """
+
+    @pytest.mark.parametrize(
+        ("beside", "installed"),
+        [
+            pytest.param({}, "_build/default/lib/pkg", id="rebar3"),
+            pytest.param({}, ".bundle/ruby/3.3.0/gems/pkg-1.0", id="bundler"),
+            pytest.param({}, "vendor/bundle/ruby/3.3.0/gems/pkg-1.0", id="bundler-vendor"),
+            pytest.param({"mix.exs": ""}, "deps/pkg", id="mix"),
+            pytest.param({"apps/web/mix.exs": ""}, "apps/web/deps/pkg", id="mix-nested"),
+            pytest.param({"rebar.config": ""}, "deps/pkg", id="rebar"),
+            pytest.param({"Makefile": "include erlang.mk\n"}, "deps/pkg", id="erlang.mk"),
+            pytest.param(
+                {"Makefile": "include erlang.mk\n", "deps/pkg/Makefile": "include erlang.mk\n"},
+                "deps/pkg",
+                id="erlang.mk-package-with-its-own",
+            ),
+            pytest.param({}, "renv/library/R-4.3/x86_64/pkg", id="renv"),
+            pytest.param({}, "renv/profiles/ci/renv/library/R-4.3/pkg", id="renv-profile"),
+            pytest.param({}, "renv/staging/1/pkg", id="renv-staging"),
+            pytest.param({}, "renv/sandbox/R-4.3/pkg", id="renv-sandbox"),
+            pytest.param({}, "renv/python/envs/pkg", id="renv-python"),
+            pytest.param({}, "renv/cache/v5/pkg", id="renv-cache"),
+            pytest.param({}, "packrat/lib/x86_64/4.3.1/pkg", id="packrat"),
+            pytest.param({}, "packrat/lib-R/x86_64/pkg", id="packrat-base"),
+            pytest.param({}, "packrat/src/pkg", id="packrat-sources"),
+            pytest.param({}, "revdep/library.noindex/pkg/new/other", id="revdepcheck"),
+            pytest.param({}, "revdep/checks/pkg", id="revdepcheck-checks"),
+            pytest.param({}, ".cargo/registry/src/index/pkg-1.0", id="cargo-home"),
+            pytest.param({}, ".cargo/git/checkouts/pkg/abc", id="cargo-home-git"),
+            pytest.param(
+                {".go/pkg/mod/cache/download/x": ""}, ".go/pkg/mod/host/pkg@v1.0.0", id="go"
+            ),
+        ],
+    )
+    def test_fetched_package_is_not_read(self, tmp_path, beside, installed):
+        for name, text in beside.items():
+            _write(tmp_path / name, text)
+        own = _write(tmp_path / "package.json", "{}")
+        _write(tmp_path / installed / "package.json", "{}")
+        assert walk_project_files(tmp_path, "package.json") == [own]
+        assert not is_walked_directory(tmp_path / installed, tmp_path)
+
+    @pytest.mark.parametrize(
+        ("beside", "directory"),
+        [
+            pytest.param({}, "deps/own", id="deps-without-a-package-manager"),
+            pytest.param({"Makefile": "all:\n\tcc x.c\n"}, "deps/own", id="deps-of-a-c-project"),
+            pytest.param({"mix.exs": ""}, "lib/deps/own", id="deps-elsewhere-in-a-mix-project"),
+            pytest.param({}, "library/own", id="library"),
+            pytest.param({}, "src/python/own", id="python"),
+            pytest.param({}, "renv/R/own", id="other-directory-in-renv"),
+            pytest.param({}, "pkg/mod/own", id="go-package-named-mod"),
+        ],
+    )
+    def test_same_name_elsewhere_is_read(self, tmp_path, beside, directory):
+        for name, text in beside.items():
+            _write(tmp_path / name, text)
+        own = _write(tmp_path / directory / "package.json", "{}")
+        assert walk_project_files(tmp_path, "package.json") == [own]
+        assert is_walked_directory(tmp_path / directory, tmp_path)
+
+    @pytest.mark.parametrize("name", ["renv", "packrat", "deps"])
+    def test_name_of_the_scanned_directory_is_no_evidence(self, tmp_path, name):
+        # A checkout can be called anything, and ``--path deps`` asks for it.
+        _write(tmp_path / "mix.exs", "")
+        found = [_write(tmp_path / name / sub / "package.json", "{}") for sub in ("library", "src")]
+        assert walk_project_files(tmp_path / name, "package.json") == found
+
+    def test_own_applications_beside_fetched_ones_are_read(self, tmp_path):
+        # A large erlang.mk project keeps its applications in ``deps``, where
+        # erlang.mk fetches the others. Its own include the project's erlang.mk.
+        _write(tmp_path / "Makefile", "PROJECT = server\nDEPS = core http\ninclude erlang.mk\n")
+        _write(
+            tmp_path / "deps" / "core" / "Makefile",
+            "PROJECT = core\nDEPS = json\ninclude ../../erlang.mk\n",
+        )
+        _write(
+            tmp_path / "deps" / "http" / "Makefile",
+            "PROJECT = http\nDEPS = sockets\ninclude erlang.mk\n",
+        )
+        deps, filtered = discover_all_dependencies(tmp_path)
+        assert [(d.name, d.source) for d in deps] == [
+            ("http", "Makefile"),
+            ("json", "deps/core/Makefile"),
+        ]
+        assert filtered["hex"] == 1
+
+    _PROJECTS = {
+        "mix": (
+            {
+                "mix.exs": "def project, do: [app: :app]\n"
+                'defp deps do\n  [{:gpl, "~> 1.0"}]\nend\n',
+                "mix.lock": '%{\n  "gpl": {:hex, :gpl, "1.2.0", "h", [:mix], [], "hexpm"},\n}\n',
+            },
+            {"deps/gpl/mix.exs": 'def project, do: [app: :gpl, version: "1.2.0"]\n'},
+        ),
+        "renv": (
+            {
+                "DESCRIPTION": "Package: app\nVersion: 0.1\nImports: gpl\n",
+                "renv.lock": json.dumps(
+                    {
+                        "Packages": {
+                            "gpl": {
+                                "Package": "gpl",
+                                "Version": "1.2.0",
+                                "Source": "Repository",
+                                "Repository": "CRAN",
+                            }
+                        }
+                    }
+                ),
+            },
+            {"renv/library/R-4.3/gpl/DESCRIPTION": "Package: gpl\nVersion: 1.2.0\n"},
+        ),
+        "bundler": (
+            {
+                "Gemfile": 'source "https://rubygems.org"\ngem "gpl"\n',
+                "Gemfile.lock": "GEM\n  remote: https://rubygems.org/\n  specs:\n"
+                "    gpl (1.2.0)\n\nDEPENDENCIES\n  gpl\n",
+            },
+            {".bundle/ruby/3.3.0/specifications/gpl-1.2.0.gemspec": 's.name = "gpl"\n'},
+        ),
+    }
+
+    @pytest.mark.parametrize("tool", _PROJECTS)
+    def test_scan_is_the_same_after_the_packages_were_fetched(self, tmp_path, tool):
+        project, fetched = self._PROJECTS[tool]
+        for name, text in project.items():
+            _write(tmp_path / name, text)
+        rows = {("gpl", "==1.2.0", DependencyGroup.PROD)}
+        assert _resolve(tmp_path) == (rows, [])
+        for name, text in fetched.items():
+            _write(tmp_path / name, text)
+        assert _resolve(tmp_path) == (rows, [])
 
 
 class TestNestedGitAndExclude:

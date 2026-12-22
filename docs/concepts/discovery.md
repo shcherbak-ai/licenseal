@@ -14,8 +14,14 @@ These directory names are skipped at every depth, in every ecosystem:
 - **VCS / caches**: `.git`, `.tox`, `.nox`, `__pycache__`, `node_modules`
 - **Test, linter, and notebook caches**: `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.hypothesis`, `.pytype`, `.ipynb_checkpoints`
 - **Sample / fixture trees**: `examples`, `fixtures`, `__fixtures__`
-- **Build / dist / vendoring outputs**: `build`, `dist`, `target`, `.eggs`, `site-packages`, `vendor`, `__pypackages__`, `.pdm-build`
+- **Build / dist / vendoring outputs**: `build`, `dist`, `target`, `.eggs`, `site-packages`, `vendor`, `_build`, `.bundle`, `__pypackages__`, `.pdm-build`
 - **JS framework build outputs & legacy package-manager trees**: `.next`, `.nuxt`, `.svelte-kit`, `.yarn`, `bower_components`, `jspm_packages`
+
+A directory whose name is also common for a project's own source is skipped where it is one a package manager installs into:
+
+- `deps` beside a `mix.exs`, a `rebar.config`, or an erlang.mk `Makefile`. An application there that includes the `erlang.mk` of a directory above it is the project's own, and is read.
+- `library`, `cache`, `staging`, `sandbox`, and `python` in `renv`; `lib*` and `src` in `packrat`; `library*` and `checks*` in `revdep`
+- `registry` and `git` in `.cargo`, and Go's module cache (`pkg/mod`)
 
 A virtualenv (any directory holding `pyvenv.cfg`) is skipped whatever its name. A subdirectory with its own `.git` (file or directory) is skipped: cloned dependencies, vendored forks, and submodules are separate projects. A symlinked directory is not entered, nor is a directory junction on Windows.
 
