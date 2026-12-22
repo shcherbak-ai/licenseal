@@ -150,7 +150,7 @@ The ecosystem pages (`docs/ecosystems/<ecosystem>.md`) are the specification for
 - Any path that renders review entries must pass them through `review.writable_entries` first: a blank name, version, or source, or a lone surrogate in one, makes the whole review file unloadable.
 - Two rows or declarations are of one package when their `Dependency.registry_identity` agrees: that rule on the published name, which differs from `Dependency.identity` for a Hex dep that `mix.exs` renames. `identity` is for the names a project uses: lockfile edges, direct-dep name sets, its own packages.
 - The identity is the name as written for Go, Java, npm, and Ruby, case-folded for .NET, PHP, Rust, Hex, and R, and PEP 503 for Python (`-_.` collapsed and lowercased).
-- Review keys are `<ecosystem>:<identity>@<version>`, built from `effective_registry_name`: a Hex dep that `mix.exs` renames is keyed on the hex.pm package, and the JSON report carries that name as `registry_name`. An off-registry dependency is keyed `off-registry <ecosystem>:<canonical-name>@<version> from <origin>` instead, and by the same key without `@<version>`, which an entry for every version from that origin has (`review.info_review_keys`).
+- Review keys are compared part by part (`review.ReviewKey`) and shown as `<ecosystem>:<identity>@<version>`, built from `effective_registry_name`: a Hex dep that `mix.exs` renames is keyed on the hex.pm package, and the JSON report carries that name as `registry_name`. An off-registry dependency is keyed `off-registry <ecosystem>:<canonical-name>@<version> from <origin>` instead, and by the same key without `@<version>`, which an entry for every version from that origin has (`review.info_review_keys`).
 
 ## Architecture: manifest + registry only
 

@@ -40,7 +40,7 @@ from licenseal.review import (
     info_review_keys,
     review_key,
 )
-from tests._helpers import _check_json, _write
+from tests._helpers import _check_json, _shown_keys, _write
 
 _EXACT = (Ecosystem.GO, Ecosystem.JAVA, Ecosystem.NPM, Ecosystem.RUBY)
 _FOLDED = (Ecosystem.DOTNET, Ecosystem.PHP, Ecosystem.RUST, Ecosystem.HEX, Ecosystem.R)
@@ -130,7 +130,8 @@ class TestIdentityRule:
         assert canonical_name(ecosystem.value, "Some_Name") == dep.identity
         # A name with a space at its end is another package's.
         assert canonical_name(ecosystem, "Some_Name ") != dep.identity
-        assert review_key(ecosystem, "Some_Name", "1.0") == f"{ecosystem.value}:{dep.identity}@1.0"
+        key = review_key(ecosystem, "Some_Name", "1.0")
+        assert str(key) == f"{ecosystem.value}:{dep.identity}@1.0"
 
 
 # ------------------------------------- exact case: Go, Java, npm, Ruby
@@ -597,15 +598,16 @@ class TestRegistryNameInReports:
         )
 
     def test_key_is_the_published_name(self):
-        assert info_review_keys(self._info(registry_name="Real_Pkg")) == ("hex:real_pkg@1.0.0",)
-        assert info_review_keys(self._info()) == ("hex:my_alias@1.0.0",)
+        renamed = info_review_keys(self._info(registry_name="Real_Pkg"))
+        assert _shown_keys(renamed) == ["hex:real_pkg@1.0.0"]
+        assert _shown_keys(info_review_keys(self._info())) == ["hex:my_alias@1.0.0"]
 
     def test_off_registry_row_is_keyed_on_its_own_name(self):
         info = self._info(origin="git+https://git.example.org/a.git@abc")
-        assert info_review_keys(info) == (
+        assert _shown_keys(info_review_keys(info)) == [
             "off-registry hex:my_alias@1.0.0 from git+https://git.example.org/a.git@abc",
             "off-registry hex:my_alias from git+https://git.example.org/a.git@abc",
-        )
+        ]
 
     @pytest.mark.parametrize(
         ("registry_name", "expected"),

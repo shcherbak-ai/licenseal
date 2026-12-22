@@ -22,7 +22,7 @@ from click.testing import CliRunner, Result
 from licenseal.cli import main
 from licenseal.models import Ecosystem
 from licenseal.review import load_review_file, review_key, source_review_key
-from tests._helpers import _check_json, _mock_hex, _write
+from tests._helpers import _check_json, _mock_hex, _shown_keys, _write
 
 _PYPI = "https://pypi.org/pypi"
 _FORK = "git+https://git.example.org/team/fork.git"
@@ -46,7 +46,7 @@ def _init(project: Path, *flags: str) -> Result:
 
 def _scaffolded(project: Path) -> list[str]:
     """The keys of the stanzas ``init-review-file`` left to fill in, sorted."""
-    return sorted(load_review_file(project).incomplete)
+    return sorted(_shown_keys(load_review_file(project).incomplete))
 
 
 def _fill_in(project: Path, license_id: str = "MIT") -> None:
@@ -71,7 +71,7 @@ def _flagged_keys(data: dict) -> list[str]:
             )
         else:
             keys.append(review_key(dep["ecosystem"], name, dep["resolved_version"]))
-    return sorted(keys)
+    return sorted(_shown_keys(keys))
 
 
 def _reviewed(data: dict) -> dict[str, bool]:
@@ -284,6 +284,49 @@ class TestOneSourceAtTwoVersions:
         assert data["summary"]["reviewed"] == 2
 
 
+class TestTwoRowsOfOneText:
+    """Rows whose name, version, and source read the same once they are joined."""
+
+    def test_an_entry_applies_to_the_row_it_names(self, tmp_path):
+        # A folder of ``node_modules`` can be named ``edge@3.0.0``.
+        source = "git+https://git.example.org/team/edge.git#0123abcd"
+        dependencies = {"edge": source, "edge@3.0.0": source}
+        _write(
+            tmp_path / "package.json",
+            json.dumps({"name": "app", "license": "MIT", "dependencies": dependencies}),
+        )
+        packages = {
+            "": {"name": "app", "dependencies": dependencies},
+            "node_modules/edge": {"version": "3.0.0", "resolved": source},
+            "node_modules/edge@3.0.0": {"resolved": source},
+        }
+        _write(
+            tmp_path / "package-lock.json",
+            json.dumps({"lockfileVersion": 3, "packages": packages}),
+        )
+        key = "off-registry npm:edge@3.0.0 from git+https://git.example.org/team/edge.git@0123abcd"
+        _, data = _check_json(tmp_path)
+        assert _flagged_keys(data) == [key, key]
+
+        assert _init(tmp_path).exit_code == 0
+        assert _scaffolded(tmp_path) == [key, key]
+        review = tmp_path / "licenseal.review.toml"
+        header, *stanzas = review.read_text(encoding="utf-8").split("[[review]]")
+        for stanza, name in zip(stanzas, ("edge", "edge@3.0.0"), strict=True):
+            assert f'package = "{name}"\n' in stanza
+            review.write_text(f"{header}[[review]]{stanza}", encoding="utf-8", newline="\n")
+            _fill_in(tmp_path)
+            result, data = _check_json(tmp_path)
+            assert result.exit_code == 1
+            assert _reviewed(data) == {"edge": name == "edge", "edge@3.0.0": name != "edge"}
+
+        review.write_text("[[review]]".join([header, *stanzas]), encoding="utf-8", newline="\n")
+        _fill_in(tmp_path)
+        result, data = _check_json(tmp_path)
+        assert result.exit_code == 0
+        assert all(_reviewed(data).values())
+
+
 class TestSameScanAsCheck:
     """One project with all three, and the options the two commands share."""
 
@@ -348,8 +391,8 @@ class TestSameScanAsCheck:
         assert result.exit_code == 0
         assert "Appended 1 review entry to licenseal.review.toml." in result.output
         contents = load_review_file(project)
-        assert sorted(contents.licenses) == self._PROD
-        assert contents.incomplete == [self._DEV]
+        assert sorted(_shown_keys(contents.licenses)) == self._PROD
+        assert _shown_keys(contents.incomplete) == [self._DEV]
 
     @respx.mock
     def test_excluded_directory_is_left_out(self, tmp_path):
@@ -402,7 +445,7 @@ class TestSavedReport:
         _mock_hex("shared", "1.0.0", "GPL-3.0-only")
         result, data = _check_json(tmp_path)
         assert [dep["name"] for dep in data["dependencies"]] == ["shared", "shared"]
-        assert _flagged_keys(data) == (keys or ["hex:real_pkg@", "hex:shared@"])
+        assert _flagged_keys(data) == (keys or ["hex:real_pkg", "hex:shared"])
         report = tmp_path / "report.json"
         report.write_text(json.dumps(data), encoding="utf-8")
 

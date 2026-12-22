@@ -1403,7 +1403,7 @@ def check(
     if contents.incomplete:
         click.echo(
             "Warning: incomplete review entries were not applied: "
-            + ", ".join(_printable(key) for key in contents.incomplete),
+            + ", ".join(_printable(str(key)) for key in contents.incomplete),
             err=True,
         )
 

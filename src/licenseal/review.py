@@ -10,6 +10,9 @@ its origin instead: the entry carries a ``source`` key holding the origin
 string, and applies to one version from there when it names one, else to
 every version. The two kinds of key never match each other's rows.
 
+A key is compared part by part (:class:`ReviewKey`), so that an entry applies
+to the row it names and to no other.
+
 The package of a key is compared the way its ecosystem's registry compares
 names (:meth:`licenseal.models.Ecosystem.identity`): exactly for Go, Java,
 npm, and Ruby, without regard to case for .NET, PHP, Rust, Hex, and R, and
@@ -26,7 +29,7 @@ import tomllib
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import click
 
@@ -78,16 +81,38 @@ class FlaggedEntry:
     origin: str = ""
 
 
+class ReviewKey(NamedTuple):
+    """What a review entry names, and what a row is matched on.
+
+    Its text is for messages only. A package, a version, and a source can hold
+    what joins them there, so two keys can have one text: that of ``edge`` at
+    ``3.0.0`` is also that of a package named ``edge@3.0.0``.
+    """
+
+    ecosystem: str
+    # As the ecosystem's registry compares names (:func:`canonical_name`).
+    name: str
+    # Empty in the key of every version from an origin.
+    version: str
+    # None for a package from a registry.
+    origin: str | None = None
+
+    def __str__(self) -> str:
+        version = f"@{self.version}" if self.version else ""
+        package = f"{self.ecosystem}:{self.name}{version}"
+        return package if self.origin is None else f"off-registry {package} from {self.origin}"
+
+
 @dataclass
 class ReviewFileContents:
     """Parsed and validated `licenseal.review.toml`."""
 
-    licenses: dict[str, str] = field(default_factory=dict)
-    notes: dict[str, str] = field(default_factory=dict)
-    incomplete: list[str] = field(default_factory=list)
+    licenses: dict[ReviewKey, str] = field(default_factory=dict)
+    notes: dict[ReviewKey, str] = field(default_factory=dict)
+    incomplete: list[ReviewKey] = field(default_factory=list)
 
     @property
-    def all_keys(self) -> set[str]:
+    def all_keys(self) -> set[ReviewKey]:
         """Union of resolved review keys (licenses) and incomplete ones."""
         return set(self.licenses) | set(self.incomplete)
 
@@ -102,36 +127,34 @@ def canonical_name(ecosystem: Ecosystem | str, name: str) -> str:
     return Ecosystem(ecosystem).identity(name)
 
 
-def review_key(ecosystem: Ecosystem | str, name: str, version_text: str) -> str:
+def review_key(ecosystem: Ecosystem | str, name: str, version_text: str) -> ReviewKey:
     """Build the canonical review key for a resolved package version."""
-    eco = ecosystem.value if isinstance(ecosystem, Ecosystem) else ecosystem
-    return f"{eco}:{canonical_name(ecosystem, name)}@{version_text.strip()}"
+    return ReviewKey(
+        Ecosystem(ecosystem).value, canonical_name(ecosystem, name), version_text.strip()
+    )
 
 
 def source_review_key(
     ecosystem: Ecosystem | str, name: str, source: str, version_text: str = ""
-) -> str:
+) -> ReviewKey:
     """Build the review key for a dependency that does not come from a registry.
 
     ``source`` is the dependency's origin string. Without ``version_text``
     the key is that of every version from there.
 
-    The key starts with a word no ecosystem is named, so it cannot equal a
-    :func:`review_key` whatever the package, version, and source hold: an
-    entry without ``source`` never matches an off-registry row, and an entry
-    with one never matches a registry row.
+    It never equals a :func:`review_key`, which has no origin: an entry
+    without ``source`` never matches an off-registry row, and an entry with
+    one never matches a registry row.
     """
-    eco = ecosystem.value if isinstance(ecosystem, Ecosystem) else ecosystem
-    version = f"@{version_text.strip()}" if version_text.strip() else ""
     # An origin holds no credentials. A source copied from the manifest can, and
     # the key is printed when no row has it.
     place = strip_url_credentials(source.strip())
-    return f"off-registry {eco}:{canonical_name(ecosystem, name)}{version} from {place}"
+    return review_key(ecosystem, name, version_text)._replace(origin=place)
 
 
 def _review_keys(
     ecosystem: Ecosystem | str, name: str, version_text: str, origin: str
-) -> tuple[str, ...]:
+) -> tuple[ReviewKey, ...]:
     """The keys a review entry can have to apply to one row, the most specific first.
 
     A registry row has one: its resolved version. Without a version it has
@@ -145,7 +168,7 @@ def _review_keys(
     return (every_version,) if own_version == every_version else (own_version, every_version)
 
 
-def info_review_keys(info: LicenseInfo) -> tuple[str, ...]:
+def info_review_keys(info: LicenseInfo) -> tuple[ReviewKey, ...]:
     """The keys a review entry can have to apply to ``info``, the most specific first.
 
     The package of a key is the name the registry publishes it under. For
@@ -159,13 +182,13 @@ def info_review_keys(info: LicenseInfo) -> tuple[str, ...]:
     )
 
 
-def _shown_keys(keys: Iterable[str]) -> str:
+def _shown_keys(keys: Iterable[ReviewKey]) -> str:
     """Review keys for an error message: sorted, comma-separated, and escaped.
 
     A key holds a package, a version, or a source taken from the review file,
     so it is printed the way the reports print such strings.
     """
-    return ", ".join(_printable(key) for key in sorted(keys))
+    return ", ".join(_printable(key) for key in sorted(map(str, keys)))
 
 
 def _is_license(operand: str) -> bool:
@@ -283,10 +306,10 @@ def load_review_file(project_path: Path) -> ReviewFileContents:
     if not isinstance(entries, list):
         raise click.ClickException(f"Invalid {REVIEW_FILE_NAME}: expected [[review]] entries.")
 
-    licenses: dict[str, str] = {}
-    notes: dict[str, str] = {}
-    incomplete: list[str] = []
-    seen: set[str] = set()
+    licenses: dict[ReviewKey, str] = {}
+    notes: dict[ReviewKey, str] = {}
+    incomplete: list[ReviewKey] = []
+    seen: set[ReviewKey] = set()
     for index, entry in enumerate(entries, start=1):
         if not isinstance(entry, dict):
             raise click.ClickException(
@@ -357,7 +380,7 @@ def load_review_file(project_path: Path) -> ReviewFileContents:
 def apply_reviewed_licenses(
     license_infos: list[LicenseInfo],
     contents: ReviewFileContents,
-    flagged_keys: set[str],
+    flagged_keys: set[ReviewKey],
 ) -> None:
     """Apply reviewed license overrides to resolved dependencies in place.
 
@@ -382,8 +405,8 @@ def apply_reviewed_licenses(
         )
 
     entry_keys = contents.all_keys
-    matched: set[str] = set()
-    ineligible: list[str] = []
+    matched: set[ReviewKey] = set()
+    ineligible: list[ReviewKey] = []
     for info in license_infos:
         keys = [key for key in info_review_keys(info) if key in entry_keys]
         matched.update(keys)
@@ -476,7 +499,7 @@ def _one_per_review_key(entries: list[FlaggedEntry]) -> list[FlaggedEntry]:
     row with the key. Two flagged rows can share one: two names that a
     ``mix.exs`` gives the same hex.pm package.
     """
-    unique: dict[str, FlaggedEntry] = {}
+    unique: dict[ReviewKey, FlaggedEntry] = {}
     for entry in entries:
         unique.setdefault(_entry_review_keys(entry)[0], entry)
     return list(unique.values())
@@ -693,7 +716,7 @@ def render_review_template(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _entry_review_keys(entry: FlaggedEntry) -> tuple[str, ...]:
+def _entry_review_keys(entry: FlaggedEntry) -> tuple[ReviewKey, ...]:
     """The keys of the row ``entry`` is for. Its stanza loads under the first."""
     return _review_keys(entry.ecosystem, entry.name, entry.version, entry.origin)
 
@@ -701,7 +724,7 @@ def _entry_review_keys(entry: FlaggedEntry) -> tuple[str, ...]:
 def merge_review_template(
     existing_text: str,
     new_entries: list[FlaggedEntry],
-    existing_keys: set[str],
+    existing_keys: set[ReviewKey],
 ) -> tuple[str, int]:
     """Append flagged entries that no existing one applies to.
 

@@ -9,6 +9,7 @@ import textwrap
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -19,6 +20,7 @@ from licenseal.cli import main
 from licenseal.discovery import discover_all_dependencies
 from licenseal.discovery._read import ReadDiagnostic, collect_read_diagnostics
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
+from licenseal.review import ReviewKey
 from licenseal.transitive import resolve_transitive
 
 # Path values a scan target could write into a manifest to point outside the
@@ -332,3 +334,11 @@ def _java_dep(
         group=group,
         source=source,
     )
+
+
+def _shown_keys(keys: Any) -> Any:
+    """Review keys as messages show them: a dict's keys as text, or a list of texts."""
+    assert all(isinstance(key, ReviewKey) for key in keys)
+    if isinstance(keys, dict):
+        return {str(key): value for key, value in keys.items()}
+    return [str(key) for key in keys]

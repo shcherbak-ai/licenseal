@@ -56,6 +56,7 @@ from tests._helpers import (
     _mock_hex,
     _no_registry,
     _record_path_io,
+    _shown_keys,
     _write,
 )
 
@@ -540,34 +541,41 @@ _ORIGIN = "git+https://example.org/edge.git@0123abc"
 class TestSourceReviewKey:
     def test_key_holds_ecosystem_canonical_name_and_origin(self):
         key = source_review_key(Ecosystem.PYTHON, "My_Pkg", f"  {_ORIGIN} ")
-        assert key == f"off-registry python:my-pkg from {_ORIGIN}"
+        assert str(key) == f"off-registry python:my-pkg from {_ORIGIN}"
         # A gem name keeps its case; a NuGet id does not.
-        assert (
-            source_review_key("ruby", "Edge", _ORIGIN) == f"off-registry ruby:Edge from {_ORIGIN}"
-        )
-        assert (
-            source_review_key("dotnet", "Edge", _ORIGIN)
-            == f"off-registry dotnet:edge from {_ORIGIN}"
-        )
+        ruby, dotnet = (source_review_key(eco, "Edge", _ORIGIN) for eco in ("ruby", "dotnet"))
+        assert str(ruby) == f"off-registry ruby:Edge from {_ORIGIN}"
+        assert str(dotnet) == f"off-registry dotnet:edge from {_ORIGIN}"
 
     def test_info_keys_by_kind_of_row(self):
         # An off-registry row has the key of its version, then the key of
         # every version from its source.
         every_version = f"off-registry ruby:edge from {_ORIGIN}"
-        assert info_review_keys(_info(origin=_ORIGIN)) == (
+        assert _shown_keys(info_review_keys(_info(origin=_ORIGIN))) == [
             f"off-registry ruby:edge@1.0.0 from {_ORIGIN}",
             every_version,
-        )
-        assert info_review_keys(_info(origin=_ORIGIN, version="")) == (every_version,)
-        assert info_review_keys(_info()) == ("ruby:edge@1.0.0",)
+        ]
+        assert _shown_keys(info_review_keys(_info(origin=_ORIGIN, version=""))) == [every_version]
+        assert _shown_keys(info_review_keys(_info())) == ["ruby:edge@1.0.0"]
         assert info_review_keys(_info(version="")) == ()
 
     def test_no_package_or_version_text_makes_a_registry_key_equal_a_source_key(self):
-        # A registry key always starts with ``<ecosystem>:``; a source key
-        # starts with a word no ecosystem is named.
         crafted = review_key("ruby", f"edge from {_ORIGIN.rsplit('@', 1)[0]}", "0123abc")
         assert crafted != source_review_key("ruby", "edge", _ORIGIN)
-        assert not any(source_review_key(e, "x", "y").startswith(f"{e.value}:") for e in Ecosystem)
+        # Not when nothing is left of the source either.
+        assert review_key("ruby", "edge", "1.0") != source_review_key("ruby", "edge", " ", "1.0")
+
+    @pytest.mark.parametrize(
+        ("one", "other"),
+        [
+            (("npm", "edge", _ORIGIN, "3.0.0"), ("npm", "edge@3.0.0", _ORIGIN)),
+            (("npm", "@s/x", _ORIGIN, "1.0.0"), ("npm", "", _ORIGIN, "s/x@1.0.0")),
+            (("npm", "a", f"b from {_ORIGIN}"), ("npm", "a from b", _ORIGIN)),
+        ],
+    )
+    def test_two_rows_with_one_text_have_two_keys(self, one, other):
+        assert str(source_review_key(*one)) == str(source_review_key(*other))
+        assert source_review_key(*one) != source_review_key(*other)
 
 
 def _review_file(tmp_path: Path, body: str) -> Path:
@@ -589,8 +597,8 @@ class TestLoadReviewFileWithSource:
         )
         contents = load_review_file(tmp_path)
         key = f"off-registry ruby:Edge from {_ORIGIN}"
-        assert contents.licenses == {key: "MIT"}
-        assert contents.notes == {key: "read LICENSE at that commit"}
+        assert _shown_keys(contents.licenses) == {key: "MIT"}
+        assert _shown_keys(contents.notes) == {key: "read LICENSE at that commit"}
 
     def test_source_entry_can_also_name_a_version(self, tmp_path):
         _review_file(
@@ -605,7 +613,7 @@ class TestLoadReviewFileWithSource:
             """,
         )
         contents = load_review_file(tmp_path)
-        assert contents.incomplete == [f"off-registry ruby:edge@1.0.0 from {_ORIGIN}"]
+        assert _shown_keys(contents.incomplete) == [f"off-registry ruby:edge@1.0.0 from {_ORIGIN}"]
 
     @pytest.mark.parametrize("source", ['""', '"   "', "7", "[]"])
     def test_source_must_be_a_non_empty_string(self, tmp_path, source):
@@ -667,7 +675,7 @@ class TestLoadReviewFileWithSource:
         # The entry is named as every other message about it names it.
         label = source_review_key("ruby", "edge", _ORIGIN, version)
         shown = "edge@2.0" if version else "edge"
-        assert label == f"off-registry ruby:{shown} from {_ORIGIN}"
+        assert str(label) == f"off-registry ruby:{shown} from {_ORIGIN}"
         assert raised.value.message == (
             f"Invalid {REVIEW_FILE_NAME}: duplicate review entry for {label}."
         )
@@ -689,11 +697,11 @@ class TestLoadReviewFileWithSource:
             + 'version = "2.0"\n',
         )
         contents = load_review_file(tmp_path)
-        assert contents.licenses == {
+        assert _shown_keys(contents.licenses) == {
             f"off-registry ruby:edge from {_ORIGIN}": "MIT",
             f"off-registry ruby:edge@1.0 from {_ORIGIN}": "Apache-2.0",
         }
-        assert contents.incomplete == [f"off-registry ruby:edge@2.0 from {_ORIGIN}"]
+        assert _shown_keys(contents.incomplete) == [f"off-registry ruby:edge@2.0 from {_ORIGIN}"]
 
     def test_same_package_from_two_sources_and_from_the_registry(self, tmp_path):
         _review_file(
@@ -718,7 +726,7 @@ class TestLoadReviewFileWithSource:
             license = "BSD-3-Clause"
             """,
         )
-        assert load_review_file(tmp_path).licenses == {
+        assert _shown_keys(load_review_file(tmp_path).licenses) == {
             f"off-registry ruby:edge from {_ORIGIN}": "MIT",
             "off-registry ruby:edge from git+https://example.org/edge.git@ffff999": "Apache-2.0",
             "ruby:edge@1.0.0": "BSD-3-Clause",
@@ -898,7 +906,7 @@ class TestScaffoldSourceEntries:
         )
         assert appended == 2
         _review_file(tmp_path, merged)
-        assert sorted(load_review_file(tmp_path).incomplete) == sorted(
+        assert sorted(_shown_keys(load_review_file(tmp_path).incomplete)) == sorted(
             [
                 f"off-registry ruby:edge@1.0.0 from {_ORIGIN}",
                 "off-registry ruby:edge@1.0.0 from git+https://example.org/edge.git@ffff999",
@@ -6654,7 +6662,7 @@ class TestCredentialsOfAUrlReachNoOutput:
         origin = git_origin(f"git+{_WITH_PASSWORD}.git", "v1")
         copied = f"git+{_WITH_PASSWORD}.git@v1"
         assert source_review_key("npm", "pkg", copied) == source_review_key("npm", "pkg", origin)
-        assert "s3cret" not in source_review_key("npm", "pkg", copied)
+        assert "s3cret" not in str(source_review_key("npm", "pkg", copied))
 
     def test_an_invalid_reviewed_license_is_named_without_them(self, tmp_path):
         _review_file(

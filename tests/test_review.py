@@ -34,7 +34,9 @@ from licenseal.review import (
     load_review_file,
     merge_review_template,
     render_review_template,
+    review_key,
 )
+from tests._helpers import _shown_keys
 
 # A complete, pre-filled stanza for a package the hostile entry does not own.
 _FORGED_STANZA = (
@@ -171,7 +173,9 @@ class TestReviewModuleEdgeCases:
         existing = (
             '[[review]]\necosystem = "python"\npackage = "old"\nversion = "1.0.0"\nlicense = "MIT"'
         )
-        merged, count = merge_review_template(existing, [entry], {"python:old@1.0.0"})
+        merged, count = merge_review_template(
+            existing, [entry], {review_key("python", "old", "1.0.0")}
+        )
         assert count == 1
         assert merged.startswith(existing + "\n\n")
         assert 'package = "new-pkg"' in merged
@@ -238,7 +242,9 @@ class TestReviewModuleEdgeCases:
             'license = "MIT"\r\n'
         )
         for text in (existing, existing.removesuffix("\r\n")):
-            merged, count = merge_review_template(text, [_entry("new")], {"npm:old@1.0.0"})
+            merged, count = merge_review_template(
+                text, [_entry("new")], {review_key("npm", "old", "1.0.0")}
+            )
             assert count == 1
             assert merged.startswith(existing + "\r\n# detected: UNKNOWN\r\n")
             assert merged.endswith('note = ""\r\n')
@@ -253,7 +259,7 @@ class TestReviewModuleEdgeCases:
         ],
     )
     def test_merge_refuses_a_file_that_nothing_can_be_appended_to(self, existing):
-        keys = {"npm:old@1.0.0"}
+        keys = {review_key("npm", "old", "1.0.0")}
         with pytest.raises(click.ClickException) as raised:
             merge_review_template(existing, [_entry("new")], keys)
         assert raised.value.message.startswith(
@@ -289,7 +295,7 @@ class TestReviewModuleEdgeCases:
             encoding="utf-8",
         )
         contents = load_review_file(tmp_path)
-        assert contents.licenses == {"npm:leaf @1.0.0": "MIT"}
+        assert _shown_keys(contents.licenses) == {"npm:leaf @1.0.0": "MIT"}
         flagged = {key for info in infos for key in info_review_keys(info)}
         apply_reviewed_licenses(infos, contents, flagged)
         assert [info.reviewed for info in infos] == [False, True]
@@ -453,7 +459,9 @@ class TestReviewTemplateTreatsEntriesAsData:
             'note = "verified manually"\n'
         )
         pending = [_entry("new", raw=value), _entry(name=value, version=value)]
-        merged, count = merge_review_template(existing, pending, {"npm:old@1.0.0"})
+        merged, count = merge_review_template(
+            existing, pending, {review_key("npm", "old", "1.0.0")}
+        )
         assert count == 2
         assert merged.startswith(existing)
         parsed = tomllib.loads(merged)["review"]

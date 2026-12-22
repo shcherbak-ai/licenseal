@@ -73,6 +73,7 @@ from tests._helpers import (
     _file_diagnostics,
     _link,
     _record_path_io,
+    _shown_keys,
     _write,
 )
 
@@ -710,11 +711,11 @@ class TestCheckCommand:
             """)
         )
         contents = load_review_file(tmp_path)
-        assert contents.licenses == {
+        assert _shown_keys(contents.licenses) == {
             "python:mystery-lib@1.0.0": "MIT",
             "python:vendor-sdk@2.4.1": "Proprietary",
         }
-        assert contents.notes == {"python:mystery-lib@1.0.0": "confirmed manually"}
+        assert _shown_keys(contents.notes) == {"python:mystery-lib@1.0.0": "confirmed manually"}
         assert contents.incomplete == []
 
     def test_load_review_file_normalizes_python_name_per_pep503(self, tmp_path):
@@ -728,7 +729,7 @@ class TestCheckCommand:
             """)
         )
         contents = load_review_file(tmp_path)
-        assert contents.licenses == {"python:my-mystery-lib@1.0.0": "MIT"}
+        assert _shown_keys(contents.licenses) == {"python:my-mystery-lib@1.0.0": "MIT"}
 
     def test_canonical_name_normalizes_python_per_pep503(self):
         assert canonical_name(Ecosystem.PYTHON, "My_Pkg.Name") == "my-pkg-name"
@@ -849,7 +850,7 @@ class TestCheckCommand:
         contents = load_review_file(tmp_path)
         assert contents.licenses == {}
         assert contents.notes == {}
-        assert contents.incomplete == ["python:requests@1.0.0"]
+        assert _shown_keys(contents.incomplete) == ["python:requests@1.0.0"]
 
     def test_load_review_file_rejects_duplicate_entries(self, tmp_path):
         (tmp_path / "licenseal.review.toml").write_text(
@@ -890,7 +891,7 @@ class TestCheckCommand:
             """)
         )
         contents = load_review_file(tmp_path)
-        assert contents.licenses == {
+        assert _shown_keys(contents.licenses) == {
             "python:shared@1.0.0": "MIT",
             "npm:shared@1.0.0": "Apache-2.0",
         }
@@ -937,8 +938,8 @@ class TestCheckCommand:
         contents = load_review_file(tmp_path)
         assert contents.licenses == {}
         assert contents.notes == {}
-        assert contents.incomplete == ["python:requests@1.0.0"]
-        assert contents.all_keys == {"python:requests@1.0.0"}
+        assert _shown_keys(contents.incomplete) == ["python:requests@1.0.0"]
+        assert contents.all_keys == {review_key("python", "requests", "1.0.0")}
 
     def test_load_review_file_rejects_missing_ecosystem(self, tmp_path):
         (tmp_path / "licenseal.review.toml").write_text(
@@ -962,7 +963,7 @@ class TestCheckCommand:
             license_id="UNKNOWN",
             license_raw="Unknown",
         )
-        contents = ReviewFileContents(licenses={"python:requests@1.0.0": "MIT"})
+        contents = ReviewFileContents(licenses={review_key("python", "requests", "1.0.0"): "MIT"})
         with pytest.raises(
             click.ClickException,
             match=(
@@ -973,7 +974,9 @@ class TestCheckCommand:
             apply_reviewed_licenses([license_info], contents, set())
 
     def test_apply_reviewed_licenses_rejects_note_without_matching_license(self):
-        contents = ReviewFileContents(notes={"python:requests@1.0.0": "confirmed manually"})
+        contents = ReviewFileContents(
+            notes={review_key("python", "requests", "1.0.0"): "confirmed manually"}
+        )
         with pytest.raises(
             click.ClickException,
             match="Review notes require matching reviewed license entries: python:requests@1.0.0",
@@ -982,7 +985,9 @@ class TestCheckCommand:
 
     def test_apply_reviewed_licenses_names_a_note_only_entry_escaped(self):
         # No review file loads into this state, so the message is checked here.
-        contents = ReviewFileContents(notes={"npm:evil\x1b[2J\u202epkg@1.0.0": "confirmed"})
+        contents = ReviewFileContents(
+            notes={review_key("npm", "evil\x1b[2J\u202epkg", "1.0.0"): "confirmed"}
+        )
         with pytest.raises(click.ClickException) as raised:
             apply_reviewed_licenses([], contents, set())
         assert raised.value.message == (
@@ -1001,7 +1006,9 @@ class TestCheckCommand:
             license_raw="MIT",
             resolved_version="1.0.0",
         )
-        contents = ReviewFileContents(licenses={"python:requests@1.0.0": "Apache-2.0"})
+        contents = ReviewFileContents(
+            licenses={review_key("python", "requests", "1.0.0"): "Apache-2.0"}
+        )
         with pytest.raises(
             click.ClickException,
             match=(
@@ -1027,10 +1034,12 @@ class TestCheckCommand:
         )
 
         contents = ReviewFileContents(
-            licenses={"npm:shared@1.0.0": "MIT"},
-            notes={"npm:shared@1.0.0": "confirmed manually"},
+            licenses={review_key("npm", "shared", "1.0.0"): "MIT"},
+            notes={review_key("npm", "shared", "1.0.0"): "confirmed manually"},
         )
-        apply_reviewed_licenses([python_dep, npm_dep], contents, {"npm:shared@1.0.0"})
+        apply_reviewed_licenses(
+            [python_dep, npm_dep], contents, {review_key("npm", "shared", "1.0.0")}
+        )
 
         assert python_dep.license_id == "UNKNOWN"
         assert python_dep.reviewed is False
@@ -1042,7 +1051,7 @@ class TestCheckCommand:
         assert npm_dep.review_note == "confirmed manually"
 
     def test_review_key_normalizes_python_name(self):
-        assert review_key(Ecosystem.PYTHON, "My_Pkg", "1.0.0") == "python:my-pkg@1.0.0"
+        assert str(review_key(Ecosystem.PYTHON, "My_Pkg", "1.0.0")) == "python:my-pkg@1.0.0"
 
     def test_review_template_content_omits_raw_comment_when_not_needed(self):
         entry = FlaggedEntry(
@@ -2697,7 +2706,7 @@ class TestCheckCommand:
         assert result.exit_code == 0
         assert "with 1 review entry" in result.output
         contents = load_review_file(tmp_path)
-        assert contents.incomplete == ["python:pkg-a@1.0.0"]
+        assert _shown_keys(contents.incomplete) == ["python:pkg-a@1.0.0"]
 
     @respx.mock
     def test_check_reports_a_review_file_that_is_not_utf8(self, tmp_path):
@@ -2756,8 +2765,8 @@ class TestCheckCommand:
         assert merged.startswith(original + b"\r\n# detected: UNKNOWN\r\n")
         assert merged.count(b"\n") == merged.count(b"\r\n")
         contents = load_review_file(tmp_path)
-        assert contents.licenses == {"python:pkg-a@1.0.0": "MIT"}
-        assert contents.incomplete == ["python:pkg-b@2.0.0"]
+        assert _shown_keys(contents.licenses) == {"python:pkg-a@1.0.0": "MIT"}
+        assert _shown_keys(contents.incomplete) == ["python:pkg-b@2.0.0"]
 
     def test_init_review_file_merge_leaves_an_inline_array_alone(self, tmp_path):
         review_file = tmp_path / "licenseal.review.toml"
@@ -2809,7 +2818,7 @@ class TestCheckCommand:
         assert result.exit_code == 0
         content = (tmp_path / "licenseal.review.toml").read_text(encoding="utf-8")
         assert "# raw: Custom license All rights reserved.\n" in content
-        assert load_review_file(tmp_path).incomplete == ["npm:custom-lib@1.0.0"]
+        assert _shown_keys(load_review_file(tmp_path).incomplete) == ["npm:custom-lib@1.0.0"]
 
         result = runner.invoke(main, ["check", "--path", str(tmp_path), "--no-require-lockfile"])
         assert "Invalid licenseal.review.toml" not in result.output
@@ -2859,7 +2868,10 @@ class TestCheckCommand:
         assert "with 2 review entries" in result.output
         contents = load_review_file(tmp_path)
         assert contents.licenses == {}
-        assert sorted(contents.incomplete) == ["npm:attacker-lib@1.0.0", "npm:victim-lib@2.0.0"]
+        assert sorted(_shown_keys(contents.incomplete)) == [
+            "npm:attacker-lib@1.0.0",
+            "npm:victim-lib@2.0.0",
+        ]
 
         # The intended workflow: the maintainer fills in the stanza of the
         # dependency they reviewed. That must not clear the copyleft
@@ -2946,7 +2958,7 @@ class TestCheckCommand:
         assert "with 3 review entries" in result.output
         contents = load_review_file(tmp_path)
         assert contents.licenses == {}
-        assert sorted(contents.incomplete) == [
+        assert sorted(_shown_keys(contents.incomplete)) == [
             "npm:a-opener@1.0.0",
             "npm:victim-lib@2.0.0",
             "npm:z-closer@1.0.0",
@@ -3010,16 +3022,16 @@ class TestCheckCommand:
         assert result.exit_code == 0
         assert "Appended 1 review entry" in result.output
         contents = load_review_file(tmp_path)
-        assert contents.licenses == {"npm:old-lib@1.0.0": "MIT"}
-        assert contents.incomplete == ["npm:attacker-lib@1.0.0"]
+        assert _shown_keys(contents.licenses) == {"npm:old-lib@1.0.0": "MIT"}
+        assert _shown_keys(contents.incomplete) == ["npm:attacker-lib@1.0.0"]
 
         # A second merge re-reads what the first one wrote.
         result = runner.invoke(main, args)
         assert result.exit_code == 0
         assert "No new flagged dependencies to add." in result.output
         contents = load_review_file(tmp_path)
-        assert contents.licenses == {"npm:old-lib@1.0.0": "MIT"}
-        assert contents.incomplete == ["npm:attacker-lib@1.0.0"]
+        assert _shown_keys(contents.licenses) == {"npm:old-lib@1.0.0": "MIT"}
+        assert _shown_keys(contents.incomplete) == ["npm:attacker-lib@1.0.0"]
 
     @respx.mock
     def test_markdown_output(self, tmp_path):
@@ -4431,7 +4443,7 @@ class TestLegacyCodePage:
         written = self._run(charset, *command)
         assert written.exit_code == 0
         assert "Wrote licenseal.review.toml with 1 review entry." in written.stdout
-        assert load_review_file(project).incomplete == ["python:пакет→@2.0.0"]
+        assert _shown_keys(load_review_file(project).incomplete) == ["python:пакет→@2.0.0"]
         exists = self._run(charset, *command)
         assert exists.exit_code == 1
         assert "already exists" in exists.stderr

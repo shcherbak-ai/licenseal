@@ -27,7 +27,7 @@ from licenseal.review import (
     toml_can_hold,
     writable_entries,
 )
-from tests._helpers import _check_json, _mock_npm
+from tests._helpers import _check_json, _mock_npm, _shown_keys
 
 _REASON = (
     "a name, version, or source that is blank or holds a lone surrogate, which a review file "
@@ -135,7 +135,7 @@ class TestLiveScan:
         assert "Wrote licenseal.review.toml with 1 review entry." in result.output
         assert _note(2, "npm:bad\\ud800name", "npm:odd-source") in result.output
         # The file is valid TOML and holds the one stanza that could be written.
-        assert load_review_file(tmp_path).incomplete == [_PLAIN_KEY]
+        assert _shown_keys(load_review_file(tmp_path).incomplete) == [_PLAIN_KEY]
         text = (tmp_path / "licenseal.review.toml").read_text(encoding="utf-8")
         assert text.count("[[review]]") == 1
         assert "bad" not in text and "odd-source" not in text
@@ -176,8 +176,8 @@ class TestLiveScan:
         assert "Appended 1 review entry to licenseal.review.toml." in result.output
         assert _note(2, "npm:bad\\ud800name", "npm:odd-source") in result.output
         contents = load_review_file(project)
-        assert contents.licenses == {"npm:kept@1.0.0": "MIT"}
-        assert contents.incomplete == [_PLAIN_KEY]
+        assert _shown_keys(contents.licenses) == {"npm:kept@1.0.0": "MIT"}
+        assert _shown_keys(contents.incomplete) == [_PLAIN_KEY]
         assert (project / "licenseal.review.toml").read_text(encoding="utf-8").startswith(existing)
 
     def test_merge_with_nothing_new_still_names_them(self, tmp_path):
@@ -245,7 +245,7 @@ class TestFromReport:
         assert (
             _note(3, "python:by-source", "python:by-version", "python:na\\ud800me") in result.output
         )
-        assert load_review_file(tmp_path).incomplete == ["python:fine@1.0.0"]
+        assert _shown_keys(load_review_file(tmp_path).incomplete) == ["python:fine@1.0.0"]
 
     def test_blank_rows_are_counted_and_the_file_loads(self, tmp_path):
         report = _report(
@@ -261,7 +261,7 @@ class TestFromReport:
         assert "Wrote licenseal.review.toml with 1 review entry." in result.output
         noted = _note(4, "python:", "python:  ", "python:by-source", "python:by-version")
         assert noted in result.output
-        assert load_review_file(tmp_path).incomplete == ["python:fine@1.0.0"]
+        assert _shown_keys(load_review_file(tmp_path).incomplete) == ["python:fine@1.0.0"]
 
     @pytest.mark.parametrize("merge", [False, True])
     def test_rows_that_name_no_package_are_counted(self, tmp_path, merge):
@@ -284,7 +284,7 @@ class TestFromReport:
         assert result.exit_code == 0
         assert "Wrote licenseal.review.toml with 1 review entry." in result.stdout
         assert note in result.stderr.splitlines()
-        assert load_review_file(tmp_path).incomplete == ["python:fine@1.0.0"]
+        assert _shown_keys(load_review_file(tmp_path).incomplete) == ["python:fine@1.0.0"]
 
         # With nothing to add to the file, and with nothing to write one for.
         if merge:
@@ -310,7 +310,7 @@ class TestFromReport:
         assert result.exit_code == 0
         assert "No new flagged dependencies to add." in result.output
         assert _note(1, "python:na\\ud800me") in result.output
-        assert load_review_file(tmp_path).licenses == {"python:fine@1.0.0": "MIT"}
+        assert _shown_keys(load_review_file(tmp_path).licenses) == {"python:fine@1.0.0": "MIT"}
 
     def test_more_than_five_are_summarised(self, tmp_path):
         report = _report(tmp_path, *(_report_row(f"pkg{i}\\ud800") for i in range(7)))
