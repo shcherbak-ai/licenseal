@@ -980,15 +980,18 @@ _NUSPEC_KEEP_TAGS = frozenset(
 # of fields the resolver doesn't read. The walker and the per-version
 # resolver only need ``version`` / ``version_normalized`` (to match the
 # requested pin), ``license`` (the structured SPDX array we extract),
-# ``source`` (for repository URL), ``homepage`` (for homepage URL), and
-# ``require`` (for the manifest-only transitive walker's per-version
-# dependency edges). Trimming matters here because popular Composer
-# packages ship hundreds of historical versions and the per-version
-# dict is the bulky one. The top-level ``minified`` marker is kept too:
+# ``source`` (for repository URL), ``homepage`` (for homepage URL), and, for
+# the manifest-only transitive walker, ``require`` (the dependency edges) and
+# ``replace`` / ``provide`` (the packages it stands in for). Trimming matters
+# here because popular Composer packages ship hundreds of historical versions
+# and the per-version dict is the bulky one. The top-level ``minified`` marker is kept too:
 # it tells the resolver that each entry lists only what changed from the
 # entry before it, and the trimmed entries are still in that form.
 _PACKAGIST_VERSION_KEEP = frozenset(
-    {"version", "version_normalized", "license", "source", "homepage", "require"}
+    {
+        *("version", "version_normalized", "license", "source", "homepage"),
+        *("require", "replace", "provide"),
+    }
 )
 
 # RubyGems v2 per-version endpoint

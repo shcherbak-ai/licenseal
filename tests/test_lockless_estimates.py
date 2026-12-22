@@ -1097,3 +1097,195 @@ class TestInitReviewFile:
         assert result.exit_code == 0
         review = (tmp_path / "licenseal.review.toml").read_text()
         assert 'package = "odd"' in review and 'version = "1.0.0"' in review
+
+
+class TestComposerPackageInPlaceOfAnother:
+    """A requirement on a name that a required package replaces or provides, without a lockfile."""
+
+    @staticmethod
+    def _rows(
+        project: Path,
+        packages: dict[str, dict | list[dict]],
+        require: dict[str, str],
+        *flags: str,
+        **manifest: object,
+    ) -> tuple[dict[str, tuple[str, str, list[str], str]], list[str]]:
+        """Scan a composer.json: ``{package: (version, group, ancestors, source)}`` and the gaps.
+
+        ``packages`` holds the Packagist entries of each package: one at
+        version 1.0.0, or several. Packagist has no other package.
+        """
+        for name, entries in packages.items():
+            listed = entries if isinstance(entries, list) else [{"version": "1.0.0", **entries}]
+            _json(
+                f"https://repo.packagist.org/p2/{name}.json",
+                {"packages": {name: listed}, "minified": "composer/2.0"},
+            )
+        respx.route().mock(return_value=httpx.Response(404))
+        declared = {"name": "app/app", "license": "MIT", "require": require, **manifest}
+        (project / "composer.json").write_text(json.dumps(declared))
+        _, data = _check_json(project, "--no-require-lockfile", *flags)
+        rows = {
+            row["name"]: (
+                row["resolved_version"],
+                row["group"],
+                row["direct_ancestors"],
+                row["source"],
+            )
+            for row in data["dependencies"]
+        }
+        assert len(rows) == len(data["dependencies"])
+        gaps = [diag["reason"] for diag in data["diagnostics"] if diag["severity"] == "gap"]
+        return rows, gaps
+
+    _DIRECT = ("1.0.0", "prod", [], "composer.json")
+    _PARTS = {"m/framework": {"replace": {"parts/support": "self.version"}}}
+
+    @pytest.mark.parametrize(
+        ("replaced", "required"),
+        [
+            ("self.version", "^1.0"),
+            ("self.version", ">=0.9 <2"),
+            ("*", "^3.1"),
+            ("^1.2", "~1.4 || ^2.0"),
+            ("1.0 || 2.0", "2.0"),
+            ("^2.0", "*"),
+            ("*", "*"),
+        ],
+    )
+    @respx.mock
+    def test_replaced_package_is_not_installed(self, tmp_path: Path, replaced: str, required: str):
+        packages = {
+            "m/framework": {"replace": {"Parts/Support": replaced}},
+            # What only the replaced package requires is not installed either.
+            "parts/support": [
+                {"version": "9.9.9", "require": {"parts/more": "*"}},
+                *({"version": f"{major}.5.0"} for major in (3, 2, 1)),
+            ],
+            "parts/more": {},
+        }
+        require = {"m/framework": "^1.0", "parts/support": required}
+        assert self._rows(tmp_path, packages, require) == ({"m/framework": self._DIRECT}, [])
+
+    @pytest.mark.parametrize(
+        ("replaced", "required"),
+        [("self.version", "^2.0"), ("^1.0", "^2.0"), ("dev-main", "^2.0"), (["^2.0"], "^2.0")],
+    )
+    @respx.mock
+    def test_requirement_the_replacement_does_not_meet(
+        self, tmp_path: Path, replaced: object, required: str
+    ):
+        packages = {
+            "m/framework": {"replace": {"parts/support": replaced}},
+            "parts/support": [{"version": "2.0.0"}],
+        }
+        require = {"m/framework": "^1.0", "parts/support": required}
+        rows, _ = self._rows(tmp_path, packages, require)
+        assert rows == {
+            "m/framework": self._DIRECT,
+            "parts/support": ("2.0.0", "prod", [], "composer.json"),
+        }
+
+    @respx.mock
+    def test_requirement_of_a_package_leads_to_the_replacement(self, tmp_path: Path):
+        packages = {
+            "v/meta": {"require": {"m/framework": "*"}},
+            **self._PARTS,
+            "v/plugin": {"require": {"parts/support": "^1.0"}},
+            "parts/support": {},
+        }
+        require = {"v/meta": "*", "v/plugin": "*"}
+        assert self._rows(tmp_path, packages, require) == (
+            {
+                **dict.fromkeys(require, self._DIRECT),
+                "m/framework": ("1.0.0", "prod", [*require], ""),
+            },
+            [],
+        )
+
+    @respx.mock
+    def test_dev_dependency_takes_no_production_row_away(self, tmp_path: Path):
+        packages = {
+            **self._PARTS,
+            "v/plugin": {"require": {"parts/support": "^1.0"}},
+            "v/tool": {"require": {"parts/support": "*", "parts/more": "*"}},
+            "v/other": {"replace": {"parts/more": "*"}},
+            "parts/support": {},
+            "parts/more": {},
+        }
+        dev = {"m/framework": "*", "v/tool": "*", "v/other": "*"}
+        production, _ = self._rows(tmp_path, packages, {"v/plugin": "*"}, **{"require-dev": dev})
+        assert production == {
+            "v/plugin": self._DIRECT,
+            "parts/support": ("1.0.0", "prod", ["v/plugin"], ""),
+        }
+        rows, _ = self._rows(tmp_path, packages, {"v/plugin": "*"}, "--dev", **{"require-dev": dev})
+        assert rows == {**production, **dict.fromkeys(dev, ("1.0.0", "dev", [], "composer.json"))}
+
+    @respx.mock
+    def test_package_in_place_of_a_direct_dependency_is_one(self, tmp_path: Path):
+        packages = {
+            **self._PARTS,
+            "v/meta": {"require": {"m/framework": "^1.0"}},
+            "parts/support": {},
+        }
+        rows, _ = self._rows(tmp_path, packages, {"v/meta": "*", "parts/support": "*"})
+        assert rows == {"v/meta": self._DIRECT, "m/framework": self._DIRECT}
+
+    @respx.mock
+    def test_replacement_that_only_the_replaced_package_requires(self, tmp_path: Path):
+        # Which of the two Composer installs is not known from here.
+        packages = {
+            "parts/support": {"require": {"m/framework": "*"}},
+            **self._PARTS,
+        }
+        rows, _ = self._rows(tmp_path, packages, {"parts/support": "*"})
+        assert rows == {
+            "parts/support": self._DIRECT,
+            "m/framework": ("1.0.0", "prod", ["parts/support"], ""),
+        }
+
+    @respx.mock
+    def test_packages_that_replace_each_other(self, tmp_path: Path):
+        packages = {
+            "one/a": {"replace": {"two/a": "*", "one/a": "*"}},
+            "two/a": {"replace": {"one/a": "*"}},
+        }
+        rows, _ = self._rows(tmp_path, packages, {"one/a": "*", "two/a": "*"})
+        assert rows == {"two/a": self._DIRECT}
+
+    @pytest.mark.parametrize("required", ["1.0.0", "^1.0", "*"])
+    @respx.mock
+    def test_name_without_a_package_that_is_provided(self, tmp_path: Path, required: str):
+        packages = {
+            "v/client": {"require": {"api/implementation": required}},
+            "v/logger": {"provide": {"api/implementation": "1.0.0 || 2.0.0"}},
+        }
+        require = {"v/client": "*", "v/logger": "*"}
+        assert self._rows(tmp_path, packages, require) == (dict.fromkeys(require, self._DIRECT), [])
+
+    @respx.mock
+    def test_provided_name_that_is_a_package_too(self, tmp_path: Path):
+        # Both can be installed. The project's own requirement on the
+        # provider is met first, and settles what a package requires.
+        packages = {
+            "v/client": {"require": {"api/real": "*"}},
+            "v/logger": {"provide": {"api/real": "*"}},
+            "api/real": {},
+        }
+        require = {"v/client": "*", "v/logger": "*"}
+        rows, _ = self._rows(tmp_path, packages, require)
+        assert rows.keys() == require.keys()
+        rows, _ = self._rows(tmp_path, packages, {**require, "api/real": "*"})
+        assert rows.keys() == {*require, "api/real"}
+
+    @respx.mock
+    def test_requirement_from_another_source_is_not_met(self, tmp_path: Path):
+        fork = {"name": "parts/support", "version": "1.0.0", "dist": {"url": "https://e.org/f.zip"}}
+        rows, _ = self._rows(
+            tmp_path,
+            self._PARTS,
+            {"m/framework": "*", "parts/support": "*"},
+            repositories=[{"type": "package", "package": fork}],
+        )
+        assert rows.keys() == {"m/framework", "parts/support"}

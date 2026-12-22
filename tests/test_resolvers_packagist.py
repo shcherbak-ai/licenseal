@@ -26,6 +26,7 @@ from licenseal.resolvers.packagist import (
     _select_version_entry,
     _versions_from_response,
     fetch_packagist_dependencies,
+    fetch_stand_ins,
     resolve_php_license,
 )
 
@@ -687,7 +688,10 @@ class TestRegistryCacheTrim:
         # if a future resolver patch reads a new field, the test fails so
         # the keep-set gets updated.
         expected = frozenset(
-            {"version", "version_normalized", "license", "source", "homepage", "require"}
+            {
+                *("version", "version_normalized", "license", "source", "homepage"),
+                *("require", "replace", "provide"),
+            }
         )
         assert expected == _PACKAGIST_VERSION_KEEP
 
@@ -702,6 +706,8 @@ class TestRegistryCacheTrim:
                         "source": {"type": "git", "url": "https://x.example/y.git"},
                         "homepage": "https://x.example/y",
                         "require": {"php": "^8.0"},
+                        "replace": {"vendor/part": "self.version"},
+                        "provide": {"vendor/api": "1.0"},
                         # Fields the resolver doesn't read — must be trimmed.
                         "description": "X" * 1000,
                         "authors": [{"name": "Anon"}],
@@ -851,6 +857,21 @@ class TestMinifiedMetadataThroughCache:
         assert info.homepage_url == "https://github.com/Seldaek/monolog"
         assert children == {"psr/log": "^2.0 || ^3.0"}
         assert route.call_count == 1
+
+    @respx.mock
+    def test_older_version_inherits_what_it_provides(self):
+        self._mock_fixture()
+        cache = RegistryCache()
+        with httpx.Client() as client:
+            found = [
+                fetch_stand_ins("Monolog/Monolog", version, client, fetcher=cache.fetch)
+                for version in ("3.5.0", "2.9.0", "99.0.0")
+            ]
+        assert found == [
+            [("psr/log-implementation", "3.0.0", False)],
+            [("psr/log-implementation", "1.0.0 || 2.0.0 || 3.0.0", False)],
+            [],
+        ]
 
     @respx.mock
     def test_range_selecting_an_older_entry_reads_it_complete(self):

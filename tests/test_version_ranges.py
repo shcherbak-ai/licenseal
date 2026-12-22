@@ -12,6 +12,7 @@ import pytest
 from licenseal.models import Ecosystem
 from licenseal.resolvers.version_selection import (
     composer_version,
+    have_common_version,
     is_gradle_dynamic_version,
     is_prerelease,
     parse_nuget_range,
@@ -1060,6 +1061,38 @@ class TestTimeGrowsWithTheLength:
         picked = published if satisfies(ecosystem, published, text) else None
         assert select_version(ecosystem, text, [published]) == picked
         assert is_prerelease(ecosystem, text) is False
+
+
+class TestHaveCommonVersion:
+    @pytest.mark.parametrize(
+        ("one", "other", "expected"),
+        [
+            ("1.2.3", "^1.0", True),
+            ("1.2.3", "^1.3", False),
+            ("^1.0", ">=1.4 <3", True),
+            ("^1.0", "^2.0", False),
+            ("~2.1 || ^3.0", "3.*", True),
+            ("1.0|2.0", "2.0", True),
+            ("*", "^7.4", True),
+            ("", "*", True),
+            ("2.0.0-beta1", "^2.0@beta", True),
+            ("2.0.0-beta1", "^2.0", False),
+            # Neither names a version that the other one shows to be shared.
+            ("<3", "<4", False),
+            # Not a range.
+            ("dev-main", "^1.0", False),
+            ("dev-main", "dev-main", False),
+        ],
+    )
+    def test_composer(self, one, other, expected):
+        assert have_common_version(Ecosystem.PHP, one, other) is expected
+        assert have_common_version(Ecosystem.PHP, other, one) is expected
+
+    def test_long_constraints(self):
+        many = "|".join(f"^{number}.0" for number in range(1, 20_000))
+        assert have_common_version(Ecosystem.PHP, many, "^7.0") is True
+        assert have_common_version(Ecosystem.PHP, many, "<1") is False
+        assert have_common_version(Ecosystem.PHP, "1" * 300_000, "1." * 100_000) is False
 
 
 class TestNugetRange:

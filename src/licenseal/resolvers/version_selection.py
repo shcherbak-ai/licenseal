@@ -1250,6 +1250,31 @@ def satisfies(ecosystem: Ecosystem, version: str, constraint: str) -> bool | Non
     return matcher(parsed)
 
 
+# A version as a constraint writes it, without operators and wildcards, and how
+# many of them are looked at in two constraints.
+_NAMED_VERSION_RE = re.compile(r"\d++(?:\.\d++)*+(?:-[0-9A-Za-z.]++)?+")
+_MOST_NAMED_VERSIONS = 100
+
+
+def have_common_version(ecosystem: Ecosystem, one: str, other: str) -> bool:
+    """Whether a version that one of two constraints names satisfies both.
+
+    Two ranges that overlap have the higher of their lower bounds in common,
+    so that is a question of the versions they are written with. False when
+    one of them is not understood, or when no version written in them shows
+    that they overlap (``<3`` and ``<4``).
+    """
+    grammar = _GRAMMARS[ecosystem]
+    matchers = [grammar.matcher(constraint) for constraint in (one, other) if constraint.strip()]
+    named = itertools.islice(_NAMED_VERSION_RE.finditer(f"{one} {other}"), _MOST_NAMED_VERSIONS)
+    versions = [grammar.version(match.group()) for match in named] or [grammar.version("1.0")]
+    return any(
+        version is not None
+        and all(matcher is not None and matcher(version) for matcher in matchers)
+        for version in versions
+    )
+
+
 def is_prerelease(ecosystem: Ecosystem, version: str) -> bool:
     """Whether ``version`` is a prerelease, as ``ecosystem`` reads versions.
 

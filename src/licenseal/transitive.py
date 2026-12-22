@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import contextvars
 import posixpath
-from collections.abc import Callable, Container, Iterable, Mapping
+from collections.abc import Callable, Collection, Container, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
@@ -178,6 +178,7 @@ from licenseal.resolvers.packagist import (
 )
 from licenseal.resolvers.packagist import (
     fetch_packagist_dependencies,
+    fetch_stand_ins,
 )
 from licenseal.resolvers.pypi import (
     _extract_pinned_version as _extract_python_pinned_version,  # noqa: PLC2701
@@ -203,6 +204,7 @@ from licenseal.resolvers.rubygems import (
 )
 from licenseal.resolvers.version_selection import (
     concrete_maven_version,
+    have_common_version,
     is_prerelease,
     satisfies,
 )
@@ -1986,6 +1988,86 @@ def _fetch_go_edge_graph(
     return edges, unread
 
 
+# A package as a requirement names it, or as a row holds it: identity,
+# constraint, extras, and origin.
+_NodeKey = tuple[str, str, frozenset[str], str]
+
+
+def _met_by_stand_ins(
+    prod_seeds: list[_NodeKey],
+    dev_seeds: list[_NodeKey],
+    node_of_spec: Mapping[_NodeKey, _NodeKey],
+    child_specs: Mapping[_NodeKey, list[_NodeKey]],
+    listed: Collection[_NodeKey],
+    stand_ins: Mapping[_NodeKey, list[tuple[str, str, bool]]],
+) -> tuple[dict[_NodeKey, _NodeKey], set[_NodeKey]]:
+    """The Composer requirements that another package of the graph meets, each with that package.
+
+    The second set is every node that is left: what only a requirement met in
+    this way leads to is not installed either.
+
+    No package is installed for a requirement on a name that an installed
+    package replaces. One that an installed package only provides can be
+    installed all the same when there is a package of that name (its node is
+    among ``listed``). It is not when the project itself requires the
+    provider, which Composer decides on first, and not the name.
+
+    ``stand_ins`` is what each node stands in for (:func:`fetch_stand_ins`).
+    A node counts only while something else than the requirements it meets
+    leads to it: a package that is there for the sake of the one it replaces
+    does not take that one out of the report. What production requires is
+    settled first, among the packages of production, so that the dev
+    dependencies take no row of it away.
+    """
+    providers: dict[str, list[tuple[_NodeKey, str, bool]]] = {}
+    for node, names in stand_ins.items():
+        for name, constraint, replaces in names:
+            if name != node[0]:
+                providers.setdefault(name, []).append((node, constraint, replaces))
+
+    def _reached(
+        seeds: list[_NodeKey], met: Mapping[_NodeKey, _NodeKey]
+    ) -> tuple[dict[_NodeKey, None], set[_NodeKey]]:
+        """The requirements that ``seeds`` lead to, and the nodes of those that are not ``met``."""
+        specs = dict.fromkeys(seeds)
+        nodes: set[_NodeKey] = set()
+        pending = list(specs)
+        while pending:
+            following: list[_NodeKey] = []
+            for spec in pending:
+                node = node_of_spec[spec]
+                if spec not in met and node not in nodes:
+                    nodes.add(node)
+                    for child in child_specs.get(node, ()):
+                        if child not in specs:
+                            specs[child] = None
+                            following.append(child)
+            pending = following
+        return specs, nodes
+
+    met: dict[_NodeKey, _NodeKey] = {}
+    settled: Collection[_NodeKey] = ()
+    for seeds in (prod_seeds, prod_seeds + dev_seeds):
+        required = {node_of_spec[spec] for spec in seeds}
+        for spec in _reached(seeds, met)[0]:
+            name, wanted, _extras, origin = spec
+            if origin or spec in settled:
+                continue
+            for provider, constraint, replaces in providers.get(name, ()):
+                is_certain = (
+                    replaces
+                    or node_of_spec[spec] not in listed
+                    or (provider in required and spec not in seeds)
+                )
+                if is_certain and have_common_version(Ecosystem.PHP, wanted, constraint):
+                    trial = {**met, spec: provider}
+                    if _reached(seeds, trial)[1].issuperset(trial.values()):
+                        met = trial
+                        break
+        settled = _reached(seeds, met)[0]
+    return met, _reached(prod_seeds + dev_seeds, met)[1]
+
+
 def _walk_registry(
     seeds: list[Dependency],
     ecosystem: Ecosystem,
@@ -2053,7 +2135,12 @@ def _walk_registry(
     the ancestors and the PROD group of the version production uses, so a
     walk seeded with dev deps would report more PROD rows than the same walk
     seeded without them.
+
+    A Composer requirement that a package of the graph meets in the place of
+    the package it names (:func:`_met_by_stand_ins`) leads to that package. It
+    is a direct dependency when the requirement is.
     """
+
     # Dedup keys include `extras` because two paths reaching the same
     # (name, version) with different requested extras pull in *different*
     # `requires_dist` subsets — `pkg` vs `pkg[extra]` produces
@@ -2064,25 +2151,23 @@ def _walk_registry(
     # shape and behavior is unchanged.
     # The origin is part of the key too: a dependency declared from a git
     # repository, a URL, or a path is not the registry package of that name.
-    DedupKey = tuple[str, str, frozenset[str], str]  # noqa: N806  (PEP 695-style local type alias)
-
-    def _key(dep: Dependency) -> DedupKey:
+    def _key(dep: Dependency) -> _NodeKey:
         return (dep.registry_identity, dep.version_constraint, dep.extras, dep.origin)
 
-    visited: set[DedupKey] = set()
+    visited: set[_NodeKey] = set()
     out: list[Dependency] = []
     # The graph, for attribution after the walk. A node is a row of ``out``
     # and is keyed like one: by the version the row is emitted with.
     # ``node_of_spec`` maps every spec processed so far to the node it
     # resolved to (an unresolved spec is its own node); ``child_specs`` maps
     # each expanded node to the specs it requires.
-    node_of_spec: dict[DedupKey, DedupKey] = {}
-    child_specs: dict[DedupKey, list[DedupKey]] = {}
+    node_of_spec: dict[_NodeKey, _NodeKey] = {}
+    child_specs: dict[_NodeKey, list[_NodeKey]] = {}
     # Nodes whose dependency list could not be read, with the name and
     # version to report them under.
-    unread: dict[DedupKey, tuple[str, str]] = {}
+    unread: dict[_NodeKey, tuple[str, str]] = {}
     # Nodes at a version that a manifest pins exactly.
-    pinned: set[DedupKey] = set()
+    pinned: set[_NodeKey] = set()
     depth_capped = False
     progress_total = 0
 
@@ -2098,7 +2183,7 @@ def _walk_registry(
     current_level: list[Dependency] = list(seeds)
     while current_level:
         wave: list[Dependency] = []
-        seen_in_wave: set[DedupKey] = set()
+        seen_in_wave: set[_NodeKey] = set()
         for dep in current_level:
             spec_key = _key(dep)
             if spec_key in node_of_spec or spec_key in seen_in_wave:
@@ -2148,12 +2233,36 @@ def _walk_registry(
             err=True,
         )
 
+    if ecosystem == Ecosystem.PHP:
+        met, installed = _met_by_stand_ins(
+            [_key(seed) for seed in seeds if seed.group == DependencyGroup.PROD],
+            [_key(seed) for seed in seeds if seed.group == DependencyGroup.DEV],
+            node_of_spec,
+            child_specs,
+            child_specs.keys() - unread.keys(),
+            {
+                node: fetch_stand_ins(node[0], node[1].removeprefix("=="), client, fetcher=fetcher)
+                for node in child_specs
+            },
+        )
+        node_of_spec.update(met)
+        met_for = {met[_key(seed)]: seed for seed in reversed(seeds) if _key(seed) in met}
+        out = [
+            replace(row, depth=0, source=met_for[node].source, group=met_for[node].group)
+            if row.depth and node in met_for
+            else row
+            for row in out
+            if (node := _key(row)) in installed
+        ]
+
     # Every child spec of an expanded node went through a later wave, and every
     # seed through the first, so each has a node.
     edges = {node: {node_of_spec[spec] for spec in specs} for node, specs in child_specs.items()}
-    seed_roots = {node_of_spec[_key(seed)]: seed.name for seed in seeds}
+    names = {_key(row): row.name for row in out}
+    seed_nodes = [(seed, node_of_spec[_key(seed)]) for seed in seeds]
+    seed_roots = {node: names[node] for _seed, node in seed_nodes}
     prod_roots = {
-        node_of_spec[_key(seed)]: seed.name for seed in seeds if seed.group == DependencyGroup.PROD
+        node: names[node] for seed, node in seed_nodes if seed.group == DependencyGroup.PROD
     }
     ancestors = compute_direct_ancestors(edges, seed_roots)
     prod_reached = compute_direct_ancestors(edges, prod_roots)
@@ -2162,7 +2271,7 @@ def _walk_registry(
     # it. A manifest's reach is its seeds' own nodes plus what they lead to.
     if unread:
         for source in sorted({seed.source for seed in seeds}):
-            roots = {node_of_spec[_key(seed)]: seed.name for seed in seeds if seed.source == source}
+            roots = {node: names[node] for seed, node in seed_nodes if seed.source == source}
             reached = roots.keys() | compute_direct_ancestors(edges, roots).keys()
             _record_unread_dependencies(
                 project_path, source, (unread[node] for node in unread.keys() & reached)

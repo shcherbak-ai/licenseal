@@ -6,6 +6,7 @@
                 "homepage": "https://github.com/Seldaek/monolog",
                 "version": "3.12.1",
                 "version_normalized": "3.12.1.0",
+                "provide": {"psr/log-implementation": "3.0.0"},
                 "license": ["MIT"],
                 "source": {"url": "https://github.com/Seldaek/monolog.git", "type": "git", "reference": "d7059e4c691d05ea1222b5124bed0f961be46e15"},
                 "require": {"php": ">=8.1", "psr/log": "^2.0 || ^3.0"}
@@ -93,6 +94,7 @@
             {
                 "version": "2.11.1",
                 "version_normalized": "2.11.1.0",
+                "provide": {"psr/log-implementation": "1.0.0 || 2.0.0 || 3.0.0"},
                 "source": {"url": "https://github.com/Seldaek/monolog.git", "type": "git", "reference": "bf2403f591c5a431b6e0e1170cbadd3d64499564"},
                 "require": {"php": ">=7.2", "psr/log": "^1.0.1 || ^2.0 || ^3.0"}
             },

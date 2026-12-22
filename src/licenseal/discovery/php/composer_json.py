@@ -10,9 +10,9 @@ the project requires. They are recognized by having no ``/``: an installable
 package is always ``vendor/package``, so a vendor that merely starts with
 ``php-`` / ``ext-`` / ``lib-`` is a real package.
 
-``replace`` and ``provide`` are followed in a composer.lock, whose entries say
-which package stands in for which name. Without one, a requirement on such a
-name is looked up on Packagist like any other.
+``replace`` and ``provide`` are read where a package is resolved, in its
+composer.lock entry or its Packagist response: they say which package stands in
+for which name.
 
 ``repositories`` says where a package comes from when that is not Packagist.
 What composer.json alone lets us determine:

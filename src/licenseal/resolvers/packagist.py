@@ -318,6 +318,31 @@ def resolve_php_license(
     )
 
 
+def _entry_at(data: dict, name: str, version: str) -> dict[str, Any] | None:
+    """The entry of a Packagist response for one resolved version."""
+    return _select_version_entry(_versions_from_response(data, name), "", version)
+
+
+def fetch_stand_ins(
+    name: str, version: str, client: httpx.Client, *, fetcher: Fetcher = fetch_registry_json
+) -> list[tuple[str, str, bool]]:
+    """What a package version stands in for, by its ``replace`` and ``provide`` maps.
+
+    One ``(key, constraint, replaces)`` for each name. ``self.version`` is the
+    version itself. ``replaces`` is False for a name that is only provided.
+    An entry that cannot be read stands in for nothing.
+    """
+    data = fetcher(_packagist_url(name), client)
+    entry = _entry_at(data, name, version) if data is not None else None
+    return [
+        (_key(other), version if constraint == "self.version" else constraint, field == "replace")
+        for field in ("replace", "provide")
+        if entry is not None and isinstance(listed := entry.get(field), dict)
+        for other, constraint in listed.items()
+        if isinstance(constraint, str)
+    ]
+
+
 def fetch_packagist_dependencies(
     name: str,
     version: str,
@@ -348,20 +373,7 @@ def fetch_packagist_dependencies(
     data = fetcher(_packagist_url(name), client)
     if data is None:
         return [], False
-    entries = _versions_from_response(data, name)
-    target = version.lstrip("v")
-    entry: dict[str, Any] | None = None
-    for candidate in entries:
-        # Match the displayed ``version`` first; fall back to the 4-segment
-        # ``version_normalized`` form for entries that only carry it.
-        display_version = candidate.get("version")
-        if isinstance(display_version, str) and display_version.lstrip("v") == target:
-            entry = candidate
-            break
-        cand_version = candidate.get("version_normalized") or ""
-        if isinstance(cand_version, str) and cand_version.lstrip("v") == target:
-            entry = candidate
-            break
+    entry = _entry_at(data, name, version)
     if entry is None:
         return [], False
     require = entry.get("require")
