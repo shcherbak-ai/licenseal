@@ -64,11 +64,10 @@ from licenseal.models import Dependency, DependencyGroup, Ecosystem
 # field inside one, is not the type the lockfile format defines.
 _PACKAGES_ENTRY = 'an entry of "packages"'
 
-# Lockfile lookup key for the per-package license map produced during parse.
-# Lowercased package name + exact resolved version — the Packagist resolver
-# consults this before any HTTP fetch when the dep's constraint pins to one
-# of these versions.
-LockfileLicenseMap = dict[tuple[str, str], str]
+# The license each locked package records, by package key, resolved version, and
+# origin (empty for a registry package). One name at one version can be a
+# registry package in one lockfile and a fork of it in another.
+LockfileLicenseMap = dict[tuple[str, str, str], str]
 
 
 def find_composer_lockfiles(
@@ -347,17 +346,29 @@ def extract_composer_lock_licenses(path: Path, scan_root: Path) -> LockfileLicen
 
     The CLI uses this to pre-populate a lockfile-license cache that the
     Packagist resolver consults before any HTTP fetch. An empty license says
-    that the lockfile holds the package without one.
+    that the lockfile holds the package without one. The project's own path
+    packages are left out: they have no row to resolve a license for.
     """
-    return {(entry.key, entry.version): entry.license for entry in _read_entries(path, scan_root)}
+    return {
+        (entry.key, entry.version, entry.origin): entry.license
+        for entry in _read_entries(path, scan_root)
+        if entry.origin is not None
+    }
 
 
 @with_scan_scope
 def read_composer_lock_licenses(
     project_path: Path, *, exclude_paths: frozenset[Path] = frozenset()
 ) -> LockfileLicenseMap:
-    """The license map of every composer.lock in the project tree, in one."""
+    """The license map of every composer.lock in the project tree, in one.
+
+    Two lockfiles that record different licenses for one package at one
+    version did not take it from one place, whatever they say of it. Neither
+    is believed then: the license is left empty, and Packagist is asked.
+    """
     licenses: LockfileLicenseMap = {}
     for lockfile in find_composer_lockfiles(project_path, exclude_paths=exclude_paths):
-        licenses.update(extract_composer_lock_licenses(lockfile, project_path))
+        for package, recorded in extract_composer_lock_licenses(lockfile, project_path).items():
+            if licenses.setdefault(package, recorded) != recorded:
+                licenses[package] = ""
     return licenses

@@ -262,7 +262,8 @@ def resolve_php_license(
     """Resolve license for a Composer package.
 
     Lockfile-first: if ``lockfile_license_map`` carries a non-empty entry
-    for ``(name_lower, pinned_version)``, return it without any HTTP fetch.
+    for ``dep``'s name, pinned version, and origin, return it without any
+    HTTP fetch.
     Falls through to a single Packagist v2 metadata fetch for everything
     else (deps the lockfile didn't cover, lockfile entries with an empty
     license field, or manifest-only mode without a lockfile).
@@ -271,12 +272,8 @@ def resolve_php_license(
     spec = dep.version_constraint.strip()
     pinned = _extract_pinned_version(spec)
 
-    if (
-        lockfile_license_map is not None
-        and pinned is not None
-        and (_key(name), pinned) in lockfile_license_map
-    ):
-        raw = lockfile_license_map[(_key(name), pinned)]
+    if lockfile_license_map is not None and pinned is not None:
+        raw = lockfile_license_map.get((_key(name), pinned, dep.origin))
         if raw:
             return LicenseInfo(
                 dependency=dep,

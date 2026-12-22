@@ -348,7 +348,7 @@ class TestResolveLockfileFirst:
         with respx.mock(assert_all_called=False) as mock:
             packagist_route = mock.get(_packagist_url("monolog/monolog"))
             dep = _php_dep("monolog/monolog", "==3.5.0")
-            lockfile_map = {("monolog/monolog", "3.5.0"): "MIT"}
+            lockfile_map = {("monolog/monolog", "3.5.0", ""): "MIT"}
             with httpx.Client() as client:
                 info = resolve_php_license(dep, client, lockfile_license_map=lockfile_map)
             assert info.license_id == "MIT"
@@ -368,7 +368,7 @@ class TestResolveLockfileFirst:
                 )
             )
             dep = _php_dep("monolog/monolog", "==3.5.0")
-            lockfile_map = {("monolog/monolog", "3.5.0"): ""}
+            lockfile_map = {("monolog/monolog", "3.5.0", ""): ""}
             with httpx.Client() as client:
                 info = resolve_php_license(dep, client, lockfile_license_map=lockfile_map)
             assert info.license_id == "MIT"

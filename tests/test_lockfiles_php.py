@@ -14,6 +14,7 @@ from licenseal.discovery.php.lockfiles import (
     extract_composer_lock_licenses,
     find_composer_lockfiles,
     parse_composer_lockfile,
+    read_composer_lock_licenses,
 )
 from licenseal.models import DependencyGroup, Ecosystem
 from tests._helpers import _check_json, _gaps, _write
@@ -270,15 +271,15 @@ class TestExtractComposerLockLicenses:
     def test_returns_license_map(self):
         project = _FIXTURES / "simple"
         license_map = extract_composer_lock_licenses(project / "composer.lock", project)
-        assert license_map[("vendor-a/lib-one", "1.2.3")] == "MIT"
+        assert license_map["vendor-a/lib-one", "1.2.3", ""] == "MIT"
         # Multi-license array joined with OR.
-        assert license_map[("vendor-b/lib-two", "2.0.1")] == "MIT OR Apache-2.0"
+        assert license_map["vendor-b/lib-two", "2.0.1", ""] == "MIT OR Apache-2.0"
         # Legacy bare-string license form preserved.
-        assert license_map[("vendor-d/dev-tool", "3.0.0")] == "BSD-3-Clause"
+        assert license_map["vendor-d/dev-tool", "3.0.0", ""] == "BSD-3-Clause"
         # Proprietary placeholder passes through.
-        assert license_map[("vendor-c/proprietary-lib", "1.0.0")] == "proprietary"
+        assert license_map["vendor-c/proprietary-lib", "1.0.0", ""] == "proprietary"
         # Empty license array → empty raw (resolver falls back to Packagist).
-        assert license_map[("vendor-x/transitive-shared", "4.5.6")] == ""
+        assert license_map["vendor-x/transitive-shared", "4.5.6", ""] == ""
 
     def test_missing_file_returns_empty(self, tmp_path):
         assert extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path) == {}
@@ -302,7 +303,7 @@ class TestExtractComposerLockLicenses:
             )
         )
         license_map = extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path)
-        assert license_map == {("vendor/x", "1.0"): "MIT"}
+        assert license_map == {("vendor/x", "1.0", ""): "MIT"}
 
     def test_non_dict_entry_in_list_skipped(self, tmp_path):
         # Defensive: list contains a non-dict (string).
@@ -317,7 +318,7 @@ class TestExtractComposerLockLicenses:
             )
         )
         license_map = extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path)
-        assert license_map == {("vendor/x", "1.0"): "MIT"}
+        assert license_map == {("vendor/x", "1.0", ""): "MIT"}
 
     def test_non_string_name_or_version_skipped(self, tmp_path):
         (tmp_path / "composer.lock").write_text(
@@ -349,7 +350,7 @@ class TestExtractComposerLockLicenses:
             )
         )
         license_map = extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path)
-        assert license_map == {("vendor/x", "1.0"): ""}
+        assert license_map == {("vendor/x", "1.0", ""): ""}
 
     def test_v_prefix_stripped_in_keys(self, tmp_path):
         (tmp_path / "composer.lock").write_text(
@@ -359,7 +360,64 @@ class TestExtractComposerLockLicenses:
         )
         license_map = extract_composer_lock_licenses(tmp_path / "composer.lock", tmp_path)
         # Key stored without the decorative ``v`` prefix.
-        assert license_map == {("vendor/x", "3.5.0"): "MIT"}
+        assert license_map == {("vendor/x", "3.5.0", ""): "MIT"}
+
+
+class TestLicenseMapOfSeveralLockfiles:
+    """The license a lockfile records is that of the package it took, from where it took it."""
+
+    _FORK = "https://git.example.org/fork/lib.git"
+
+    def _project(self, tmp_path: Path, second: dict[str, object], licenses: tuple[str, str]):
+        """``a/`` locks acme/lib from Packagist; ``b/`` locks the same version of it."""
+        for directory, manifest, license_id in zip("ab", ({}, second), licenses, strict=True):
+            _write(
+                tmp_path / directory / "composer.json",
+                json.dumps({"require": {"acme/lib": "^1.0"}, **manifest}),
+            )
+            entry = _entry("acme/lib", license=[license_id] if license_id else [])
+            if manifest:
+                entry["source"] = {"type": "git", "url": self._FORK, "reference": "abc"}
+            _write(tmp_path / directory / "composer.lock", json.dumps({"packages": [entry]}))
+        _write(tmp_path / "composer.json", json.dumps({"license": "MIT"}))
+
+    @respx.mock
+    def test_license_of_a_fork_is_not_that_of_the_registry_package(self, tmp_path):
+        fork = {"repositories": [{"type": "vcs", "url": self._FORK}]}
+        self._project(tmp_path, fork, ("GPL-3.0-only", "MIT"))
+        assert read_composer_lock_licenses(tmp_path) == {
+            ("acme/lib", "1.0.0", ""): "GPL-3.0-only",
+            ("acme/lib", "1.0.0", f"git+{self._FORK}@abc"): "MIT",
+        }
+        result, data = _check_json(tmp_path)
+        assert result.exit_code == 1
+        assert {(d["origin"], d["license"]) for d in data["dependencies"]} == {
+            ("", "GPL-3.0-only"),
+            (f"git+{self._FORK}@abc", "UNKNOWN"),
+        }
+        assert respx.calls.call_count == 0
+
+    @respx.mock
+    @pytest.mark.parametrize("licenses", [("MIT", "GPL-3.0-only"), ("MIT", ""), ("", "MIT")])
+    def test_lockfiles_that_disagree_are_not_believed(self, tmp_path, licenses):
+        self._project(tmp_path, {}, licenses)
+        respx.get("https://repo.packagist.org/p2/acme/lib.json").mock(
+            return_value=httpx.Response(
+                200, json={"packages": {"acme/lib": [{"version": "1.0.0", "license": ["ISC"]}]}}
+            )
+        )
+        _, data = _check_json(tmp_path)
+        assert [d["license"] for d in data["dependencies"]] == ["ISC"]
+
+    def test_lockfiles_that_agree_are(self, tmp_path):
+        self._project(tmp_path, {}, ("MIT", "MIT"))
+        assert read_composer_lock_licenses(tmp_path) == {("acme/lib", "1.0.0", ""): "MIT"}
+
+    def test_own_path_package_is_left_out(self, tmp_path):
+        own = _entry("acme/own", dist={"type": "path", "url": "packages/own"})
+        (tmp_path / "packages" / "own").mkdir(parents=True)
+        _write(tmp_path / "composer.lock", json.dumps({"packages": [own]}))
+        assert read_composer_lock_licenses(tmp_path) == {}
 
 
 class TestParseEdgeCases:

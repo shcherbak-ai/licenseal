@@ -32,9 +32,7 @@ from licenseal.analysis.compatibility import analyze, check_compatibility
 from licenseal.discovery import ProjectLicense, detect_project_license, discover_all_dependencies
 from licenseal.discovery._read import ReadDiagnostic, collect_read_diagnostics
 from licenseal.discovery._walk import shared_walk_cache
-from licenseal.discovery.php.lockfiles import (
-    read_composer_lock_licenses,
-)
+from licenseal.discovery.php.lockfiles import read_composer_lock_licenses
 from licenseal.models import (
     AnalysisReport,
     CompatibilityResult,
