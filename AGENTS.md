@@ -182,7 +182,7 @@ Every license-resolution path must terminate at a structured field in a manifest
 
 A direct dependency must resolve to one version in both modes: the registry walk and the ecosystem's license resolver resolve a declaration through one shared function. Put a lookup that fixes a declared version where both paths call it, never inside the graph walk.
 
-**Group attribution.** Dev dependencies are excluded unless `--dev` is set. Lockfile parsers extract per-package dependency edges, and `_graph.compute_direct_ancestors` runs a reverse BFS from the prod and the dev direct deps to attribute group and direct ancestors: a transitive reachable from a `prod` direct dep is `prod`; otherwise `dev` if reachable from a `dev` direct dep; otherwise dropped as an orphan. With `--no-dev`, dev-only chains never reach the report.
+**Group attribution.** Dev dependencies are excluded unless `--dev` is set. Lockfile parsers extract per-package dependency edges, and `_graph.compute_direct_ancestors` runs a reverse BFS from the prod and the dev direct deps to attribute group and direct ancestors: a transitive reachable from a `prod` direct dep is `prod`; otherwise `dev` if reachable from a `dev` direct dep; otherwise dropped as an orphan (npm, Python, Rust) or `prod`, with all it requires (`_graph.production_nodes`). With `--no-dev`, dev-only chains never reach the report.
 
 - Production takes precedence on every path: a `dev` direct dep that a `prod` direct dep reaches is `prod`.
 - `--dev` only adds rows: each row that `--no-dev` reports is in the `--dev` report as `prod`, with the same version, origin, license, and source (`tests/test_dev_adds_rows.py`). A choice among declarations takes a production one first.

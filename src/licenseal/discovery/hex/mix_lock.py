@@ -24,7 +24,7 @@ the project's own code and gets no row.
 So group attribution mirrors the Bundler model: the Mix-discovered dev-name set
 is the DEV-root for reverse-BFS propagation through the lock's edge graph (a dep
 reachable from any PROD root is PROD; otherwise from a DEV root is DEV;
-otherwise — an orphan — PROD by conservative default).
+otherwise — an orphan — PROD by conservative default, with what it requires).
 
 A name that the map holds twice, as an unfinished merge leaves it, has a row for
 each version and source.
@@ -35,7 +35,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import NamedTuple
 
-from licenseal._graph import compute_direct_ancestors
+from licenseal._graph import compute_direct_ancestors, production_nodes
 from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin
 from licenseal.discovery._read import (
     decode_lockfile_text,
@@ -157,24 +157,6 @@ def _read_tuple(code: Code, value: Range, lock_dir: Path, scan_root: Path) -> _L
     return _Locked("", "", git_origin(location, revision, vcs=scm))
 
 
-def _reachable(edges: dict[str, set[str]], roots: set[str]) -> set[str]:
-    """Return every node reachable from any node in ``roots`` (BFS)."""
-    if not roots:
-        return set()
-    reachable: set[str] = set(roots)
-    front: set[str] = set(roots)
-    while front:
-        new_front: set[str] = set()
-        for node in front:
-            for child in edges.get(node, ()):
-                if child in reachable:
-                    continue
-                reachable.add(child)
-                new_front.add(child)
-        front = new_front
-    return reachable
-
-
 def parse_mix_lock(
     path: Path,
     *,
@@ -228,14 +210,13 @@ def parse_mix_lock(
         return []
 
     name_case = {_key(name): name for name, _reg, _version, _origin in specs}
-    prod_root_names = direct_names - dev_direct_names
-    dev_root_names = dev_direct_names & direct_names
-    prod_reachable = _reachable(edges, prod_root_names)
-    dev_reachable = _reachable(edges, dev_root_names) - prod_reachable
+    production = production_nodes(
+        edges, name_case, direct_names - dev_direct_names, dev_direct_names
+    )
 
     # Every root with a row in the report: without the dev dependencies, none
     # that only they need.
-    reported_roots = direct_names if include_dev else direct_names - dev_reachable
+    reported_roots = direct_names if include_dev else direct_names & production
     roots_for_attribution = {n: name_case[n] for n in reported_roots if n in name_case}
     ancestors = compute_direct_ancestors(edges, roots_for_attribution)
 
@@ -245,17 +226,7 @@ def parse_mix_lock(
             continue
         normalized = _key(orig_name)
         is_direct = normalized in direct_names
-        if normalized in dev_reachable:
-            group = DependencyGroup.DEV
-        elif normalized in prod_reachable:
-            group = DependencyGroup.PROD
-        elif is_direct:  # pragma: no cover - direct deps are always reachable from their own root
-            group = DependencyGroup.DEV if normalized in dev_root_names else DependencyGroup.PROD
-        else:
-            # Orphan transitive (no path from any root) — conservative PROD,
-            # matching the Bundler / Go orphan posture.
-            group = DependencyGroup.PROD
-
+        group = DependencyGroup.PROD if normalized in production else DependencyGroup.DEV
         if group == DependencyGroup.DEV and not include_dev:
             continue
 

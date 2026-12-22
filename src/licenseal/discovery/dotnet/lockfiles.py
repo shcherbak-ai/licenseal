@@ -52,7 +52,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from licenseal._graph import compute_direct_ancestors
+from licenseal._graph import compute_direct_ancestors, production_nodes, reachable
 from licenseal.discovery._read import decode_text, record_parse_failure
 from licenseal.discovery._walk import walk_project_files
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
@@ -329,7 +329,7 @@ def parse_nuget_lockfile(
     * otherwise a DEV root, or reachable from one → DEV, dropped when
       ``include_dev`` is false.
     * reachable from no root → PROD with no ancestors, the conservative
-      default.
+      default, and so is what it requires.
 
     A root is depth 0 with no ancestors. Any other package is depth 1 and
     lists every root in the report that reaches it. Edges are keyed by name,
@@ -355,23 +355,18 @@ def parse_nuget_lockfile(
         lower = _key(entry.name)
         name_case.setdefault(lower, entry.name)
         edges.setdefault(lower, set()).update(entry.edges)
-    prod_anc = compute_direct_ancestors(
-        edges, {n: name_case[n] for n in prod_root_names if n in name_case}
-    )
-    dev_anc = compute_direct_ancestors(
-        edges, {n: name_case[n] for n in dev_root_names if n in name_case}
-    )
-    # What a project requires that no root stands for or reaches, up to the
-    # DEV roots on the way.
-    other_projects = {_key(entry.name) for entry in entries if entry.is_project}.difference(
-        prod_root_names, dev_root_names, prod_anc, dev_anc
-    )
-    beyond_dev = {name: to for name, to in edges.items() if name not in dev_root_names}
-    shipped = compute_direct_ancestors({**beyond_dev, "": other_projects}, {"": ""})
-    # Without the DEV dependencies, a DEV root is in the report only when a
-    # PROD root reaches it.
+    # A project that no root stands for or reaches is one the lockfile names
+    # otherwise than its reference does. A DEV root that it requires is what
+    # the manifests say it is.
+    projects = {_key(entry.name) for entry in entries if entry.is_project}
+    other_projects = projects - reachable(edges, prod_root_names | dev_root_names)
+    for project in other_projects:
+        edges[project] -= dev_root_names
+    production = production_nodes(edges, name_case, prod_root_names, dev_root_names)
+    # Without the DEV dependencies, a DEV root is in the report only when
+    # production needs it.
     reported_roots = prod_root_names | (
-        dev_root_names if include_dev else dev_root_names & prod_anc.keys()
+        dev_root_names if include_dev else dev_root_names & production
     )
     ancestors = compute_direct_ancestors(
         edges, {n: name_case[n] for n in reported_roots if n in name_case}
@@ -383,13 +378,7 @@ def parse_nuget_lockfile(
             continue
         lower = _key(entry.name)
         is_root = lower in prod_root_names or lower in dev_root_names
-        if lower in prod_root_names or lower in prod_anc:
-            group = DependencyGroup.PROD
-        elif is_root or (lower in dev_anc and lower not in shipped):
-            group = DependencyGroup.DEV
-        else:
-            group = DependencyGroup.PROD
-
+        group = DependencyGroup.PROD if lower in production else DependencyGroup.DEV
         if group == DependencyGroup.DEV and not include_dev:
             continue
 

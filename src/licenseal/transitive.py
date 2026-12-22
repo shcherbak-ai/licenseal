@@ -40,7 +40,7 @@ import click
 import httpx
 
 from licenseal._concurrency import map_with_context
-from licenseal._graph import compute_direct_ancestors
+from licenseal._graph import compute_direct_ancestors, production_nodes
 from licenseal.discovery._origin import UNRECORDED, is_own_by_name, is_remote, same_source
 from licenseal.discovery._read import (
     decode_text,
@@ -1089,7 +1089,8 @@ def _resolve_go_transitive(
          :func:`compute_direct_ancestors` from PROD-root and DEV-root direct
          deps. Resulting attribution mirrors the npm/Rust/Python lockfile
          path: reachable from a PROD root → PROD; only from a DEV root →
-         DEV; orphaned → fall back to PROD (conservative). While the
+         DEV; orphaned → fall back to PROD (conservative), with what it
+         requires. While the
          requirements of some PROD module are not known, it may require any
          other: every module is PROD, the tools included.
       4. Apply ``--no-dev`` filter using the reachability result.
@@ -1173,16 +1174,10 @@ def _resolve_go_transitive(
     # and a workspace-local module is not a root.
     prod_roots = {n: name_case[n] for n in prod_root_names if n in name_case}
     dev_roots = {n: name_case[n] for n in dev_root_names if n in name_case}
-    prod_anc = compute_direct_ancestors(edges, prod_roots)
-    dev_anc = compute_direct_ancestors(edges, dev_roots)
 
     # A module no direct reaches (its parent's go.mod was not read) is PROD,
     # like one that production reaches, so that it is not silently dropped.
-    prod = {
-        node
-        for node in name_case
-        if node in prod_roots or node in prod_anc or (node not in dev_roots and node not in dev_anc)
-    }
+    prod = production_nodes(edges, name_case, prod_roots, dev_roots)
     # What an unread production module requires can be any module, a tool too.
     unknown = {_go_key(module) for module, _ in unread} | {d.identity for d in replaced_by_path}
     if not prod.isdisjoint(unknown):

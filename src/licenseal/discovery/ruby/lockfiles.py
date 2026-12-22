@@ -64,7 +64,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from licenseal._graph import compute_direct_ancestors
+from licenseal._graph import compute_direct_ancestors, production_nodes
 from licenseal.discovery._origin import UNRECORDED, git_origin, path_origin, url_origin
 from licenseal.discovery._read import decode_lockfile_text, record_unread_entries
 from licenseal.discovery._walk import walk_project_files_matching
@@ -292,20 +292,17 @@ def parse_gemfile_lock(
     direct_names = direct_names | (lock.listed - own) | own_requirements
     dev_direct_names = dev_direct_names - own_requirements
 
-    # Attribute group via reverse-BFS. PROD roots first (a dep reachable
-    # from any PROD root is PROD); then DEV roots; remainder defaults to PROD.
+    # A gem that a PROD root reaches is PROD, then one that a DEV root reaches
+    # DEV. The remainder is PROD, with what it requires.
     name_case = {_key(name): name for name, _version, _origin in specs}
-
-    prod_root_names = direct_names - dev_direct_names
-    dev_root_names = dev_direct_names & direct_names
-
-    prod_reachable = _reachable(edges, prod_root_names)
-    dev_reachable = _reachable(edges, dev_root_names) - prod_reachable
+    production = production_nodes(
+        edges, name_case, direct_names - dev_direct_names, dev_direct_names
+    )
 
     # Ancestor attribution: BFS from each direct root through edges.
     # Every root with a row in the report: without the dev dependencies, none
     # that only they need.
-    reported_roots = direct_names if include_dev else direct_names - dev_reachable
+    reported_roots = direct_names if include_dev else direct_names & production
     roots_for_attribution = {n: name_case[n] for n in reported_roots if n in name_case}
     ancestors = compute_direct_ancestors(edges, roots_for_attribution)
 
@@ -315,22 +312,7 @@ def parse_gemfile_lock(
             continue
         normalized = _key(orig_name)
         is_direct = normalized in direct_names
-        if normalized in dev_reachable:
-            group = DependencyGroup.DEV
-        elif normalized in prod_reachable:
-            group = DependencyGroup.PROD
-        elif is_direct:  # pragma: no cover - direct deps are always reachable from their own root
-            # Defensive fallback for a hypothetical direct dep that wasn't
-            # placed in either reachable set. By construction every direct
-            # name is in exactly one of prod_root_names or dev_root_names,
-            # and `_reachable` includes the roots themselves, so this
-            # branch is unreachable in practice.
-            group = DependencyGroup.DEV if normalized in dev_root_names else DependencyGroup.PROD
-        else:
-            # Orphan transitive (no path from any root). Default to PROD —
-            # conservative; matches Go's posture for proxy-fetch failures.
-            group = DependencyGroup.PROD
-
+        group = DependencyGroup.PROD if normalized in production else DependencyGroup.DEV
         if group == DependencyGroup.DEV and not include_dev:
             continue
 
@@ -380,21 +362,3 @@ def _parse_dep_line(content: str) -> str:
         return body
     name_part, _, _ = body.partition("(")
     return name_part.strip()
-
-
-def _reachable(edges: dict[str, set[str]], roots: set[str]) -> set[str]:
-    """Return every node reachable from any node in ``roots`` (BFS)."""
-    if not roots:
-        return set()
-    reachable: set[str] = set(roots)
-    front: set[str] = set(roots)
-    while front:
-        new_front: set[str] = set()
-        for node in front:
-            for child in edges.get(node, ()):
-                if child in reachable:
-                    continue
-                reachable.add(child)
-                new_front.add(child)
-        front = new_front
-    return reachable

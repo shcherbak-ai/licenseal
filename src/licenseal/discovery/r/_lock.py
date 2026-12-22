@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from licenseal._graph import compute_direct_ancestors
+from licenseal._graph import compute_direct_ancestors, production_nodes
 from licenseal.discovery._origin import UNRECORDED, hosted_git_origin
 from licenseal.models import Dependency, DependencyGroup, Ecosystem, strip_url_credentials
 
@@ -50,24 +50,6 @@ def source_label_origin(source: str) -> str:
     return strip_url_credentials(source) or UNRECORDED
 
 
-def _reachable(edges: dict[str, set[str]], roots: set[str]) -> set[str]:
-    """Return every node reachable from any node in ``roots`` (BFS)."""
-    if not roots:
-        return set()
-    reachable: set[str] = set(roots)
-    front: set[str] = set(roots)
-    while front:
-        new_front: set[str] = set()
-        for node in front:
-            for child in edges.get(node, ()):
-                if child in reachable:
-                    continue
-                reachable.add(child)
-                new_front.add(child)
-        front = new_front
-    return reachable
-
-
 def build_lock_dependencies(
     specs: Iterable[LockSpec],
     edges: dict[str, set[str]],
@@ -82,8 +64,8 @@ def build_lock_dependencies(
     DESCRIPTION; ``dev_direct_names`` is the subset declared only in
     ``Suggests`` / ``Enhances``. A package reachable from any PROD root is
     PROD; otherwise from a DEV root is DEV; an orphan (no path from any root)
-    is PROD by conservative default. With ``include_dev=False`` the
-    DEV-attributed entries are filtered out.
+    is PROD by conservative default, and so is what it requires. With
+    ``include_dev=False`` the DEV-attributed entries are filtered out.
 
     A package that ``specs`` holds at two versions or from two sources has a
     row for each.
@@ -108,14 +90,13 @@ def build_lock_dependencies(
         direct_names = direct_names | own_requirements
         dev_direct_names = dev_direct_names - own_requirements
 
-    prod_root_names = direct_names - dev_direct_names
-    dev_root_names = dev_direct_names & direct_names
-    prod_reachable = _reachable(edges, prod_root_names)
-    dev_reachable = _reachable(edges, dev_root_names) - prod_reachable
+    production = production_nodes(
+        edges, name_case, direct_names - dev_direct_names, dev_direct_names
+    )
 
     # Every root with a row in the report: without the dev dependencies, none
     # that only they need.
-    reported_roots = direct_names if include_dev else direct_names - dev_reachable
+    reported_roots = direct_names if include_dev else direct_names & production
     roots_for_attribution = {n: name_case[n] for n in reported_roots if n in name_case}
     ancestors = compute_direct_ancestors(edges, roots_for_attribution)
 
@@ -125,17 +106,7 @@ def build_lock_dependencies(
             continue
         normalized = _key(orig_name)
         is_direct = normalized in direct_names
-        if normalized in dev_reachable:
-            group = DependencyGroup.DEV
-        elif normalized in prod_reachable:
-            group = DependencyGroup.PROD
-        elif is_direct:  # pragma: no cover - direct deps are always reachable from their own root
-            group = DependencyGroup.DEV if normalized in dev_root_names else DependencyGroup.PROD
-        else:
-            # Orphan transitive (no path from any root) — conservative PROD,
-            # matching the Hex / Bundler / Go orphan posture.
-            group = DependencyGroup.PROD
-
+        group = DependencyGroup.PROD if normalized in production else DependencyGroup.DEV
         if group == DependencyGroup.DEV and not include_dev:
             continue
 

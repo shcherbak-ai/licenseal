@@ -6,10 +6,38 @@ Lives outside `transitive.py` so the lockfile parsers (imported by
 
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Collection, Hashable, Mapping
 from typing import TypeVar
 
 _Node = TypeVar("_Node", bound=Hashable)
+
+
+def reachable(edges: Mapping[_Node, Collection[_Node]], roots: Collection[_Node]) -> set[_Node]:
+    """Return ``roots`` and every node reachable from one of them."""
+    reached = set(roots)
+    front = set(roots)
+    while front:
+        front = {child for node in front for child in edges.get(node, ())} - reached
+        reached |= front
+    return reached
+
+
+def production_nodes(
+    edges: Mapping[_Node, Collection[_Node]],
+    nodes: Collection[_Node],
+    prod_roots: Collection[_Node],
+    dev_roots: Collection[_Node],
+) -> set[_Node]:
+    """The nodes of a lockfile's graph that production needs; every other one is DEV.
+
+    What a PROD root reaches, a DEV root among it. A node that no root
+    reaches is taken for production's, so that it is not silently dropped:
+    something needs it that no manifest shows. It then needs all it requires
+    for production too.
+    """
+    production = reachable(edges, prod_roots)
+    unattributed = set(nodes) - production - reachable(edges, dev_roots)
+    return production | reachable(edges, unattributed)
 
 
 def compute_direct_ancestors(

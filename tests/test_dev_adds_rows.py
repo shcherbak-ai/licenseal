@@ -28,6 +28,7 @@ _REQUIRES = {
     "shared": (),
     "tool": ("shared", "tool-only"),
     "tool-only": (),
+    "script": ("tool-only",),
 }
 
 _Pins = Iterable[tuple[str, str]]
@@ -365,6 +366,14 @@ def _renv_lock(prod: _Locked, dev: _Locked) -> str:
     return json.dumps({"R": {"Version": "4.4.0"}, "Packages": packages})
 
 
+def _packrat_lock(prod: _Locked, dev: _Locked) -> str:
+    out = "PackratFormat: 1.4\nRVersion: 4.4.0\n"
+    for name, requires in {**prod, **dev}.items():
+        out += f"\nPackage: {name}\nSource: CRAN\nVersion: 1.0.0\n"
+        out += f"Requires: {', '.join(requires)}\n" if requires else ""
+    return out
+
+
 # ---------------------------------------------------------------------- cases
 
 _Manifest = tuple[str, Callable[[_Pins, _Pins], str]]
@@ -459,7 +468,16 @@ _PATHS: dict[str, tuple[_Registry | None, str, _Manifest, _Lockfile, _Manifest]]
         ("renv.lock", _renv_lock),
         ("DESCRIPTION", _description),
     ),
+    "packrat": (
+        None,
+        "{}",
+        ("DESCRIPTION", _description),
+        ("packrat/packrat.lock", _packrat_lock),
+        ("DESCRIPTION", _description),
+    ),
 }
+# A Mix application is an atom, and an R package name holds no hyphen.
+_SEPARATORS = {"mix": "_", "renv": ".", "packrat": "."}
 
 
 def _serve(registry: _Registry | None, written: Callable[[str], str]) -> None:
@@ -481,6 +499,26 @@ def _serve(registry: _Registry | None, written: Callable[[str], str]) -> None:
                 body = {"text": answer} if isinstance(answer, str) else {"json": answer}
                 respx.get(url).mock(return_value=httpx.Response(200, **body))
     respx.route(url__regex=r"https://.*").mock(return_value=httpx.Response(404))
+
+
+def _spelling(path: str) -> Callable[[str], str]:
+    """How the ecosystem of ``path`` writes a package name."""
+    return lambda name: _PATHS[path][1].format(name.replace("-", _SEPARATORS.get(path, "-")))
+
+
+def _closure(written: Callable[[str], str], *names: str) -> _Locked:
+    return {written(name): [written(child) for child in _REQUIRES[name]] for name in names}
+
+
+def _rows_of_both_modes(project: Path) -> dict[str, set[tuple[str, ...]]]:
+    """The rows of a scan without the dev dependencies and of one with them."""
+    fields = ("name", "resolved_version", "origin", "license", "group", "verdict")
+    rows = {}
+    for mode in ("--no-dev", "--dev"):
+        _, data = _check_json(project, mode, "--no-strict", "--no-require-lockfile")
+        rows[mode] = {tuple(row[field] for field in fields) for row in data["dependencies"]}
+        assert len(rows[mode]) == len(data["dependencies"])
+    return rows
 
 
 @respx.mock
@@ -506,41 +544,57 @@ def test_dev_scan_keeps_every_row_of_a_scan_without_it(
     production, at the version the first one locks or at another, and
     ``host`` for development.
     """
-    registry, pattern, root, lockfile, second = _PATHS[path]
-    # A Mix application is an atom, and an R package name holds no hyphen.
-    separator = {"mix": "_", "renv": "."}.get(path, "-")
-
-    def written(name: str) -> str:
-        return pattern.format(name.replace("-", separator))
+    registry, _pattern, root, lockfile, second = _PATHS[path]
+    written = _spelling(path)
 
     def pins(version: str, *names: str) -> list[tuple[str, str]]:
         return [(written(name), version) for name in names]
 
-    def closure(*names: str) -> _Locked:
-        return {written(name): [written(child) for child in _REQUIRES[name]] for name in names}
-
     _write(tmp_path / root[0], root[1](pins("1.0.0", "host"), pins("1.0.0", "tool", "both")))
     if locked:
-        text = lockfile[1](closure("host", "shared"), closure("tool", "tool-only", "both", "below"))
-        _write(tmp_path / lockfile[0], text)
+        prod = _closure(written, "host", "shared")
+        dev = _closure(written, "tool", "tool-only", "both", "below")
+        _write(tmp_path / lockfile[0], lockfile[1](prod, dev))
     _write(tmp_path / "second" / second[0], second[1](pins(wanted, "both"), pins("1.0.0", "host")))
     _serve(registry, written)
 
-    fields = ("name", "resolved_version", "origin", "license", "group", "verdict")
-    rows = {}
-    for mode in ("--no-dev", "--dev"):
-        _, data = _check_json(tmp_path, mode, "--no-strict", "--no-require-lockfile")
-        rows[mode] = {tuple(row[field] for field in fields) for row in data["dependencies"]}
-        assert len(rows[mode]) == len(data["dependencies"])
+    rows = _rows_of_both_modes(tmp_path)
 
     production = {row for row in rows["--dev"] if row[4] == "prod"}
     assert rows["--no-dev"] == production
     names = {row[0] for row in production}
     assert names == {written(name) for name in ("both", "below", "host", "shared")}
     assert {row[1].removeprefix("v") for row in production if row[0] == written("both")} >= {
-        "1.0.0" if path == "renv" else wanted
+        "1.0.0" if registry is None else wanted
     }
     assert {row[0] for row in rows["--dev"] - production} >= {
         written("tool"),
         written("tool-only"),
     }
+
+
+@respx.mock
+@pytest.mark.no_default_deps_dev_mock
+@pytest.mark.parametrize("path", ["go", "nuget", "bundler", "mix", "renv", "packrat"])
+def test_what_a_package_that_no_manifest_declares_requires_is_production(tmp_path: Path, path: str):
+    """The lockfile holds ``script``, which nothing requires as far as the manifests show.
+
+    It is reported as production, so what it requires is production too,
+    although a dev dependency requires it as well.
+    """
+    registry, _pattern, root, lockfile, _second = _PATHS[path]
+    written = _spelling(path)
+    manifest = root[1]([(written("host"), "1.0.0")], [(written("tool"), "1.0.0")])
+    _write(tmp_path / root[0], manifest)
+    prod = _closure(written, "host", "shared", "script")
+    _write(tmp_path / lockfile[0], lockfile[1](prod, _closure(written, "tool", "tool-only")))
+    _serve(registry, written)
+
+    rows = _rows_of_both_modes(tmp_path)
+
+    production = {row for row in rows["--dev"] if row[4] == "prod"}
+    assert rows["--no-dev"] == production
+    assert {row[0] for row in production} == set(
+        map(written, ("host", "shared", "script", "tool-only"))
+    )
+    assert {row[0] for row in rows["--dev"] - production} == {written("tool")}

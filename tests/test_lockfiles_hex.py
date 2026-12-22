@@ -8,7 +8,7 @@ import pytest
 
 from licenseal.discovery._read import collect_read_diagnostics
 from licenseal.discovery.hex._erlang import read_terms
-from licenseal.discovery.hex.mix_lock import _reachable, find_mix_lockfiles, parse_mix_lock
+from licenseal.discovery.hex.mix_lock import find_mix_lockfiles, parse_mix_lock
 from licenseal.discovery.hex.rebar_lock import (
     _parse_lock_entry,
     find_rebar_lockfiles,
@@ -446,11 +446,6 @@ class TestMixLockIsReadAsElixir:
         deps, gaps = self._parse(tmp_path, text)
         assert [(d.name, d.direct_ancestors) for d in deps] == [("a", ()), ("b", ("a",))]
         assert gaps == []
-
-    def test_reachable_revisits_diamond(self):
-        # A diamond (a→b, a→c, b→d, c→d) exercises the already-seen guard.
-        edges = {"a": {"b", "c"}, "b": {"d"}, "c": {"d"}, "d": set()}
-        assert _reachable(edges, {"a"}) == {"a", "b", "c", "d"}
 
 
 class TestFindRebarLockfiles:
