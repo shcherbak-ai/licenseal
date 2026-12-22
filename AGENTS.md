@@ -184,6 +184,7 @@ A direct dependency must resolve to one version in both modes: the registry walk
 **Group attribution.** Dev dependencies are excluded unless `--dev` is set. Lockfile parsers extract per-package dependency edges, and `_graph.compute_direct_ancestors` runs a reverse BFS from the prod and the dev direct deps to attribute group and direct ancestors: a transitive reachable from a `prod` direct dep is `prod`; otherwise `dev` if reachable from a `dev` direct dep; otherwise dropped as an orphan. With `--no-dev`, dev-only chains never reach the report.
 
 - Production takes precedence on every path: a `dev` direct dep that a `prod` direct dep reaches is `prod`.
+- `--dev` only adds rows: each row that `--no-dev` reports is in the `--dev` report as `prod`, with the same version, origin, license, and source (`tests/test_dev_adds_rows.py`). A choice among declarations takes a production one first.
 - `direct_ancestors` holds every direct dep in the report that reaches the row, the dev ones of a `prod` row included.
 - In the registry walks attribution is per resolved version, not per name.
 - `Pipfile.lock` carries no per-package edges, so group is attributed by section (`default` → PROD, `develop` → DEV, a package category by its name) and `direct_ancestors` stays empty.
