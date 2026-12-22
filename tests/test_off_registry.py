@@ -3252,7 +3252,7 @@ class TestPythonAlternateIndex:
 
 
 class TestLockfileCannotClearADeclaredSource:
-    """A dependency every manifest declares off-registry stays off-registry."""
+    """A registry row of a lockfile never stands for a dependency declared off-registry."""
 
     _LOCK = """\
         version = 1
@@ -3269,7 +3269,7 @@ class TestLockfileCannotClearADeclaredSource:
         """
 
     @respx.mock
-    def test_stale_lockfile_entry_takes_the_declared_origin(self, tmp_path):
+    def test_stale_lockfile_entry_is_a_row_beside_the_declared_one(self, tmp_path):
         _write(
             tmp_path / "pyproject.toml",
             """\
@@ -3285,10 +3285,24 @@ class TestLockfileCannotClearADeclaredSource:
         _refuse_everything_else()
         result, data = _check_json(tmp_path)
         assert result.exit_code == 1
-        row = _rows(data)["git-fork"]
-        assert row["origin"] == "git+https://git.example.org/team/git-fork.git@v1.2"
-        assert (row["license"], row["resolved_version"]) == ("UNKNOWN", "1.2.0")
-        assert _requests_mentioning("git-fork") == []
+        # The lockfile states the registry as its source. It says nothing of
+        # the version of the declared repository, and nothing of what that
+        # one requires.
+        assert sorted(
+            (d["origin"], d["license"], d["resolved_version"], d["source"])
+            for d in data["dependencies"]
+        ) == [
+            ("", "MIT", "1.2.0", ""),
+            (
+                "git+https://git.example.org/team/git-fork.git@v1.2",
+                "UNKNOWN",
+                "",
+                "pyproject.toml",
+            ),
+        ]
+        assert _file_diagnostics(data) == [
+            {"path": "pyproject.toml", "reason": _UNRECORDED_SOURCE, "severity": "gap"}
+        ]
 
     @respx.mock
     def test_name_also_declared_as_a_registry_requirement_is_two_rows(self, tmp_path):
@@ -3923,9 +3937,9 @@ class TestRubyGemfileSourceBlocks:
         _refuse_everything_else()
         result, data = _check_json(tmp_path)
         assert result.exit_code == 1
-        row = _rows(data)["path-outside"]
-        assert (row["origin"], row["license"]) == ("../components", "UNKNOWN")
-        assert _requests_mentioning("path-outside") == []
+        assert sorted(
+            (d["origin"], d["license"], d["resolved_version"]) for d in data["dependencies"]
+        ) == [("", "MIT", "1.0.0"), ("../components", "UNKNOWN", "")]
 
 
 class TestRubyHashRocketSources:
@@ -4467,7 +4481,7 @@ class TestNpmLockfilesOffRegistry:
         self, tmp_path, lockfile
     ):
         # The manifest says git; the lockfile lists the same name as a plain
-        # registry tarball. The row stays UNKNOWN, with the declared source.
+        # registry tarball. The declared source stays a row, and UNKNOWN.
         _npm_manifest(tmp_path, {"git-fork": "github:team/git-fork#v1.2.0"})
         tarball = f"{_NPMJS}/git-fork/-/git-fork-1.2.0.tgz"
         if lockfile == "package-lock.json":
@@ -4483,10 +4497,12 @@ class TestNpmLockfilesOffRegistry:
         _refuse_everything_else()
         result, data = _check_json(tmp_path)
         assert result.exit_code == 1
-        row = _rows(data)["git-fork"]
-        assert row["origin"] == "git+https://github.com/team/git-fork@v1.2.0"
-        assert (row["license"], row["resolved_version"]) == ("UNKNOWN", "1.2.0")
-        assert _requests_mentioning("git-fork") == []
+        assert sorted(
+            (d["origin"], d["license"], d["resolved_version"]) for d in data["dependencies"]
+        ) == [
+            ("", "MIT", "1.2.0"),
+            ("git+https://github.com/team/git-fork@v1.2.0", "UNKNOWN", ""),
+        ]
 
 
 # ------------------------------------------------------------------ Rust: Cargo

@@ -257,23 +257,29 @@ class TestStaleLockfile:
         assert respx.calls.call_count == 0
 
     @respx.mock
-    @pytest.mark.parametrize(
-        "requirement",
-        [
-            # Not a version constraint the grammar reads: nothing can be told.
-            "shared @ https://files.example.org/shared.whl",
-            # No constraint at all.
-            "shared",
-        ],
-    )
-    def test_constraint_that_cannot_be_compared_is_covered(self, tmp_path, requirement):
-        self._project(tmp_path, requirement)
+    def test_requirement_without_a_constraint_is_covered(self, tmp_path):
+        self._project(tmp_path, "shared")
         _refuse_everything_else()
 
         rows, missing = _scan(tmp_path)
 
         assert ("old-child", "==1.0.0") in rows
         assert missing == []
+        assert respx.calls.call_count == 0
+
+    @respx.mock
+    def test_requirement_on_a_url_is_not_covered_by_the_registry_release(self, tmp_path):
+        self._project(tmp_path, "shared @ https://files.example.org/shared.whl")
+        _refuse_everything_else()
+
+        rows, missing = _scan(tmp_path)
+
+        assert _shape(rows) == {
+            ("shared", ""): (0, "pyproject.toml", False, ()),
+            ("shared", "==1.0.0"): (1, "", False, ()),
+            ("old-child", "==1.0.0"): (1, "", False, ("shared",)),
+        }
+        assert missing == ["pyproject.toml"]
         assert respx.calls.call_count == 0
 
     @respx.mock

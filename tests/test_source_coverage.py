@@ -6,7 +6,7 @@ for the name covers a manifest's declaration only when the two come from the
 same place:
 
 * a registry row covers a registry declaration it satisfies, never one from a
-  repository;
+  repository, and is a row of its own whatever the manifests declare;
 * a row from a repository covers a declaration from that repository, whatever
   commit, tag, or branch either names, and never a registry declaration of
   the name when a manifest declares that repository;
@@ -654,6 +654,60 @@ class TestEveryLockfileFormat:
         ]
         assert _registry_requests() == []
 
+    @respx.mock
+    def test_registry_row_is_not_replaced_by_the_only_declaration(self, tmp_path, layout):
+        # No manifest beside the lockfile declares the package, as when
+        # another package of the lockfile requires it. The one that does
+        # declare it, elsewhere, takes it from a repository.
+        fmt = _FORMATS[layout]
+        _write(tmp_path / "a" / fmt.lockfile, fmt.registry_lock)
+        _write(tmp_path / "b" / fmt.manifest, fmt.sourced("team", "v9"))
+        _mock_registries()
+        # The review of the repository says nothing of the registry release.
+        _review(tmp_path, fmt, fmt.declared("team", "v9"))
+
+        for mode in ("--no-dev", "--dev"):
+            result, data = _check_json(tmp_path, mode, "--no-require-lockfile")
+            assert result.exit_code == 1
+            assert _rows(data) == [
+                (fmt.name, "", "1.0.0", _GPL, ""),
+                (fmt.name, fmt.declared("team", "v9"), "", "UNKNOWN", f"b/{fmt.manifest}"),
+            ]
+            assert data["summary"]["violations"] == 1
+            assert {d["group"] for d in data["dependencies"]} == {"prod"}
+            assert data["diagnostics"] == [
+                {"path": f"b/{fmt.manifest}", "reason": _UNRECORDED, "severity": "estimate"}
+            ]
+
+    @respx.mock
+    @pytest.mark.parametrize("beside", ["a", "b"])
+    def test_stale_registry_row_is_neither_of_two_repositories(self, tmp_path, layout, beside):
+        # Which of the two manifests the stale lockfile is beside changes
+        # nothing, and neither takes its version.
+        fmt = _FORMATS[layout]
+        _write(tmp_path / "a" / fmt.manifest, fmt.sourced("team", "v9"))
+        _write(tmp_path / "b" / fmt.manifest, fmt.sourced("other", "main"))
+        _write(tmp_path / beside / fmt.lockfile, fmt.registry_lock)
+        _mock_registries()
+
+        result, data = _check_json(tmp_path)
+
+        assert result.exit_code == 1
+        locked = (fmt.name, "", "1.0.0", _GPL, "")
+        if layout == "composer":
+            # The composer.json beside the lockfile takes the package from no
+            # registry, and the lockfile records no source.
+            locked = (fmt.name, UNRECORDED, "1.0.0", "UNKNOWN", "")
+        assert set(_rows(data)) == {
+            locked,
+            (fmt.name, fmt.declared("other", "main"), "", "UNKNOWN", f"b/{fmt.manifest}"),
+            (fmt.name, fmt.declared("team", "v9"), "", "UNKNOWN", f"a/{fmt.manifest}"),
+        }
+        assert _file_diagnostics(data) == [
+            {"path": f"{directory}/{fmt.manifest}", "reason": _UNRECORDED, "severity": "gap"}
+            for directory in ("a", "b")
+        ]
+
 
 # One layout for each manifest format.
 _MANIFESTS = (
@@ -777,7 +831,7 @@ class TestRegistryRowBesideADeclaredRepository:
         }
 
     @respx.mock
-    def test_stale_row_takes_the_source_its_own_group_declares(self, tmp_path):
+    def test_stale_row_is_the_source_of_neither_group(self, tmp_path):
         # The lockfile still has the release that the dev dependency was. The
         # other project ships another repository's package of the name.
         other = "git+https://git.example.org/other/shared.git"
@@ -787,19 +841,39 @@ class TestRegistryRowBesideADeclaredRepository:
         _write(tmp_path / "package.json", json.dumps({"license": "MIT", **manifest}))
         _write(tmp_path / "package-lock.json", json.dumps(lock))
         _write(tmp_path / "sub" / "package.json", json.dumps({"dependencies": {"shared": other}}))
+        _mock_registries()
 
         for mode in ("--no-dev", "--dev"):
             _, data = _check_json(tmp_path, mode, "--no-require-lockfile")
             production = {row for row in self._shared(data) if row[3] == "prod"}
-            assert {(row[1], row[4]) for row in production} == {(other, "sub/package.json")}
-            dev = {(row[1], row[4]) for row in self._shared(data) - production}
-            assert dev == ({(self._GIT, "package.json")} if mode == "--dev" else set())
-        assert _registry_requests() == []
+            assert {(row[0], row[1], row[4]) for row in production} == {
+                ("1.0.0", "", ""),
+                ("", other, "sub/package.json"),
+            }
+            dev = {(row[0], row[1], row[4]) for row in self._shared(data) - production}
+            assert dev == ({("", self._GIT, "package.json")} if mode == "--dev" else set())
+
+    @respx.mock
+    def test_package_locked_for_production_stays_production(self, tmp_path):
+        # A Pipfile.lock lists the package in both of its sections. Another
+        # project of the tree takes the name from a repository.
+        entry = {"shared": {"version": "==1.0.0"}}
+        lock = {"_meta": {"pipfile-spec": 6}, "default": entry, "develop": entry}
+        _write(tmp_path / "a" / "Pipfile.lock", json.dumps(lock))
+        _write(tmp_path / "b" / "pyproject.toml", _POETRY.format(f'{{git = "{self._GIT[4:]}"}}'))
+        _mock_pypi("shared", _GPL)
+
+        for mode in ("--no-dev", "--dev"):
+            _, data = _check_json(tmp_path, mode)
+            assert self._shared(data) == {
+                ("1.0.0", "", _GPL, "prod", ""),
+                ("", self._GIT, "UNKNOWN", "prod", "b/pyproject.toml"),
+            }
 
 
 class TestLockfileAndManifestDisagree:
     @respx.mock
-    def test_registry_row_stands_for_one_declared_repository(self, tmp_path):
+    def test_registry_row_stands_for_no_declared_repository(self, tmp_path):
         # Both manifests take the package from a repository; the lockfile,
         # which is stale, still holds the registry release.
         fmt = _FORMATS["uv"]
@@ -815,16 +889,9 @@ class TestLockfileAndManifestDisagree:
         _, data = _check_json(tmp_path)
 
         assert _rows(data) == [
+            ("shared", "", "1.0.0", _GPL, ""),
             ("shared", fmt.declared("other", "main"), "", "UNKNOWN", "b/pyproject.toml"),
-            ("shared", fmt.declared("team", "v9"), "1.0.0", "UNKNOWN", "a/pyproject.toml"),
-        ]
-        assert _registry_requests() == []
-
-        # The same repository in both manifests is the one row.
-        _write(tmp_path / "b" / fmt.manifest, fmt.respelled)
-        _, data = _check_json(tmp_path)
-        assert _rows(data) == [
-            ("shared", fmt.declared("team", "v9"), "1.0.0", "UNKNOWN", "a/pyproject.toml")
+            ("shared", fmt.declared("team", "v9"), "", "UNKNOWN", "a/pyproject.toml"),
         ]
 
     @respx.mock
@@ -1009,7 +1076,7 @@ class TestSourcesThatAreNotRepositories:
         self, tmp_path
     ):
         # A Cargo.lock gives no location for a crate built from a path: the
-        # row has the path one member declares, here the deeper one. The
+        # row has the path as the member that is its source writes it. The
         # other member names the same directory from another depth.
         crate = (
             '[package]\nname = "{0}"\nversion = "0.1.0"\n\n'
@@ -1035,23 +1102,174 @@ class TestSourcesThatAreNotRepositories:
         _, data = _check_json(tmp_path)
 
         assert _rows(data) == [
-            ("shared", "../../../outside/shared", "0.9.0", "UNKNOWN", "app/Cargo.toml")
+            ("shared", "../../outside/shared", "0.9.0", "UNKNOWN", "app/Cargo.toml")
         ]
         assert data["diagnostics"] == []
         assert _registry_requests() == []
 
     @respx.mock
-    def test_source_label_covers_a_declaration_from_any_source(self, tmp_path):
+    @pytest.mark.parametrize("first", ["a", "c"])
+    def test_path_a_lockfile_does_not_record_is_the_one_its_workspace_declares(
+        self, tmp_path, first
+    ):
+        # Two workspaces, each with its Cargo.lock, take crates of one name
+        # from two places. A third one, without a lockfile, names another.
+        projects = {first: "0.8.0", "b": "0.9.0", "d": ""}
+        for directory, version in projects.items():
+            path = f"../../{directory}-libs/shared"
+            _write(
+                tmp_path / directory / "Cargo.toml", _CARGO_TOML.format(f'{{ path = "{path}" }}')
+            )
+            if version:
+                lock = _CARGO_LOCK.format(version, "").replace('source = ""\n', "")
+                _write(tmp_path / directory / "Cargo.lock", lock)
+        _mock_registries()
+
+        _, data = _check_json(tmp_path)
+
+        assert _rows(data) == sorted(
+            (
+                "shared",
+                f"../../{directory}-libs/shared",
+                version,
+                "UNKNOWN",
+                f"{directory}/Cargo.toml",
+            )
+            for directory, version in projects.items()
+        )
+        assert _file_diagnostics(data) == [
+            {"path": "d/Cargo.toml", "reason": _UNRECORDED, "severity": "gap"}
+        ]
+
+    @respx.mock
+    def test_crate_without_a_source_is_not_one_declared_from_a_repository(self, tmp_path):
+        # A Cargo.lock names the repository of a crate that comes from one.
+        # Built from a path, the crate is another one than the declared.
+        fmt = _FORMATS["cargo"]
+        _write(tmp_path / "Cargo.toml", fmt.sourced("team", "v9"))
+        lock = _CARGO_LOCK.format("0.9.0", "").replace('source = ""\n', "")
+        _write(tmp_path / "Cargo.lock", lock)
+        _write(tmp_path / "sub" / "Cargo.toml", fmt.sourced("other", "main") + "\n[workspace]\n")
+        _mock_registries()
+
+        _, data = _check_json(tmp_path)
+
+        assert _rows(data) == [
+            ("shared", fmt.declared("other", "main"), "", "UNKNOWN", "sub/Cargo.toml"),
+            ("shared", fmt.declared("team", "v9"), "", "UNKNOWN", "Cargo.toml"),
+            ("shared", UNRECORDED, "0.9.0", "UNKNOWN", ""),
+        ]
+        assert _registry_requests() == []
+
+    @respx.mock
+    def test_crate_of_the_project_is_not_one_declared_from_a_repository(self, tmp_path):
+        # One workspace builds the crate from its own directory, which gives
+        # it no row. The other one takes a crate of that name from elsewhere.
+        fmt = _FORMATS["cargo"]
+        _write(tmp_path / "shared-src" / "lib.rs", "")
+        own = _CARGO_TOML.format('{ path = "../shared-src" }')
+        _write(tmp_path / "a" / "Cargo.toml", own)
+        lock = _CARGO_LOCK.format("0.9.0", "").replace('source = ""\n', "")
+        _write(tmp_path / "a" / "Cargo.lock", lock)
+        _write(tmp_path / "b" / "Cargo.toml", fmt.sourced("team", "v9"))
+        _mock_registries()
+
+        _, data = _check_json(tmp_path)
+
+        assert _rows(data) == [
+            ("shared", fmt.declared("team", "v9"), "", "UNKNOWN", "b/Cargo.toml")
+        ]
+        assert data["diagnostics"] == [
+            {"path": "b/Cargo.toml", "reason": _UNRECORDED, "severity": "gap"}
+        ]
+
+    @respx.mock
+    @pytest.mark.parametrize(("one", "two"), [("a", "b"), ("b", "a")])
+    def test_two_paths_in_one_workspace_are_not_told_apart(self, tmp_path, one, two):
+        # The lockfile says of neither crate at which of the two paths it is.
+        _write(tmp_path / "Cargo.toml", '[workspace]\nmembers = ["a", "b"]\n')
+        for member, path in ((one, "../../old/shared"), (two, "../../new/shared")):
+            manifest = _CARGO_TOML.format(f'{{ path = "{path}" }}').replace("app", member)
+            _write(tmp_path / member / "Cargo.toml", manifest)
+        _write(
+            tmp_path / "Cargo.lock",
+            "version = 3\n\n"
+            '[[package]]\nname = "a"\nversion = "0.1.0"\ndependencies = ["shared 0.8.0"]\n\n'
+            '[[package]]\nname = "b"\nversion = "0.1.0"\ndependencies = ["shared 0.9.0"]\n\n'
+            '[[package]]\nname = "shared"\nversion = "0.8.0"\n\n'
+            '[[package]]\nname = "shared"\nversion = "0.9.0"\n',
+        )
+        _mock_registries()
+
+        _, data = _check_json(tmp_path)
+
+        assert _rows(data) == [
+            ("shared", "../../new/shared", "", "UNKNOWN", f"{two}/Cargo.toml"),
+            ("shared", "../../old/shared", "", "UNKNOWN", f"{one}/Cargo.toml"),
+            ("shared", UNRECORDED, "0.8.0", "UNKNOWN", ""),
+            ("shared", UNRECORDED, "0.9.0", "UNKNOWN", ""),
+        ]
+        assert _registry_requests() == []
+
+    @respx.mock
+    @pytest.mark.parametrize("lock_beside", ["a", "b"])
+    def test_source_label_covers_the_only_declared_source(self, tmp_path, lock_beside):
         # The lockfile says only "Bioconductor": nothing shows that the
-        # repository the other manifest names is another source.
-        _write(tmp_path / "a" / "DESCRIPTION", f"{_DESCRIPTION}Remotes: bioc::shared\n")
-        _write(tmp_path / "a" / "renv.lock", _renv_lock(Version="0.9.0", Source="Bioconductor"))
+        # repository the manifest names is another source.
+        lock = _renv_lock(Version="0.9.0", Source="Bioconductor")
+        _write(tmp_path / lock_beside / "renv.lock", lock)
         _write(tmp_path / "b" / "DESCRIPTION", f"{_DESCRIPTION}Remotes: team/shared@v9\n")
         _mock_registries()
 
         _, data = _check_json(tmp_path)
 
-        assert _rows(data) == [("shared", "Bioconductor", "0.9.0", "UNKNOWN", "a/DESCRIPTION")]
+        row = ("shared", "Bioconductor", "0.9.0", "UNKNOWN", "b/DESCRIPTION")
+        assert _rows(data) == [row]
+        assert data["diagnostics"] == []
+
+        # Another spelling of the repository is the same source.
+        other = f"{_DESCRIPTION}Remotes: git::git@github.com:team/shared.git@main\n"
+        _write(tmp_path / "c" / "DESCRIPTION", other)
+        _, data = _check_json(tmp_path)
+        assert _rows(data) == [row]
+        assert _registry_requests() == []
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("remote", "origin"),
+        [
+            ("bioc::shared", "Bioconductor"),
+            ("other/shared@v1", "git+https://github.com/other/shared@v1"),
+        ],
+    )
+    @pytest.mark.parametrize("beside", ["a", "b"])
+    def test_source_label_stands_for_one_source(self, tmp_path, remote, origin, beside):
+        # Two manifests declare two sources, and the one package that the
+        # lockfile holds is at most one of them.
+        repository = "git+https://github.com/team/shared@v9"
+        _write(tmp_path / beside / "DESCRIPTION", f"{_DESCRIPTION}Remotes: {remote}\n")
+        other = "b" if beside == "a" else "a"
+        _write(tmp_path / other / "DESCRIPTION", f"{_DESCRIPTION}Remotes: team/shared@v9\n")
+        _write(tmp_path / "renv.lock", _renv_lock(Version="0.9.0", Source="Bioconductor"))
+        _mock_registries()
+
+        _, data = _check_json(tmp_path)
+
+        labelled = origin == "Bioconductor"
+        expected = {
+            (
+                "shared",
+                "Bioconductor",
+                "0.9.0",
+                "UNKNOWN",
+                f"{beside}/DESCRIPTION" if labelled else "",
+            ),
+            ("shared", repository, "", "UNKNOWN", f"{other}/DESCRIPTION"),
+        }
+        if not labelled:
+            expected.add(("shared", origin, "", "UNKNOWN", f"{beside}/DESCRIPTION"))
+        assert set(_rows(data)) == expected
+        assert {diag["reason"] for diag in data["diagnostics"]} == {_UNRECORDED}
         assert _registry_requests() == []
 
     @respx.mock

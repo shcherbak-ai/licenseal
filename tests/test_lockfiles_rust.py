@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import textwrap
 
-from licenseal.discovery._origin import UNRECORDED
 from licenseal.discovery.rust.lockfiles import (
     find_rust_lockfiles,
     parse_cargo_lock,
@@ -220,7 +219,7 @@ class TestParseCargoLock:
                 ("serde_derive", DependencyGroup.PROD, 1, ()),
             }
             assert rowless == [
-                Dependency("myapp", "==0.1.0", Ecosystem.RUST, origin=UNRECORDED),
+                Dependency("myapp", "==0.1.0", Ecosystem.RUST),
             ]
 
     def test_dev_attribution_via_dev_root(self, tmp_path):

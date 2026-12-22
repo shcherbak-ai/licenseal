@@ -363,13 +363,39 @@ def _same_source(
     )
 
 
+def _may_be_another(row: Dependency, declared: Dependency, declarations: list[Dependency]) -> bool:
+    """Whether a row can as well be what another manifest declares, from another source.
+
+    Asked when the origin of the row or of ``declared`` names no place to
+    compare. One row is one package: it stands for no two sources, and which
+    of them it is must not depend on the order the manifests are read in.
+    """
+
+    def _is_another(d: Dependency) -> bool:
+        one = same_source(
+            d.origin,
+            declared.origin,
+            posixpath.dirname(declared.source),
+            posixpath.dirname(d.source),
+            labels=row.ecosystem is Ecosystem.R,
+        )
+        return d.origin != declared.origin if one is None else not one
+
+    return any(
+        d.origin
+        and _serves(row, d)
+        and _same_source(row, d, declarations) is not False
+        and _is_another(d)
+        for d in declarations
+    )
+
+
 def _covers(row: Dependency, declared: Dependency, declarations: list[Dependency]) -> bool | None:
     """Whether a lockfile's row is the package a declaration of its name asks for.
 
-    ``row`` has the origin its manifests declare, where the lockfile gives
-    none (:func:`_with_declared_origins`). ``declarations`` are all the
-    direct deps that declare the package, ``declared`` among them. None when
-    the two cannot be told apart.
+    ``row`` has the origin its lockfile records: none is the registry.
+    ``declarations`` are all the direct deps that declare the package,
+    ``declared`` among them. None when the two cannot be told apart.
 
     * A row that its lockfile marks as development-only is no production
       declaration's (:func:`_serves`), whatever its version and source: the
@@ -380,7 +406,9 @@ def _covers(row: Dependency, declared: Dependency, declarations: list[Dependency
       declaration can be a registry one.
     * A row with an origin and a declaration with an origin are compared by
       source (:func:`_same_source`): one repository, URL, or path, whatever
-      commit or hash each names.
+      commit or hash each names. Where one of the two names no place, the row
+      is the declaration's only when it can be no other one's
+      (:func:`_may_be_another`).
     * A row with an origin is the declaration's that names its source when
       the package has one. When it has none, the lockfile says where a
       registry declaration's package came from, and the two are compared by
@@ -389,7 +417,11 @@ def _covers(row: Dependency, declared: Dependency, declarations: list[Dependency
     if not _serves(row, declared):
         return False
     if row.origin and declared.origin:
-        return _same_source(row, declared, declarations)
+        same = _same_source(row, declared, declarations)
+        # A source that the manifest could not read takes the lockfile's word.
+        if same is None and declared.origin not in (row.origin, UNRECORDED):
+            return False if _may_be_another(row, declared, declarations) else None
+        return same
     if declared.origin not in ("", UNRECORDED):
         return False
     if row.origin and any(
@@ -430,38 +462,15 @@ def _stamped(row: Dependency, declared: Dependency | None) -> Dependency:
 def _with_declared_origins(
     rows: Iterable[Dependency], declarations: _Declarations
 ) -> list[Dependency]:
-    """Give a lockfile's row for a direct dep the origin its manifests declare.
+    """Give a ``gradle.lockfile`` row the origin that the build files declare for its module.
 
-    ``rows`` are those of every lockfile of one format or tool. A dependency
-    that every manifest declares from a git repository, a URL, or a path is
-    not a registry package, whatever a lockfile records under its name. A
-    lockfile that is stale, or that does not say where a package came from,
-    must not turn the UNKNOWN row the manifest calls for into a registry
-    lookup: a direct row without an origin takes the declared one, the first
-    when manifests declare several sources, and stands for no other source.
-
-    Such a row is the registry package after all, beside the declared one:
-
-    * when a manifest also requires the package from the registry, or names a
-      source that could not be read: that says nothing against the lockfile;
-    * when a lockfile has a row with an origin for the package. It then tells
-      the two apart: another package requires the registry's;
-    * when the row is production's and only dev dependencies declare the
-      source, or the other way round.
-
-    What decides for a production row is never a row that a scan without the
-    dev dependencies leaves out (:func:`_serves`).
+    Gradle locks published modules only. A module that every declaration of
+    the row's group takes from a file is taken for that file all the same.
+    The rows of every other lockfile keep the source the lockfile records.
     """
-    rows = list(rows)
-    located: dict[tuple[Ecosystem, str], list[Dependency]] = {}
-    for row in rows:
-        if row.origin:
-            located.setdefault((row.ecosystem, row.registry_identity), []).append(row)
 
     def _origin(row: Dependency) -> str:
         key = (row.ecosystem, row.registry_identity)
-        if row.depth or row.origin or any(_serves(other, row) for other in located.get(key, ())):
-            return row.origin
         declared = [d for d in declarations.get(key, ()) if _serves(row, d)]
         if any(d.origin in ("", UNRECORDED) for d in declared):
             return ""
@@ -516,9 +525,8 @@ def _uncovered_by(
     resolved through the registry; an uncovered declaration with an origin
     is reported as it is declared.
 
-    ``also_named`` holds the identity keys of the packages a lockfile lists
-    without a row, such as the project's own path packages. Those are
-    covered by name: there is no version to compare.
+    ``also_named`` holds the identity keys of the packages whose registry
+    declarations are covered by name, whatever version they ask for.
     """
     direct_deps = list(direct_deps)
     declarations = _declarations(direct_deps)
@@ -528,12 +536,10 @@ def _uncovered_by(
     uncovered: list[Dependency] = []
     for dep in direct_deps:
         key = (dep.ecosystem, dep.registry_identity)
-        rows = held.get(key)
-        if rows is None:
-            covered = dep.identity in also_named
-        else:
-            covered = any(_covers(row, dep, declarations[key]) is not False for row in rows)
-        if not covered:
+        by_name = not dep.origin and dep.identity in also_named
+        if not by_name and all(
+            _covers(row, dep, declarations[key]) is False for row in held.get(key, ())
+        ):
             uncovered.append(dep)
     return uncovered
 
@@ -613,8 +619,7 @@ def resolve_transitive(
 
     def _settle(rows: list[Dependency]) -> list[Dependency]:
         """Settle the rows of an ecosystem's lockfiles against the declarations."""
-        located = _with_declared_origins(rows, declarations)
-        return [_with_declared_source(d, declarations) for d in located]
+        return [_with_declared_source(d, declarations) for d in rows]
 
     def _scopes(
         ecosystem: Ecosystem, seeds: list[Dependency]
@@ -671,9 +676,10 @@ def resolve_transitive(
     # its own lockfile has fallen behind. The lockfile gives the precise
     # resolved graph for what's in it; the registry walk fills in what's not.
     #
-    # ``lockfile_names`` holds the names that are covered whatever version
-    # their declaration asks for: the lockfile says that the package does not
-    # come from the registry, and nothing says where it does come from.
+    # ``lockfile_names`` holds the names whose registry declarations are
+    # covered whatever version they ask for: the lockfile says that the
+    # package does not come from the registry, and nothing says where it does
+    # come from.
     #
     # ``rowless`` tells the uncovered deps that no lockfile of their tool
     # ever holds a row for and whose requirements a lockfile records all the
@@ -747,21 +753,11 @@ def resolve_transitive(
     cargo = cargo_sources(project_path, exclude_paths=exclude_paths)
     rust_locks = find_rust_lockfiles(project_path, exclude_paths=exclude_paths)
     if rust_locks:
-        # The origin of a crate that a Cargo.lock gives no ``source``: such a
-        # crate is built from a path the lockfile does not record. One that a
-        # manifest declares by version only is located by no manifest of the
-        # scan either, so its source is unrecorded. The project's own crates
-        # have no row, and a crate that a manifest declares from, or
-        # redirects to, git or a path keeps that origin.
-        sourceless: dict[str, str | None] = {
-            **dict.fromkeys(
-                (d.identity for d in direct_deps if d.ecosystem == Ecosystem.RUST), UNRECORDED
-            ),
-            **cargo.origins,
-        }
+        rust_direct = [d for d in direct_deps if d.ecosystem == Ecosystem.RUST]
         locked = []
         rowless: list[Dependency] = []
         for rust_lock in rust_locks:
+            root = PurePosixPath(rust_lock.relative_to(project_path).parent.as_posix())
             # A path dependency that the scan reads has no row, but
             # the lockfile records the registry crates it pulls in. It is a
             # root of the lockfile graph all the same; without it those
@@ -773,7 +769,7 @@ def resolve_transitive(
                 dev_root_names=names_by_group(Ecosystem.RUST, DependencyGroup.DEV)
                 | cargo.dev_roots,
                 include_dev=include_dev,
-                origins=sourceless,
+                origins=cargo.sourceless(root, rust_direct),
                 scanned=cargo.crates,
             )
             locked.extend(lock_deps)
@@ -781,8 +777,7 @@ def resolve_transitive(
             # or not something requires it. It stands for a declaration of
             # that workspace only: another one that asks for the name by
             # version gets the published crate.
-            root = PurePosixPath(rust_lock.relative_to(project_path).parent.as_posix())
-            asked = [d for d in direct_deps if cargo.declares(root, d)]
+            asked = [d for d in rust_direct if cargo.declares(root, d)]
             rowless.extend(
                 row
                 for row in lock_rowless
@@ -796,8 +791,7 @@ def resolve_transitive(
         # One without a row covers a declaration that its version satisfies:
         # a crate can require another version of itself.
         unlocated = {row.identity for row in locked if row.origin == UNRECORDED}
-        compared = [row for row in locked if row.origin != UNRECORDED]
-        out.extend(_walk_uncovered(Ecosystem.RUST, [*compared, *rowless], unlocated))
+        out.extend(_walk_uncovered(Ecosystem.RUST, [*locked, *rowless], unlocated))
         handled.add(Ecosystem.RUST)
 
     # Java transitive resolution: lockfile-first (Gradle), else deps.dev
@@ -1399,10 +1393,7 @@ def _resolve_dotnet_transitive(
             ancestors = (project_names.get(_dotnet_key(a), a) for a in dep.direct_ancestors)
             dep = replace(dep, direct_ancestors=tuple(sorted(ancestors)))
             listed.append(_as_locked(dep))
-    out = [
-        _with_declared_source(row, declarations)
-        for row in _with_declared_origins(listed, declarations)
-    ]
+    out = [_with_declared_source(row, declarations) for row in listed]
 
     # ---- Paket lockfile path ----
     # Every entry is a row, at its pinned version and in its own group. The
@@ -1421,7 +1412,7 @@ def _resolve_dotnet_transitive(
     # production's: it names the source of a development group's pin as well.
     out.extend(
         _stamped(row, _declaration_for(replace(row, group=DependencyGroup.PROD), declarations))
-        for row in _with_declared_origins(listed, declarations)
+        for row in listed
     )
 
     # ---- nuspec walk for the directs no lockfile covers ----

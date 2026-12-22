@@ -28,7 +28,14 @@ from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple, cast
 
-from licenseal.discovery._origin import UNRECORDED, git_origin, is_own_by_name, path_origin
+from licenseal.discovery._origin import (
+    UNRECORDED,
+    git_origin,
+    is_own_by_name,
+    is_remote,
+    path_origin,
+    same_source,
+)
 from licenseal.discovery._read import (
     load_toml,
     record_unexpected_type,
@@ -417,6 +424,40 @@ class CargoSources(NamedTuple):
         return dep.ecosystem == Ecosystem.RUST and root in self.declared_in.get(
             _declaration_key(dep), []
         )
+
+    def sourceless(self, root: PurePosixPath, deps: list[Dependency]) -> dict[str, str | None]:
+        """What the crates are that the Cargo.lock in ``root`` can give no ``source``.
+
+        Such a crate is built from a path that the lockfile does not record.
+        It is at the path where a manifest of its own workspace, among those
+        of ``deps``, declares it or a redirect puts it. When none does, or two
+        name different places, its source is unrecorded, and so is that of a
+        crate declared by version only or from a repository. ``None`` stands
+        for the project's own code, which has no row.
+        """
+        own = self.crates | self.prod_roots | self.dev_roots
+        found: dict[str, str | None] = dict.fromkeys((dep.identity for dep in deps), UNRECORDED)
+        for name, origin in self.origins.items():
+            found[name] = None if origin is None or name in own else UNRECORDED
+        for name, origin in self.redirects.get(root, {}).items():
+            if origin and not is_remote(origin):
+                found[name] = origin
+        declared: dict[str, list[Dependency]] = {}
+        for dep in deps:
+            if dep.origin and not is_remote(dep.origin) and self.declares(root, dep):
+                declared.setdefault(dep.identity, []).append(dep)
+        for name, (first, *others) in declared.items():
+            in_one_place = all(
+                same_source(
+                    first.origin,
+                    other.origin,
+                    posixpath.dirname(other.source),
+                    posixpath.dirname(first.source),
+                )
+                for other in others
+            )
+            found[name] = first.origin if in_one_place else UNRECORDED
+        return found
 
     def scopes(self, deps: list[Dependency]) -> list[tuple[list[Dependency], _Redirects]]:
         """Split ``deps`` by the redirects that apply to them and to what they require.

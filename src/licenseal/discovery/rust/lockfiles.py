@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from licenseal._graph import compute_direct_ancestors
-from licenseal.discovery._origin import UNRECORDED, git_origin, url_origin
+from licenseal.discovery._origin import git_origin, url_origin
 from licenseal.discovery._read import (
     check_lockfile_version,
     load_toml,
@@ -144,7 +144,7 @@ def parse_cargo_lock(
     does not read) is no row.
 
     ``rowless`` holds an entry for each crate without a row, at its locked
-    version and with an unrecorded source. It is never reported. It tells
+    version. It is never reported. It tells
     ``transitive.py`` that a declaration its version satisfies is built from
     a path: fetching the crate of that name from crates.io would report
     another version than what is built, and its different transitive set
@@ -203,7 +203,7 @@ def parse_cargo_lock(
         else:
             origin = url_origin(source)
         if origin is None:
-            rowless.append(Dependency(name, f"=={version}", Ecosystem.RUST, origin=UNRECORDED))
+            rowless.append(Dependency(name, f"=={version}", Ecosystem.RUST))
             if normalized in scanned:
                 continue
         else:
