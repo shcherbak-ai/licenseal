@@ -33,7 +33,7 @@ A report has one row per package, resolved version, and origin (the repository, 
 - Direct dependencies are listed alphabetically, each with its transitives indented beneath it, also alphabetically, so a flagged transitive leads back to the direct dependency you would remove to drop it.
 - A transitive that several direct dependencies pull in is listed once, under the alphabetically first, with an `(also: X, Y)` annotation. JSON has the full list in `direct_ancestors` (with `depth` and `is_transitive`).
 
-Piped, or written with `-o`, the table is at its full width with one line per dependency. On a terminal narrower than the table, cells wrap and no column is dropped. When stdout's encoding cannot represent the report's glyphs (a legacy Windows code page), `OK`, `!`, and `X` are printed for ✓, ⚠, and ✗.
+Piped, or written with `-o`, the table is at its full width with one line per dependency; only a cell of more than 120 characters folds. On a terminal narrower than the table, cells wrap and no column is dropped. When stdout's encoding cannot represent the report's glyphs (a legacy Windows code page), `OK`, `!`, and `X` are printed for ✓, ⚠, and ✗.
 
 ## Under the table
 

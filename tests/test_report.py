@@ -2693,6 +2693,41 @@ class TestTableWidth:
         ]
         assert "…" not in output
 
+    def test_off_a_terminal_a_long_cell_folds_instead_of_widening_every_row(self):
+        # One value of a registry must not set the size of the whole file.
+        long = "Q" * 100_000
+        report = AnalysisReport(
+            project_license="MIT",
+            results=[
+                _make_result(
+                    long if index == 0 else f"pkg-{index}",
+                    long if index == 1 else "MIT",
+                    RiskLevel.PERMISSIVE,
+                    CompatibilityVerdict.COMPATIBLE,
+                    source=long if index == 2 else "requirements.txt",
+                    license_raw=long if index == 3 else "MIT",
+                    reviewed_license_id="" if index == 1 else "MIT",
+                    review_note=long if index == 4 else "read",
+                )
+                for index in range(100)
+            ],
+        )
+        console, buf = _make_console()
+        render_table(report, console)
+        output = buf.getvalue()
+
+        assert max(len(line) for line in output.splitlines()) <= 550
+        header, body = _first_table(output)
+        assert [_cells(line) for line in header] == [_HEADERS]
+        assert all(len(_cells(line)) == 7 for line in body)
+        # Folded, not cut: every character is there.
+        assert _column(body, 0).count("Q") == 100_000
+        assert _column(body, 3).count("Q") == 100_000
+        assert _column(body, 4).count("Q") == 100_000
+        # The Reviewed table holds the first, the fourth, and the fifth of them.
+        assert output.count("Q") == 600_000
+        assert "…" not in output
+
     def test_off_a_terminal_a_table_that_fits_leaves_the_width_alone(self):
         console, _ = _make_console()
         render_table(_sample_report(), console)

@@ -598,6 +598,11 @@ _TRANSITIVE_PREFIX = "  └─ "
 # tree branch of ``_TRANSITIVE_PREFIX``.
 _ASCII_GLYPHS = {"✓": "OK", "⚠": "!", "✗": "X", "└": "+", "─": "-"}
 
+# Off a terminal a cell folds after this many characters. A table repeats the
+# width of its widest cell in every row, so one long value from a registry
+# would otherwise set the size of the whole file.
+_MAX_SAVED_CELL_WIDTH = 120
+
 # Below this width a terminal has no room left for the text columns once the
 # fixed-vocabulary columns are laid out whole.
 _COMPACT_TERMINAL_WIDTH = 80
@@ -622,14 +627,18 @@ def _fit_table(console: Console, table: Table) -> None:
     """Keep every column of ``table`` in view, whatever the console's width.
 
     Off a terminal (a pipe, a CI log, an ``-o`` file) nothing bounds the line
-    length, so the console is widened to the table's natural width: no cell
-    wraps or is cut short.
+    length, so the console is widened to the table's natural width: no cell is
+    cut short, and only one longer than ``_MAX_SAVED_CELL_WIDTH`` folds.
 
     On a terminal too narrow for the columns' minimum widths, the table would
     be cropped at the right edge, which loses whole columns. The minimums are
     dropped instead, so the text columns fold further; below
     ``_COMPACT_TERMINAL_WIDTH`` the fixed-vocabulary columns fold as well.
     """
+    if not console.is_terminal:
+        table.columns[:] = [
+            replace(column, max_width=_MAX_SAVED_CELL_WIDTH) for column in table.columns
+        ]
     measured = console.measure(table, options=console.options.update_width(sys.maxsize))
     if not console.is_terminal:
         console.width = max(console.width, measured.maximum)
