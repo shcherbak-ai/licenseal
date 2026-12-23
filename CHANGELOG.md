@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file. Each versio
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.0] - 2026-12-23
 
 This release closes cases where a scan passed although it had missed a dependency, misread a license, counted a production dependency as a development one, or skipped a file without saying so. A check that passes on 1.0.4 can therefore fail with no change to the project, and an entry of `licenseal.review.toml` can stop matching, which is an error. Every change of that kind is listed under **Changed**. No command, flag, exit code, JSON field, or review-file field is removed.
 
@@ -418,7 +418,7 @@ Documentation and package metadata only; CLI behavior is unchanged.
 
 - The aopalliance license URL now resolves to the permissive `LicenseRef-Public-Domain` sentinel instead of a bare `Public-Domain` string that no risk rule recognized, which routed a known public-domain artifact to manual review. The hyphenated `public-domain` publisher spelling normalizes the same way.
 
-[Unreleased]: https://github.com/shcherbak-ai/licenseal/compare/v1.0.4...HEAD
+[1.1.0]: https://github.com/shcherbak-ai/licenseal/compare/v1.0.4...v1.1.0
 [1.0.4]: https://github.com/shcherbak-ai/licenseal/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/shcherbak-ai/licenseal/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/shcherbak-ai/licenseal/compare/v1.0.1...v1.0.2
