@@ -1692,6 +1692,41 @@ class TestWheelMetadataBesideADeclaration:
         assert (dep["license"], dep["verdict"], dep["estimated"]) == (license_id, verdict, [])
         assert not latest.called
 
+    @pytest.mark.parametrize(
+        ("headers", "license_id", "raw", "verdict"),
+        [
+            (
+                "License: MIT\nLicense: GPL-3.0-only",
+                "UNKNOWN",
+                "['MIT', 'GPL-3.0-only']",
+                "unknown",
+            ),
+            (
+                "License-Expression: MIT\nLicense-Expression: MIT AND\n GPL-3.0-only",
+                "UNKNOWN",
+                "['MIT', 'MIT AND GPL-3.0-only']",
+                "unknown",
+            ),
+            # Another source can only make the verdict stricter.
+            (
+                f"License: MIT\nLicense: ISC\nClassifier: {_GPL3_CLASSIFIER}",
+                "UNKNOWN",
+                "['MIT', 'ISC']",
+                "incompatible",
+            ),
+            ("License: MIT\nLicense: MIT", "MIT", "MIT", "compatible"),
+            ("License-Expression: MIT\nLicense-Expression: MIT", "MIT", "MIT", "compatible"),
+        ],
+    )
+    @respx.mock
+    def test_header_that_is_there_twice_is_read_when_both_agree(
+        self, tmp_path, headers, license_id, raw, verdict
+    ):
+        latest = _pinned_pypi_release(tmp_path, {}, f"Metadata-Version: 2.4\n{headers}\n\n")
+        _, dep = _check(tmp_path)
+        assert (dep["license"], dep["license_raw"], dep["verdict"]) == (license_id, raw, verdict)
+        assert not latest.called
+
     @respx.mock
     def test_the_same_words_in_both_are_one_source(self, tmp_path):
         _pinned_pypi_release(

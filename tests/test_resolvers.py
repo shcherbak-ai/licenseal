@@ -3842,13 +3842,12 @@ class TestPep658MetadataFallback:
         assert info.license_id == "Apache-2.0"
 
     @respx.mock
-    def test_duplicate_license_expression_first_occurrence_wins(self):
-        # A repeated header resolves to its first occurrence, the same value
-        # a standard-library message lookup returns for it.
+    def test_two_license_expressions_that_differ_are_unknown(self):
+        # Neither says which of the two holds: the first is not the answer.
         info = self._resolve_from_sidecar(
             "Metadata-Version: 2.4\nLicense-Expression: GPL-3.0-only\nLicense-Expression: MIT\n\n"
         )
-        assert info.license_id == "GPL-3.0-only"
+        assert info.license_id == "UNKNOWN"
 
 
 class TestPep658FetcherAndHeaders:

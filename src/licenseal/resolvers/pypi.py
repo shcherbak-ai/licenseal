@@ -388,6 +388,8 @@ def _license_from_pep658(
     ``License-Expression`` is unfolded so the complete expression is what gets
     validated. The legacy value is judged whole, with every continuation
     line, so the first line of a license text never becomes the identifier.
+    Each of the two is allowed once: one that is there twice, with different
+    values, is a list where a string belongs, and cannot be read.
 
     There are none when the release declares nothing there: it has no wheel,
     the wheel has no sidecar (``not_found`` says the lookup ended on a 404),
@@ -403,15 +405,20 @@ def _license_from_pep658(
     if headers is None:
         return ([], "") if not_found(sidecar_url) else None
     # RFC 5322 unfolding: the continuation lines are part of one value.
-    expression, *_ = headers.get("license-expression", [""])
-    legacy, *_ = headers.get("license", [""])
+    expressions = [value.replace("\n", " ") for value in headers.get("license-expression", [])]
     return _license_sources(
         {
-            "license_expression": expression.replace("\n", " "),
-            "license": legacy.strip(),
+            "license_expression": _single_value(expressions),
+            "license": _single_value([value.strip() for value in headers.get("license", [])]),
             "classifiers": [entry.replace("\n", " ") for entry in headers.get("classifier", [])],
         }
     )
+
+
+def _single_value(values: list[str]) -> str | list[str] | None:
+    """The value of a header that is allowed once, or every one it has when they differ."""
+    distinct = list(dict.fromkeys(values))
+    return distinct if len(distinct) > 1 else next(iter(distinct), None)
 
 
 def _resolve_version(
