@@ -1102,6 +1102,123 @@ class TestNugetLockfiles:
         assert [diag for diag in diags if diag.path == lock] == []
 
 
+_PAKET_LOCK = """\
+STORAGE: NONE
+RESTRICTION: || (== net6.0) (== netstandard2.0)
+NUGET
+  remote: https://api.nuget.org/v3/index.json
+    A (1.0) - restriction: || (>= net461) (>= netstandard2.0)
+      Deep (>= 1.0)
+      Unversioned
+    Deep (1.0)
+    Unversioned (2.0)
+GITHUB
+  remote: user/repo
+    src/File.fs (0123abcd)
+      A
+HTTP
+  remote: https://example.com
+    file.fs
+GROUP Test
+CONTENT: NONE
+NUGET
+  remote: https://api.nuget.org/v3/index.json
+    T (3.0)
+"""
+
+
+class TestPaketLock:
+    """The gaps of the lockfile: without a manifest, no registry is asked."""
+
+    _PINNED = {
+        ("A", "==1.0", PROD),
+        ("Deep", "==1.0", PROD),
+        ("Unversioned", "==2.0", PROD),
+        ("T", "==3.0", DEV),
+    }
+
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"])
+    def test_healthy_lockfile_is_read(self, tmp_path: Path, newline):
+        lock = tmp_path / "paket.lock"
+        lock.write_text(_PAKET_LOCK, encoding="utf-8", newline=newline)
+        rows, diags = _resolve(tmp_path)
+        assert rows == self._PINNED
+        assert diags == []
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            _PAKET_LOCK.replace(
+                "    Deep (1.0)\n",
+                "<<<<<<< HEAD\n    Deep (1.0)\n=======\n    Deep (1.1)\n>>>>>>> feature\n",
+            ),
+            "<<<<<<< HEAD\n" + _PAKET_LOCK + "=======\n>>>>>>> feature\n",
+            _PAKET_LOCK + ">>>>>>> feature\n",
+        ],
+        ids=["around-an-entry", "above-the-header", "stray-closer"],
+    )
+    def test_merge_conflict_markers_are_a_gap(self, tmp_path: Path, content):
+        lock = _write(tmp_path / "paket.lock", content)
+        rows, diags = _resolve(tmp_path)
+        assert rows == set()
+        assert _gaps(diags) == {(lock, _CONFLICT)}
+
+    @pytest.mark.parametrize(
+        "line",
+        ["    Deep", "    Deep (1.0", "    Deep 1.0)", "Deep (1.0)", "    <<<<<<< HEAD", "======="],
+        ids=["name-alone", "cut", "no-opening", "no-indent", "indented-marker", "separator"],
+    )
+    @pytest.mark.parametrize("include_dev", [False, True])
+    def test_one_entry_that_cannot_be_read_is_a_gap(self, tmp_path: Path, include_dev, line):
+        lock = _write(tmp_path / "paket.lock", _PAKET_LOCK.replace("    Deep (1.0)", line))
+        rows, diags = _resolve(tmp_path, include_dev=include_dev)
+        assert {row for row in rows if row[2] is PROD} == {
+            ("A", "==1.0", PROD),
+            ("Unversioned", "==2.0", PROD),
+        }
+        assert _gaps(diags) == {(lock, _PART.format("Paket"))}
+
+    def test_entries_under_a_header_that_cannot_be_read_are_a_gap(self, tmp_path: Path):
+        lock = _write(tmp_path / "paket.lock", _PAKET_LOCK.replace("NUGET\n", "NUGE\n", 1))
+        rows, diags = _resolve(tmp_path)
+        assert rows == {("T", "==3.0", DEV)}
+        assert _gaps(diags) == {(lock, _PART.format("Paket"))}
+
+    @pytest.mark.parametrize(
+        "header", ["NUGET\n  remote: x\n", "", "nuget\n"], ids=["read", "none", "case"]
+    )
+    def test_no_entry_that_can_be_read_is_a_gap(self, tmp_path: Path, header):
+        lock = tmp_path / "paket.lock"
+        lock.write_text(header + "    A 1.0\n    B 2.0\n", encoding="utf-8")
+        rows, diags = _resolve(tmp_path)
+        assert rows == set()
+        assert _gaps(diags) == {(lock, _UNREAD)}
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "",
+            "\n",
+            "STORAGE: NONE\n",
+            "NUGET\n  remote: https://api.nuget.org/v3/index.json\n",
+            "NUGET\n  remote: x\n  specs:\nGROUP Test\nCONTENT: NONE\nNUGET\n",
+            "GITHUB\n  remote: user/repo\n    src/File.fs (0123abcd)\n    broken\n",
+        ],
+        ids=["zero-bytes", "blank", "options", "no-entries", "empty-groups", "other-source"],
+    )
+    def test_lockfile_with_no_package_is_clean(self, tmp_path: Path, content):
+        _write(tmp_path / "paket.lock", content)
+        rows, diags = _resolve(tmp_path)
+        assert rows == set()
+        assert diags == []
+
+    def test_only_dev_packages_without_dev_is_clean(self, tmp_path: Path):
+        _write(tmp_path / "paket.lock", _PAKET_LOCK[_PAKET_LOCK.index("GROUP") :])
+        rows, diags = _resolve(tmp_path, include_dev=False)
+        assert rows == set()
+        assert diags == []
+
+
 _GEMFILE_LOCK = """\
 GEM
   remote: https://rubygems.org/

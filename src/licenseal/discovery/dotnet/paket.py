@@ -77,7 +77,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from licenseal.discovery._read import decode_text
+from licenseal.discovery._read import decode_lockfile_text, decode_text, record_unread_entries
 from licenseal.discovery._walk import walk_project_files
 from licenseal.models import Dependency, DependencyGroup, Ecosystem
 
@@ -92,15 +92,15 @@ _PACKAGE_KEYWORDS = frozenset({"nuget", "clitool"})
 _COMMENT_RE = re.compile(r"//|(?:^|\s)#")
 
 # Matches a Paket lockfile entry: ``    Package.Name (version)`` or
-# ``      Sub.Dep (>= 1.0)``. The leading whitespace is captured because the
-# indent tells a resolved package from the dependency-edge lines under it.
-# The version is captured WITHIN the first parentheses; empty-parens cases
-# (rare) yield empty version. The pattern is not anchored at the end of the
-# line: either kind of line can carry trailing options after the version
-# (`` - restriction: >= netstandard2.0``, `` - framework: …``,
+# ``      Sub.Dep (>= 1.0)``. The version is captured WITHIN the first
+# parentheses; empty-parens cases (rare) yield empty version. The pattern is
+# not anchored at the end of the line: either kind of line can carry trailing
+# options after the version (`` - restriction: >= netstandard2.0``, `` - framework: …``,
 # `` - copy_local: true``). A name holds no parenthesis, so a line has one
 # reading and is never tried again from another position.
-_LOCK_ENTRY_RE = re.compile(r"^(\s+)([^\s(]+)\s*\(([^)]*)\)")
+_LOCK_ENTRY_RE = re.compile(r"^\s+([^\s(]+)\s*\(([^)]*)\)")
+
+_UNREAD_ENTRY = "an entry in a form that Paket does not write"
 
 # A group line of paket.lock: ``GROUP <name>``, in uppercase.
 _GROUP_LOCK_RE = re.compile(r"^GROUP\s+(\S.*)$")
@@ -160,8 +160,8 @@ def _without_options(constraint: str) -> str:
     return " ".join(before.split()[:-1]) if colon else constraint
 
 
-def _parse_paket_lock_text(text: str) -> list[tuple[str, str, DependencyGroup]]:
-    """Parse ``paket.lock`` text into ``(name, version, group)`` tuples.
+def _parse_paket_lock_text(text: str) -> tuple[list[tuple[str, str, DependencyGroup]], int]:
+    """Parse ``paket.lock`` text into ``(name, version, group)`` tuples, and count the entries.
 
     The lockfile is organized into:
 
@@ -180,10 +180,15 @@ def _parse_paket_lock_text(text: str) -> list[tuple[str, str, DependencyGroup]]:
     returned — the lockfile already lists the whole resolution, so an edge
     adds no package, and its constraint is never a package's version.
     Trailing options after the version are ignored on both kinds of line.
+
+    The count is of the lines that stand where a package entry does, read or
+    not: each line of a ``NUGET`` section that is no edge, and an indented
+    line under no section header.
     """
     out: list[tuple[str, str, DependencyGroup]] = []
+    entries = 0
     current_group = DependencyGroup.PROD
-    in_nuget_source = False
+    section = ""
     package_indent: int | None = None
     for raw_line in text.splitlines():
         stripped = raw_line.strip()
@@ -192,30 +197,29 @@ def _parse_paket_lock_text(text: str) -> list[tuple[str, str, DependencyGroup]]:
         group_match = _GROUP_LOCK_RE.match(raw_line)
         if group_match:
             current_group = _group_to_dependency_group(group_match.group(1))
-            in_nuget_source = False
-            continue
-        if stripped == _NUGET_SOURCE_LINE:
-            in_nuget_source = True
+            section = ""
             package_indent = None
             continue
-        if stripped in _NON_NUGET_SOURCE_LINES:
-            in_nuget_source = False
+        if stripped == _NUGET_SOURCE_LINE or stripped in _NON_NUGET_SOURCE_LINES:
+            section = stripped
+            package_indent = None
             continue
         if stripped.startswith("remote:") or stripped.startswith("specs:"):
             # Source URL line or specs marker — informational only.
             continue
-        if not in_nuget_source:
+        indent = len(raw_line) - len(raw_line.lstrip())
+        if section in _NON_NUGET_SOURCE_LINES or not (section or indent):
+            # Not a package, or an option of the group (``STORAGE: NONE``).
             continue
-        entry_match = _LOCK_ENTRY_RE.match(raw_line)
-        if not entry_match:
-            continue
-        indent = len(entry_match.group(1))
         if package_indent is not None and indent > package_indent:
             # Indented deeper than the package above it: one of its edges.
             continue
-        package_indent = indent
-        out.append((entry_match.group(2), entry_match.group(3).strip(), current_group))
-    return out
+        entries += 1
+        entry_match = _LOCK_ENTRY_RE.match(raw_line)
+        if section and entry_match:
+            package_indent = indent
+            out.append((entry_match.group(1), entry_match.group(2).strip(), current_group))
+    return out, entries
 
 
 def discover_paket_dependencies(
@@ -282,13 +286,14 @@ def parse_paket_lock(
 
     Unlike the discovery wrapper, this function takes a single lockfile
     path (used by the transitive walker after :func:`find_paket_lockfiles`
-    has located the file). Returns an empty list on read errors;
-    individual malformed lines within the file are silently skipped.
+    has located the file). Returns an empty list on read errors. An entry
+    that cannot be read is a gap, and the rest is returned.
     """
-    text = decode_text(path)
+    text = decode_lockfile_text(path)
     if text is None:
         return []
-    entries = _parse_paket_lock_text(text)
+    packages, entries = _parse_paket_lock_text(text)
+    record_unread_entries(path, entries, len(packages), _UNREAD_ENTRY)
     source = path.relative_to(project_path).as_posix()
     return [
         Dependency(
@@ -298,5 +303,5 @@ def parse_paket_lock(
             group=group,
             source=source,
         )
-        for name, version, group in entries
+        for name, version, group in packages
     ]

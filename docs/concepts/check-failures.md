@@ -32,8 +32,7 @@ An **analysis gap** is something the scan could not read, so a dependency may be
 - a declaration that licenseal cannot read, such as one in a `Gemfile`, a `setup.py`, or a Gradle build file that is known only when the code runs; what can be read of it is reported (see the page of each [ecosystem](../ecosystems/index.md));
 - a lockfile that cannot be used: a format version licenseal does not read (`pnpm-lock.yaml` below `lockfileVersion` 6), no entry in a readable form, or merge-conflict markers.
     - The direct dependencies it would have covered are resolved through the registry instead.
-    - A single entry or line that cannot be read in a JavaScript lockfile, a `go.sum`, a `mix.lock`, or a `rebar.lock` is a gap as well, and the rest is reported.
-    - None of this is checked in a `paket.lock`: what cannot be read of it is skipped without a diagnostic;
+    - A single entry or line that cannot be read in a JavaScript lockfile, a `go.sum`, a `mix.lock`, a `rebar.lock`, or a `paket.lock` is a gap as well, and the rest is reported;
 - a reference to another file that is not followed:
     - an MSBuild `<Import>` that is [not followed](../ecosystems/dotnet.md#what-is-read) or whose file is not there;
     - a `go.work` `use` that is not a relative path;

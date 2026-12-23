@@ -185,6 +185,11 @@ nuget RealOne ~> 1.0
 # ---------------------------------------------------------------------------
 
 
+def _packages(text: str) -> list[tuple[str, str, DependencyGroup]]:
+    """The packages of a lockfile, without the count of its entries."""
+    return _parse_paket_lock_text(text)[0]
+
+
 class TestParsePaketLock:
     def test_simple_lockfile(self):
         text = """NUGET
@@ -193,7 +198,7 @@ class TestParsePaketLock:
     Serilog (3.1.1)
       FSharp.Core (>= 5.0)
 """
-        entries = _parse_paket_lock_text(text)
+        entries = _packages(text)
         # The line indented under the second package is that package's
         # dependency edge, not a package.
         assert entries == [
@@ -213,7 +218,7 @@ NUGET
     Delta.Lib (4.0) - copy_local: true, restriction: || (&& (>= net45) (< net6.0)) (>= net6.0)
     Gamma.Lib (4.7.2)
 """
-        assert _parse_paket_lock_text(text) == [
+        assert _packages(text) == [
             ("Alpha.Lib", "1.2.3", DependencyGroup.PROD),
             ("Beta.Lib", "2.0.0-rc.1", DependencyGroup.PROD),
             ("Delta.Lib", "4.0", DependencyGroup.PROD),
@@ -237,7 +242,7 @@ NUGET
     Unversioned.Lib (0.3.0)
     Zeta.Lib (2.4.0)
 """
-        assert _parse_paket_lock_text(text) == [
+        assert _packages(text) == [
             ("Alpha.Lib", "1.0.0", DependencyGroup.PROD),
             ("Exact.Lib", "3.1.4", DependencyGroup.PROD),
             ("Optioned.Lib", "1.5.0", DependencyGroup.PROD),
@@ -260,7 +265,7 @@ NUGET
             Wide.Child (>= 2.0)
         Wide.Child (2.2.0)
 """
-        assert _parse_paket_lock_text(text) == [
+        assert _packages(text) == [
             ("Tabbed.Lib", "1.0.0", DependencyGroup.PROD),
             ("Tabbed.Child", "1.1.0", DependencyGroup.PROD),
             ("Wide.Lib", "2.0.0", DependencyGroup.DEV),
@@ -276,7 +281,7 @@ NUGET
   remote: https://api.nuget.org/v3/index.json
     TestDep (2.0.0)
 """
-        entries = _parse_paket_lock_text(text)
+        entries = _packages(text)
         by_name = {e[0]: e for e in entries}
         assert by_name["MainDep"][2] == DependencyGroup.PROD
         assert by_name["TestDep"][2] == DependencyGroup.DEV
@@ -293,7 +298,7 @@ NUGET
   remote: https://api.nuget.org/v3/index.json
     AlsoKeep (2.0)
 """
-        entries = _parse_paket_lock_text(text)
+        entries = _packages(text)
         names = {e[0] for e in entries}
         assert names == {"KeepMe", "AlsoKeep"}
 
@@ -311,7 +316,7 @@ HTTP
   remote: https://example.com
     AlsoSkip (1.0)
 """
-        entries = _parse_paket_lock_text(text)
+        entries = _packages(text)
         names = {e[0] for e in entries}
         assert names == {"KeepMe"}
 
@@ -319,12 +324,12 @@ HTTP
         text = (
             "GROUP Unit Test\nNUGET\n  remote: https://api.nuget.org/v3/index.json\n    Lib (1.0)\n"
         )
-        assert _parse_paket_lock_text(text) == [("Lib", "1.0", DependencyGroup.DEV)]
+        assert _packages(text) == [("Lib", "1.0", DependencyGroup.DEV)]
 
     def test_a_long_run_of_one_character_is_read_in_one_pass(self):
         for run in ("(", " ", "a", "a(", " (", "(a", ")"):
             text = f"NUGET\n    {run * 50_000}\n    Lib (1.0)\n"
-            assert _parse_paket_lock_text(text) == [("Lib", "1.0", DependencyGroup.PROD)]
+            assert _packages(text) == [("Lib", "1.0", DependencyGroup.PROD)]
 
     def test_specs_marker_skipped(self):
         # Some Paket lockfile dialects include a ``specs:`` line; it's
@@ -334,23 +339,21 @@ HTTP
   specs:
     RealDep (1.0)
 """
-        entries = _parse_paket_lock_text(text)
+        entries = _packages(text)
         assert [e[0] for e in entries] == ["RealDep"]
 
-    def test_unrelated_lines_ignored(self):
-        # Lines that don't fit any pattern (random text, sub-line metadata)
-        # must be silently skipped.
+    def test_a_line_that_is_no_entry_hides_no_other(self):
         text = """NUGET
   remote: https://api.nuget.org/v3/index.json
 random garbage line
     Real (1.0)
 """
-        entries = _parse_paket_lock_text(text)
+        entries = _packages(text)
         assert [e[0] for e in entries] == ["Real"]
 
     def test_blank_lines_skipped(self):
         text = "\n\nNUGET\n\n  remote: https://api.nuget.org/\n\n    X (1.0)\n\n"
-        entries = _parse_paket_lock_text(text)
+        entries = _packages(text)
         assert entries == [("X", "1.0", DependencyGroup.PROD)]
 
     def test_no_nuget_source_no_entries(self):
@@ -358,7 +361,7 @@ random garbage line
   remote: https://example.com/repo.git
     SkipMe (master)
 """
-        entries = _parse_paket_lock_text(text)
+        entries = _packages(text)
         assert entries == []
 
 
