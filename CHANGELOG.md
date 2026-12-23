@@ -6,9 +6,167 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+This release closes cases where a scan passed although it had missed a dependency, misread a license, counted a production dependency as a development one, or skipped a file without saying so. A check that passes on 1.0.4 can therefore fail with no change to the project, and an entry of `licenseal.review.toml` can stop matching, which is an error. Every change of that kind is listed under **Changed**. No command, flag, exit code, JSON field, or review-file field is removed.
+
+### Upgrading from 1.0.x
+
+Follow the [upgrade guide](https://licenseal.shcherbak.ai/guides/upgrade-to-v1-1/). It says what to look for in the first report, what to change in a `licenseal.review.toml`, in a GPL-family project, in a checked-in `LICENSES.md`, and in a script that reads the JSON report, and how to stay on 1.0.4 until that is done.
+
+### Changed
+
+#### License verdicts
+
+- **Copyleft of another license family is a warning, and a license that the FSF lists as GPL-incompatible is a violation in a GPL-family project.** Most of these pairs used to be compatible. The full list is under [Pair-level overrides](https://licenseal.shcherbak.ai/concepts/verdicts/#pair-level-overrides).
+    - In a project under `GPL-2.0-*`, `GPL-3.0-*`, or `AGPL-3.0-*`, the violations now include `AFL-*`, `Apache-1.*`, `Artistic-1.0`, `BSD-4-Clause`, `LPPL-*`, `MPL-1.0`, `MS-PL`, `MS-RL`, `ODbL-1.0`, `OpenSSL`, `OSL-*`, `PHP-3.01`, `Python-2.0`, `RPL-*`, and `ZPL-1.1`; `EPL-1.0`, `CDDL-*`, and `MPL-1.1` were violations already. `GPL-1.0-only` is one too, and in a `GPL-2.0-only` project so are `ECL-2.0` and `FTL`. On a dev dependency each of them is a warning.
+    - **`Python-2.0` is on that list.** A package that declares `Python-2.0` but ships the later Python license text needs a review entry with the license it ships, such as `Python-2.0.1` or `PSF-2.0`, which are compatible.
+    - A strong or network copyleft dependency of another family is a warning: `EUPL-1.2` or `GFDL-1.3-only` in a `GPL-3.0-only` project, or `GPL-3.0-only` in an `OSL-3.0` or `CC-BY-SA-4.0` project. GPL and `AGPL-3.0-*` are one family.
+- **A license family named without a version is no longer given one.** `GPL`, `LGPL`, and `MPL` used to be read as the newest version (`GPL` as `GPL-3.0-only`), and `Artistic` was unknown. `license` and `detected_license` now hold the abbreviation, which is not an SPDX identifier.
+    - The verdict is the one that every version of the family gets in the project, and unknown where they differ. In an MIT project `GPL` is a violation, `LGPL` and `MPL` are warnings, and `Artistic` is compatible. In a `GPL-3.0-only` project `GPL`, `MPL`, and `Artistic` are unknown.
+    - A second source in the same metadata can supply the version. A Maven license named `GNU General Public License` with the URL of GPL 2.0, and a PyPI `GPL` with a GPLv2 classifier, are `GPL-2.0-only`; both were `GPL-3.0-only`. A license URL that states no version, such as `gnu.org/licenses/gpl.html`, names the family only.
+    - `Apache` and `BSD` are still read as `Apache-2.0` and `BSD-3-Clause`.
+- **A declared license that licenseal cannot read is no longer replaced by another source.** `MIT (non-commercial use only)`, `Apache 2.0 with Commons Clause`, a vendor's own license name, and a NuGet license expression that cannot be read are UNKNOWN; a classifier, a license URL, or a deps.dev scan used to answer in their place. That other source can still make the verdict stricter: with a GPL classifier beside it, such a package is a violation in an MIT project. A placeholder (`N/A`, `Dual License`) or a full license text leaves the answer to the next source, as before. See [License sources](https://licenseal.shcherbak.ai/security/license-sources/).
+- **A PyPI release's own metadata is read in full before another release's license is borrowed.** A license that the wheel metadata states only in its classifiers, or below a long list of requirements, was missed, and the license of the latest release was reported. A release whose license field holds a placeholder such as `UNKNOWN` now takes the latest release's license, marked as an estimate; it was UNKNOWN.
+- **More spellings of license names are read.** A dependency that was UNKNOWN under one of them is now judged by its license, which can be a violation.
+    - `GPL-3`, `GPL-v3`, `LGPL-3`, `EPL-1`, and similar short forms are the SPDX identifiers they stand for, and the rules for license pairs apply to them. A `GPL-2.0-only` dependency used to pass in a project that declares `GPL-3`.
+    - Common full names and wordings are read, such as `GPLv3 or later`, `Mozilla Public License, v. 2.0`, `SIL Open Font License 1.1`, and `MIT License, see LICENSE file`, and so are more license URLs of gnu.org, opensource.org, and mozilla.org. `GPL, version 2` is `GPL-2.0-only`.
+    - A name is read beside an upper-case operator too: `GPLv3 AND MIT` was UNKNOWN.
+- **[License lists](https://licenseal.shcherbak.ai/concepts/license-expressions/#license-lists) and expressions.**
+    - A string that mixes commas with slashes, such as `MIT/GPL-3.0-only,ISC`, is UNKNOWN; it used to pass as a choice. A semicolon separates a list as a comma does.
+    - `AGPL-3.0-only, Proprietary` is a violation in an MIT project, and `MIT or commercial` is a choice that passes; both were unknown.
+    - An entry that cannot be read in the `licenses` array of a gem, a Hex package, or an npm package counts as unknown; it used to be left out.
+    - A deps.dev entry that is itself an expression keeps its operators: `GPL-2.0-only AND LGPL-2.1-only` beside `MIT` was a warning in an MIT project and is a violation. An entry that deps.dev could classify only in part (`non-standard OR MIT`) is no answer; it used to pass as MIT.
+- **License exceptions.** An exception on the project's own license no longer lifts a conflict: a project under `GPL-2.0-only WITH Linux-syscall-note` is judged as `GPL-2.0-only`, so an `Apache-2.0` dependency is a violation. The Classpath exception relaxes a GPL license only: `OSL-3.0 WITH Classpath-exception-2.0` is a violation in an MIT project. The names of exceptions are matched in any letter case.
+- **R license fields keep their version bounds.** `GPL (> 2)` is `GPL-3.0-or-later` (was `GPL-2.0-or-later`), `GPL (< 3)` is a choice of versions 1 and 2 (was UNKNOWN), `GPL (>= 4)`, which no version meets, is UNKNOWN, and `MIT + GPL-3` is both licenses (was `MIT`).
+- **The [project's own license](https://licenseal.shcherbak.ai/concepts/project-license/).** Several license classifiers in a Python project are a choice, judged by its strictest arm; only the first was read. An `OR` inside a longer expression is judged the same way: a project under `(GPL-3.0-only OR Commercial) AND MIT` used to accept GPL dependencies. A project license of `GPL`, with nothing beside it that states the version, is checked as `Proprietary`, with a warning. A commented-out `spec.license` in a gemspec no longer counts.
+- `Sendmail` is weak copyleft, a warning in a permissive project; it was permissive.
+
+#### Dependencies that were missed
+
+These are now read and reported. New rows can carry new findings.
+
+- **Python.**
+    - `setup.py`: lists written as tuples or strings, joined with `+`, extended with `+=`, `append`, or `extend`, or set in a function or a branch of an `if`, and a `setup` imported under another name. Such a file used to give no dependencies and no warning.
+    - `setup.cfg`: requirements separated by `;`, several files after one `file:`, and options written with a dash (`install-requires`).
+    - Pipenv package categories, as production unless the category has a development name; and `tests_require`, `[tool.poetry.dev-dependencies]`, `[tool.uv] dev-dependencies`, and `[tool.pdm.dev-dependencies]`, as development.
+    - `uv.lock` and `poetry.lock`: a package locked from two sources at one version is one row for each, with what each requires. What `uv.lock` records as the project's own requirements is followed, so a project with `dynamic = ["dependencies"]` is reported in full.
+    - Without a lockfile, a requested extra of a published package matches in any spelling (`a[Foo_Bar]` for `foo-bar`), so what it requires is reported.
+- **npm.**
+    - An alias that has the name of a real package no longer hides that package and what it requires (`package-lock.json`, `yarn.lock`). An alias that a dependency declares is followed in `bun.lock` and in version 1 of `package-lock.json`.
+    - A dependency without quotes in a Yarn Classic `yarn.lock` (`x latest`) no longer hides itself and those listed after it.
+    - What a git, URL, or directory dependency requires is reported even when its lockfile entry has no version.
+    - A `workspace:` dependency on a package that the scan does not read is an [off-registry](https://licenseal.shcherbak.ai/concepts/off-registry/) UNKNOWN row; it used to be skipped.
+- **Maven.** The `<dependencies>` of a published parent POM. A version that one module's dependency brings in, although another module declares the artifact at a different version. A dependency without a version in two modules whose parents manage different ones: a row for each.
+- **Gradle.** Several coordinates in one call, a coordinate on the next line, a map over several lines, Kotlin's positional arguments and quoted configuration names, `add("implementation", …)`, and a coordinate that uses a name the file sets once. A `/*` inside a string no longer hides the rest of the file.
+- **.NET.** An `Include` that names several packages, and Paket `clitool` lines. A version that depends on the target framework or another condition gives one row for each version it can be.
+- **Go.** Requirements with a quoted path, a tab after the keyword, or more text after `// indirect`, and a block opened as `require(`.
+- **Rust.** `[build_dependencies]` and `[dev_dependencies]`, the older spellings, also under `[target.…]`. A crate declared by version is the published one, even when the project holds a crate of that name.
+- **Ruby.** `gem(…)` with parentheses, each version of an either/or declaration, gemspecs in the form RubyGems generates (`%q<name>.freeze`), and Bundler's `plugin`, as development. `gems.rb` and `gems.locked` are read as `Gemfile` and `Gemfile.lock` are.
+- **Elixir and Erlang.** In `mix.exs`, dependencies in a function of any name, in a module attribute, added with `++`, or in a branch of an `if` or a `case`. In `mix.lock`, an entry that does not have a line to itself. In `rebar.config`, quoted names. In an erlang.mk `Makefile`, indented assignments and the values of `$(VAR)`.
+- **R.** Both values of a `DESCRIPTION` field that is written twice.
+- **A dependency that shares its name with a package of the project** is no longer dropped for that. This concerns requirements in a `Gemfile`, a `mix.exs`, or a `rebar.config`, packages in Gradle, NuGet, Paket, Ruby, Hex, and R lockfiles, and .NET and Go dependencies at a path outside the scan.
+- **A registry package beside a git dependency of the same name** is a row of its own, with its own license. The git source used to stand for both.
+
+#### Dependencies reported differently or not at all
+
+- **Install directories are not project source.** `_build`, `.bundle`, a `deps` directory beside a `mix.exs`, `rebar.config`, or erlang.mk `Makefile`, the package folders of `renv`, `packrat`, `revdep`, and `.cargo`, and Go's `pkg/mod` are skipped. The manifests of installed packages used to add rows, and to hide the project's own dependencies as if they were its source. See [Directories that are skipped](https://licenseal.shcherbak.ai/concepts/discovery/#directories-that-are-skipped).
+- **More packages from another source are kept off the registry.** Each of these is an off-registry UNKNOWN row; the name used to be looked up on the public registry, which can hold another package under it: a gem from a `git_source` that the `Gemfile` defines, an erlang.mk dependency with an indented `dep_` line, a Poetry `git` entry for a dependency that `[project]` declares, a `Remotes` repository not named exactly as its package (`user/r-pkg`), and a git, URL, or path requirement of a published PyPI or npm package.
+- **Composer's `replace` and `provide` are followed**, with and without a `composer.lock`. A requirement on a replaced or provided name leads to the package that stands in for it; it used to be looked up on Packagist and reported as a package that Composer does not install. The license that one `composer.lock` records for a fork no longer goes to the registry package of that name and version in another.
+- **`package-lock.json` entries whose `version` is a git or URL spec** are off-registry rows with that source as their `origin` and no version.
+- **Without a lockfile**, an optional peer dependency of a published npm package is not reported, a Python package that requires its own extras no longer brings in a second release of itself, and the project's own Ruby, Hex, or R package is not a row when a dependency requires it back. `--max-depth` bounds the walk for R as well.
+- **A requirement on the project's own extras** (`app[test]`) stands for what those extras require. It used to be an UNKNOWN row for the project itself.
+- **A `renv.lock` that lists `Depends`, `Imports`, and `LinkingTo` for each package** gives the dependency graph: transitives name their direct dependencies, and those that only `Suggests` packages need are development.
+- A Hex package that `mix.exs` renames with `hex:` and the package that has its local name are two rows; one used to stand for both.
+- A Go module path whose first element has no dot, and a .NET package item whose name is not written out, are analysis gaps instead of UNKNOWN rows.
+
+#### Production and development
+
+The rules are under [Production or dev](https://licenseal.shcherbak.ai/concepts/dependency-resolution/#production-or-dev).
+
+- **`--dev` only adds rows.** Every row of a scan without `--dev` is in the scan with it, as `prod`, with the same version, origin, and license. These cases broke that:
+    - A package that another project of the tree locks for development only (`Pipfile.lock`, `gradle.lockfile`, `paket.lock`) counted as covering a production declaration. That declaration is now a production row, and its manifest counts as one without a lockfile, an analysis gap.
+    - An R package in both `Imports` and `Suggests` counted as development.
+    - A production requirement on a branch, a tag, or a repository gave way to a development row of the same name.
+- **Production dependencies that counted as development.** Without `--dev` they were missing from the report.
+    - Python: what a project's `dependencies` require of another workspace member's extra (`lib[test]`).
+    - .NET: a reference whose `PrivateAssets="all"` holds only under a condition, and a package that is reached through a referenced project in `packages.lock.json` or `project.assets.json`.
+    - PHP: a package under `packages-dev` that the `require` of a scanned `composer.json` reaches.
+    - Ruby: gems after a one-line `if` or an `end unless …`, what the project's own gem requires, and a gem that `Gemfile.lock` lists as a direct dependency although the `Gemfile` declares it in a form that is not read.
+    - Elixir and Erlang: while production uses a dependency from git or from a path outside the scan, whose requirements `mix.lock` does not list, everything in that lockfile except what `mix.exs` restricts to development; while part of the `mix.exs` cannot be read, everything; and every package of a `rebar.lock`.
+    - Go: a module that shares a path prefix with the replacement of a tool, a tool that is replaced by a path and that production requires as well, and, while the `go.mod` of a production module cannot be fetched, every module.
+    - R: every package of a lockfile that does not say what any package requires.
+    - In Ruby, Hex, R, and NuGet lockfiles and in `go.sum`: a package that is required by one that no manifest declares.
+- **Development dependencies that counted as production.** A Maven dependency whose `test` scope comes from a property, from `<dependencyManagement>`, or from an imported BOM. In a `gradle.lockfile`, packages on the `developmentOnly`, test-fixture, and debug classpaths only.
+
+#### Versions and private packages
+
+- **A project whose only registry packages are private gets a report.** A registry that says it has no such package has answered, so each of them is an UNKNOWN row, which fails strict mode and which a review entry settles. `check` and `init-review-file` used to stop with `Could not resolve any of the … dependencies`. No network, a registry outage, and a proxy that refuses the requests still stop the scan.
+- **A package that its registry does not have keeps the version the project pins or locks**, for Go, Ruby, PHP, Hex, and R as for the others. It had no version, so it could not be reviewed, and two versions of a Go module were one row.
+- **Constraints are read as the package manager reads them.** The forms below could not be read or were read wrongly, and most counted as covered by whatever version a lockfile holds. A lockfile that is behind its manifest can therefore be a new analysis gap.
+    - Python: Poetry's `^1.5` and `~1.5`, `===1.0-custom`, and a pin such as `1.2.post3` on a line that continues with a hash.
+    - npm: `^v1.2.3` and `~>1.2.3`.
+    - .NET: Paket requirements with an operator (`~> 1.2`, `>= 1.2 < 2`), and floating prereleases such as `1.0.0-beta.*`. A range that admits prereleases takes the lowest version it admits, and a floating one the highest, a prerelease or not.
+    - PHP: `1.*.*`, and a stability at the end of a range (`1.0 - 2.0-beta2`, `<=2.0@beta`).
+    - Gradle: `1+` and `1.2+` match by prefix. They were read as a minimum, so a lockfile at another major version covered them.
+    - Ruby: a requirement of the project that names a prerelease (`>= 1.0.pre`) takes the newest version.
+- **Yanked releases are not selected.** A range or a bare name never resolves to a yanked PyPI or crates.io release, or to a PyPI release without files. An exact pin to one is still reported.
+- **.NET versions are evaluated in the order of a build.** `VersionOverride`, properties set in `Directory.Packages.props`, `<PackageReference Update>`, and imports that start at `$(MSBuildThisFileDirectory)` apply. Properties come from the nearest `Directory.Build.props` only, unless it imports the outer one.
+- **Maven versions are those of the module's own build.** A property that the project sets replaces its parent's in `<dependencyManagement>`. A parent, a BOM, or a module that is referenced at another version than the one in the tree is the published one. A `gradle.lockfile` no longer hides the version that a `pom.xml` declares.
+- **An answer for another version is not taken for the one asked for.** When PyPI, npm, or RubyGems answers with the document of another version, the row stays at the project's version, with its license marked as an estimate; it used to take the other version. A package for which the registry names no version is UNKNOWN; it used to have a license and no version.
+
+#### New analysis gaps
+
+Each of these is an [analysis gap](https://licenseal.shcherbak.ai/concepts/check-failures/#analysis-gaps), which fails strict mode. The scan used to pass over it, or to guess.
+
+- **Dependencies known only when code runs.** What can be read beside them is reported.
+    - `setup.py`: a computed list, a file it opens, a loop, a list that a function may change.
+    - `Gemfile` and gemspecs: `eval_gemfile`, gems in a loop, a computed version, `s.dependencies.concat`.
+    - `mix.exs`: a filtered list, or a project that another module defines (`use Shared.MixProject`). A `rebar.config.script`.
+    - erlang.mk: a variable that the `Makefile` does not set.
+    - Gradle: a version-catalog accessor, a variable set elsewhere, or a ternary, unless the project's `gradle.lockfile` lists what it resolved to.
+- **Python:** a `dynamic` list of dependencies that no file licenseal reads holds, such as one a build plugin fills; an `include-group` that names no group; and a requirement that is not valid (`a=>1`), which was an UNKNOWN row.
+- **References that lead nowhere:** a Cargo `workspace = true` whose workspace root is not scanned, an MSBuild import that is not followed or whose file is missing, a Maven parent or BOM that is neither scanned nor published, and a `Remotes` entry that matches no dependency.
+- **Entries that cannot be read:** a Maven coordinate without an `artifactId` or with an unknown property, an unknown directive in `go.mod`, a malformed row of `go.sum`, a line of `yarn.lock`, an entry of `mix.lock` or `rebar.lock`, a `Cargo.lock` without one readable entry, and a value of the wrong type in more manifests and lockfiles.
+- **Published dependency lists:** an R package that CRAN does not list, or that is pinned to another release than CRAN's current one; an answer that is not the document of the release asked for; and an entry whose requirement is not text (npm, crates.io, Packagist, RubyGems, hex.pm), for which the latest release used to be reported.
+- **A Gradle build without a `gradle.lockfile`** is reported as such even when a `pom.xml` declares the same dependency.
+- **A manifest or lockfile that is a symbolic link out of the scanned directory**, or that is not a regular file, is not read.
+
+#### Review files
+
+- **A `license` that is a family without a version is rejected.** `GPL`, `LGPL`, `MPL`, and full names such as `GNU Lesser General Public License` used to be accepted as the newest version. `check` now stops with an error that names the entry; write the version you confirmed, such as `GPL-3.0-only`.
+- **An entry for a git or URL dependency of a `package-lock.json` can stop matching.** Where the lockfile has the git or URL spec in the place of the version, the row now has no version, and its `origin` is the source that the lockfile records. Scaffold the entry again with `init-review-file --merge`.
+- **A package name is compared as written.** An entry whose `package` has a space before or after the name no longer matches.
+- **`init-review-file --merge` refuses a file that holds its entries in an inline array** (`review = [ … ]`). Adding to one used to leave a file that did not load.
+- An entry also stops matching when its dependency is now reported at another version, from another source, or not at all, and is refused when its dependency is now compatible. See [Review file](https://licenseal.shcherbak.ai/reference/review-file/).
+
+#### Report and JSON output
+
+- In JSON, `direct_ancestors` of a production row also lists the development dependencies that pull it in, in a scan with `--dev`.
+- A row that merges several declarations names the manifest of a production one as its `source`.
+- In a table that is piped or saved with `-o`, a cell of more than 120 characters folds. One long license text used to widen every row.
+
+### Added
+
+- **An off-registry dependency can be reviewed version by version.** An entry with a `source` and a `version` applies to that version only, and `init-review-file` writes one for each flagged version; two versions from one source used to share one entry. An entry without a `version` applies to every version from its source that has no entry of its own.
+- The bundled [Claude Code review skill](https://licenseal.shcherbak.ai/guides/claude-code-skill/) covers copyleft of another family, the GPL-incompatible licenses, and licenses without a version. `check` prints a reminder where an older copy is installed.
+
+### Fixed
+
+- **Inputs that ended a scan without a report** are now an analysis gap, an UNKNOWN row, or an error that names the file: an impossible date in a YAML file, a number of thousands of digits in a TOML file, a lockfile, or a version, `reqs = list(reqs)` in a `setup.py`, a long license list with one unreadable entry, a value of the wrong type in the `repositories` of a `composer.json`, a repository URL in registry metadata that is not a URL, and, on Python 3.11 to 3.13, a directory that the user may not look into.
+- **Proxies and certificates.** On Windows and macOS, `NO_PROXY` or `HTTP_PROXY` alone in the environment no longer hides the system's proxy. A proxy that cannot be used (SOCKS, another scheme, a malformed URL) is an error that names where it is set and never shows its password, and an `SSL_CERT_FILE` that cannot be loaded is an error too; these were tracebacks. See [Proxies](https://licenseal.shcherbak.ai/security/network/#proxies).
+- **The result no longer depends on the order of the manifests.** When two declarations of one version are answered with different licenses, the row has the license found for an exact pin, or else the one with the strictest verdict. A version that any manifest pins is not marked as an estimate.
+- `install-skill` and `init-review-file` report a file-system error as a message instead of a traceback, and `install-skill` works on a terminal with a legacy code page such as cp1252. `init-review-file --merge` keeps the Windows line endings of a review file.
+- Directory junctions on Windows are not entered, as symbolic links are not.
+- The lines under the table show a text such as `:warning:` as written, not as an emoji, and the metadata of a published Python package no longer prints a `SyntaxWarning`.
+
 ### Security
 
 - `pyyaml` 6.0.5 or newer is required (was 6.0.3). licenseal parses the `pnpm-lock.yaml` and the Yarn Berry `yarn.lock` of the scanned project with it, and installing licenseal with pip kept an older pyyaml already in the environment. Under 6.0.3, a lockfile of under a kilobyte whose merge keys expand exponentially stalled the scan, and an integer in base 60 of many places slowed it ([GHSA-q489-h3j7-j39m](https://github.com/advisories/GHSA-q489-h3j7-j39m)). 6.0.5 reads the first at once and refuses the second, which licenseal reports as a lockfile it could not parse.
+- **A crafted manifest, lockfile, or registry answer no longer stalls a scan.** The time or the memory that some inputs took grew far faster than their size: a `Gemfile` with a long run of spaces, a POM property that refers to itself several times, BOMs that import one another, or a long version constraint in a published package.
+- **Files outside the scanned directory are not read through a link.** A manifest or lockfile that is a symbolic link was opened wherever it led, a device or a network share included, and a `go.work` `use` directory could leave the scan the same way.
+- **Credentials in a URL are kept out of every output.** The user name, the password, and the query string of a URL could appear in a message about a requirements include, in the version of a `package-lock.json` entry, and in the project license on stderr. They are removed, as they already were from the source of an off-registry dependency.
+- **A Markdown report shows text from a registry as it is written.** A character reference in a license or a name (`&#x202E;`) was rendered as the character, which can turn the text around, and a URL, a `www.` host, or an e-mail address became a link.
+- **`install-skill` does not write through a link.** A `.claude` directory, or one below it, that is a link or a junction to a place outside the project is refused.
+- **The heading of a license text in a wheel's metadata is not taken for the license.** A `License:` value with a line separator other than a newline (U+2028, a form feed) was read up to it, so `MIT License` followed by a restriction was MIT.
 
 ## [1.0.4] - 2026-11-28
 
