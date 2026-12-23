@@ -1438,6 +1438,23 @@ class TestSetupPyParseGaps:
         assert deps == []
         assert len(_setup_py_gaps(diags)) == 1
 
+    def test_recursion_error_while_following_the_file_records_gap(self, tmp_path):
+        # Which expression the parser takes and the reading of the file gives
+        # up on varies by interpreter version, so the error is injected.
+        (tmp_path / "setup.py").write_text(_VALID_SETUP_PY, encoding="utf-8")
+        with (
+            patch(
+                "licenseal.discovery.python.setup_py._run_scope",
+                side_effect=RecursionError("boom"),
+            ),
+            collect_read_diagnostics() as diags,
+        ):
+            deps, _ = discover_all_dependencies(tmp_path)
+        assert deps == []
+        assert [(d.path, d.reason) for d in _setup_py_gaps(diags)] == [
+            (tmp_path / "setup.py", "is not valid Python 3; skipped")
+        ]
+
     def test_long_expression_does_not_abort_the_scan(self, tmp_path):
         # Depending on the interpreter this either parses or exceeds the
         # parser's depth limit; neither outcome may escape as an exception.

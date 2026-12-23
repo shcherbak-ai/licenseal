@@ -4,6 +4,7 @@ counts, which imports are followed, and what stays open.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -700,7 +701,19 @@ class TestWhereAnImportLeads:
         ]
         assert gaps == set()
 
-    @pytest.mark.parametrize("target", [r"\\\\example.invalid\share", "../outside"])
+    @pytest.mark.parametrize(
+        "target",
+        [
+            pytest.param(
+                r"\\\\example.invalid\share",
+                marks=pytest.mark.skipif(
+                    sys.platform != "win32",
+                    reason="anywhere else this is a file name, of the scanned directory",
+                ),
+            ),
+            "../outside",
+        ],
+    )
     def test_link_out_of_the_scanned_directory_is_not_followed(self, tmp_path, monkeypatch, target):
         root = (tmp_path / "repo").resolve()
         files = _props('<Import Project="eng/V.props" />')

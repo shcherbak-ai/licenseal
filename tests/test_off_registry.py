@@ -9,6 +9,7 @@ A path inside the scanned directory is the project's own code and is no row.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import click
@@ -213,9 +214,11 @@ class TestOriginStrings:
         links = {
             project / "inside": "libs",
             project / "outside": "../elsewhere",
-            project / "share": r"\\example.invalid\share",
             project / "circle": "circle",
         }
+        if sys.platform == "win32":
+            # Anywhere else this is a file name, of the scanned directory.
+            links[project / "share"] = r"\\example.invalid\share"
         _link(monkeypatch, links)
         looked_at = _record_path_io(monkeypatch, "elsewhere")
         assert path_origin("inside/a", project, project) is None
