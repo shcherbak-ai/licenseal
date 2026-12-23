@@ -38,7 +38,7 @@ In a project under GPL-2.0, GPL-3.0, or AGPL-3.0, a dependency under a license t
 ## After the check passes
 
 - **A checked-in `LICENSES.md`.** Regenerate it: `licenseal check -f markdown -o LICENSES.md`.
-- **A script that reads the JSON report.** No field was removed or renamed, but three can hold values that are new:
+- **A script that reads the JSON report.** No field was removed or renamed, but some can hold values that are new:
     - `license` and `detected_license` can be the abbreviation of a license family (`GPL`), which is not an SPDX identifier;
     - in a scan with `--dev`, `direct_ancestors` of a `prod` entry lists development dependencies too.
 - **The Claude Code skill.** When the project has it installed, `check` prints a reminder that it is out of date: run `licenseal install-skill`.
