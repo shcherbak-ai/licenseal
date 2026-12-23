@@ -16,6 +16,7 @@ from licenseal.analysis.spdx import (
     _ALTERNATIVES_BY_OWN_TERMS,
     _CLASSIFIER_MAP,
     _LICENSE_URL_PREFIXES,
+    _MAX_ARRAY_ENTRIES,
     _MAX_CONJUNCTION_LENGTH,
     _MAX_DECLARATION_LENGTH,
     _MAX_EXPRESSION_LENGTH,
@@ -2889,6 +2890,26 @@ class TestReadLicenseArray:
     )
     def test_array_readings(self, entries, choice, all_apply):
         assert read_license_array(entries) == (choice, all_apply)
+
+    @pytest.mark.parametrize(
+        ("entries", "readings"),
+        [
+            (["MIT"], ("MIT", "")),
+            (["MIT", "GPL-3.0-only"], ("GPL-3.0-only OR MIT", "GPL-3.0-only AND MIT")),
+            (["GPL", "GPL-2.0-only"], ("GPL-2.0-only", "")),
+        ],
+    )
+    def test_cost_does_not_grow_with_the_square_of_the_array(self, entries, readings):
+        # Quadratic, each of these takes hours.
+        assert read_license_array(entries * 50_000) == readings
+
+    def test_array_of_more_entries_than_a_package_has_is_not_read(self):
+        listed = sorted(KNOWN_SPDX_IDS)[: _MAX_ARRAY_ENTRIES + 1]
+        choice, all_apply = read_license_array(listed[:-1])
+        assert (choice.count(" OR "), all_apply.count(" AND ")) == (_MAX_ARRAY_ENTRIES - 1,) * 2
+        # Repeated entries are one.
+        assert read_license_array([*listed[:-1], *listed[:-1]]) == (choice, all_apply)
+        assert read_license_array(listed) == ("UNKNOWN", "")
 
 
 class TestExpressionOperatorsAreKept:

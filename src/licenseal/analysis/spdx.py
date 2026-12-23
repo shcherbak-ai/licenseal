@@ -33,6 +33,10 @@ _MAX_EXPRESSION_LENGTH = 200
 # room for every license of a repository that bundles many projects.
 _MAX_CONJUNCTION_LENGTH = 10_000
 
+# Most distinct entries of a license array that is read. A package lists a few
+# dozen at most, and an array is as long as whoever published it likes.
+_MAX_ARRAY_ENTRIES = 200
+
 _EXPRESSION_OPERATORS = frozenset({"OR", "AND", "WITH"})
 
 _ASCII_LOWERCASE = str.maketrans(ascii_uppercase, ascii_lowercase)
@@ -1142,14 +1146,19 @@ def versions_stated_beside(name: str, others: Iterable[str]) -> list[str]:
     unless ``name`` is the bare name of a license family. This is the one
     rule that completes such a name; no version is ever assumed.
     """
-    if len(name) > _MAX_LICENSE_LENGTH:
-        return []
-    family = _family_named(_plain_name(_CLASSIFIER_PREFIX_RE.sub("", name.strip())))
+    family = _family_declared(name)
     return [
         other
         for other in others
         if family and _family_of_version(normalize_license(other)) == family
     ]
+
+
+def _family_declared(name: str) -> str:
+    """The license family the declared license ``name`` is the bare name of, or ``""``."""
+    if len(name) > _MAX_LICENSE_LENGTH:
+        return ""
+    return _family_named(_plain_name(_CLASSIFIER_PREFIX_RE.sub("", name.strip())))
 
 
 def _published_versions() -> dict[str, list[str]]:
@@ -1867,14 +1876,19 @@ def read_license_array(entries: Iterable[str]) -> tuple[str, str]:
     ``""`` when the array holds one license, or a pair that is a choice by
     the license's own terms. An entry that is itself a comma- or
     slash-separated list contributes its items. A family without a version
-    beside a version of it (``GPL``, ``GPL-2.0-only``) adds no license.
+    beside a version of it (``GPL``, ``GPL-2.0-only``) adds no license. An
+    array of more than :data:`_MAX_ARRAY_ENTRIES` distinct entries is
+    ``UNKNOWN``.
     """
-    items: list[str] = []
-    for entry in entries:
-        items.extend(license_list_items(entry) or (normalize_license(entry),))
-    if not items:
+    distinct = dict.fromkeys(entries)
+    if not 0 < len(distinct) <= _MAX_ARRAY_ENTRIES:
         return "UNKNOWN", ""
-    items = [item for item in items if not versions_stated_beside(item, items)] or items
+    items: dict[str, None] = {}
+    for entry in distinct:
+        items.update(dict.fromkeys(license_list_items(entry) or (normalize_license(entry),)))
+    # The one rule of `versions_stated_beside`, asked once for each license.
+    stated = {_family_of_version(item) for item in items} - {""}
+    items = {item: None for item in items if _family_declared(item) not in stated} or items
     alternatives = _unconfirmed_alternatives(items)
     return (
         _canonicalize_spdx_operands(" OR ".join(items)),
