@@ -35,6 +35,7 @@ nav = [
     "guides/fix-a-failing-check.md",
     "guides/review-findings.md",
     "guides/migrate-to-v1.md",
+    "guides/upgrade-to-v1-1.md",
   ] },
   { "How it works" = [
     "concepts/index.md",
@@ -158,6 +159,7 @@ markdown_description = "licenseal is a command-line tool. `licenseal check` read
   { "guides/fix-a-failing-check.md" = "What to do when licenseal check fails: a violation, a warning, an unknown license, an analysis gap, a review entry that no longer matches, or a scan that could not run." },
   { "guides/review-findings.md" = "Record a reviewed license for a flagged dependency in licenseal.review.toml, so that the check passes and the decision stays on record." },
   { "guides/migrate-to-v1.md" = "What to change in a project, its review file, its checked-in report, and its scripts when upgrading licenseal from 0.4.x to 1.0.0." },
+  { "guides/upgrade-to-v1-1.md" = "What to check in a project, its review file, its checked-in report, and its scripts when upgrading licenseal from 1.0.x to 1.1.0." },
 ]
 "How it works" = [
   { "concepts/index.md" = "The four steps of a licenseal scan: read the manifests and lockfiles, resolve the dependency tree, classify each license, and report a verdict." },
