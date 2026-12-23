@@ -403,11 +403,11 @@ def _discover_all_dependencies(
         kept = existing
         if existing.group == DependencyGroup.DEV and dep.group == DependencyGroup.PROD:
             kept = dep
-        unique[existing_index] = replace(
-            kept,
-            extras=existing.extras | dep.extras,
-            off_registry_names=existing.off_registry_names & dep.off_registry_names,
-        )
+        extras = existing.extras | dep.extras
+        off_registry_names = existing.off_registry_names & dep.off_registry_names
+        if (extras, off_registry_names) != (kept.extras, kept.off_registry_names):
+            kept = replace(kept, extras=extras, off_registry_names=off_registry_names)
+        unique[existing_index] = kept
 
     local_filter_counts = {
         "python": py_filtered,

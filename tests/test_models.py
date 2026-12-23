@@ -23,6 +23,7 @@ class TestStripUrlCredentials:
         [
             ("https://user:pw@example.org/x.git#v1", "https://example.org/x.git#v1"),
             ("==git+ssh://git@example.org/x.git", "==git+ssh://example.org/x.git"),
+            ("https://example.org/x?token=pw", "https://example.org/x"),
             ("https://example.org/x?token=pw#sha256=ab", "https://example.org/x#sha256=ab"),
             ("a.props;https://pw@example.org/b.props", "a.props;https://example.org/b.props"),
             (
@@ -70,6 +71,7 @@ class TestStripUrlCredentials:
             "leaf@npm:1.0.0, leaf@npm:^1.0.0",
             "leaf@patch:leaf@npm:1.0.0#./leaf.patch",
             "leaf@file:foo.tgz(peer@18.0.0)(@scope/peer@20)",
+            "group:artifact",
             "group:artifact:1.0:classifier@jar",
             "example.org/module@v1",
             # Paths: a network share on a port, a drive, a folder with an ``@``.

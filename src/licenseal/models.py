@@ -47,6 +47,10 @@ def strip_url_credentials(text: str) -> str:
     login name of ``git@host:path`` is no secret and stays. Any other text is
     returned as it is: a package's name and version must not become another's.
     """
+    # Each form holds a ``:``, and an ``@`` or a ``?`` where what goes ends or
+    # starts. Most names and versions hold neither.
+    if ":" not in text or ("@" not in text and "?" not in text):
+        return text
     start = _URL_START_RE.search(text)
     if start:
         url = _USERINFO_RE.sub("", text[start.start() :])
