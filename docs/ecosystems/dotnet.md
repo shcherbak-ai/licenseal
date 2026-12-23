@@ -13,9 +13,9 @@ What licenseal reads in a .NET project. The rules that hold for every ecosystem 
 
 ## What is read
 
-- The version of a `<PackageReference>` is its `VersionOverride`, else its `Version`, else the `<PackageVersion>` of Central Package Management. A `<PackageReference Update>` behind it can change the first two, and `PrivateAssets`.
-- `$(Property)` tokens are filled in as a build does it: all properties are read before any item, from the nearest `Directory.Build.props`, the nearest `Directory.Packages.props`, the project file, and the nearest `Directory.Build.targets`, in this order, and a later definition wins.
-- References are included whatever their condition or `<Choose>` branch, and the graphs of all target frameworks are merged, so a dependency of one framework only is still reported. A version that depends on such a condition, or on the framework of a project with `<TargetFrameworks>`, gives one row for each version it can be.
+- The version of a `<PackageReference>` is its `VersionOverride`, else its `Version`, else the `<PackageVersion>` of Central Package Management. A `<PackageReference Update>` is applied.
+- `$(Property)` tokens are expanded as a build does it, from the project file, `Directory.Packages.props`, and the `Directory.Build` files above it.
+- References are included whatever their condition or `<Choose>` branch, and the graphs of all target frameworks are merged, so a dependency of one framework only is still reported. A version that depends on a condition or a framework gives one row for each version it can be.
 - An `<Import>` in the `Directory.Build` files and in `Directory.Packages.props` is followed when its path is relative, or starts at the directory of a file (`$(MSBuildThisFileDirectory)`, `GetPathOfFileAbove`). Any other one is an [analysis gap](../concepts/check-failures.md#analysis-gaps), unless it is a file of the .NET SDK or Visual Studio.
 - A reference to a package whose ID is that of a project in the scanned tree is not reported, unless a lockfile lists it as a package.
 

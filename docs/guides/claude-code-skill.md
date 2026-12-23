@@ -19,7 +19,7 @@ The skill runs `licenseal check`, walks through warnings, violations, unknown li
 ![Claude Code licenseal review skill asking whether MPL dependencies were modified before marking them reviewed](../assets/claude-skill-question.png){ .screenshot }
 </figure>
 
-The skill is written only inside the project (`.claude/skills/`), never globally, so it can be committed with the code it audits. A folder on the way there that is a link out of the project is refused. Claude Code discovers it automatically.
+The skill is written only inside the project (`.claude/skills/`), never globally, so it can be committed with the code it audits. Claude Code discovers it automatically.
 
 ## Keeping the skill current
 

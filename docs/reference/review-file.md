@@ -32,6 +32,6 @@ description: "The keys of a licenseal.review.toml entry and the rules an entry m
     - a `license` that breaks the rule above.
 - An entry whose `license` is empty is not applied, and `check` names it in a `Warning:` that is not an analysis gap.
 - `licenseal.review.toml` and the report passed to `--from-report` must be UTF-8; write the report with `-o report.json` rather than a shell redirect.
-- `init-review-file --merge` adds `[[review]]` tables and changes nothing else in the file. A file that holds its entries in an inline array (`review = [ ... ]`) cannot be added to and is refused.
+- `init-review-file --merge` refuses a file that holds its entries in an inline array (`review = [ ... ]`): write them as `[[review]]` tables.
 - A reviewed dependency never fails the check, whatever verdict its reviewed license gets. Unreviewed warnings, violations, and unknowns still fail. An [analysis gap](../concepts/check-failures.md#analysis-gaps) cannot be reviewed: fix the file, commit a lockfile, or pass `--no-require-lockfile`.
 - Reports show both the detected and the reviewed license; JSON has `detected_license`, `reviewed_license`, `effective_license`, `reviewed`, and `review_note`.

@@ -21,7 +21,7 @@ What to do about each is in [Fix a failing check](../guides/fix-a-failing-check.
 
 ## When the scan cannot run
 
-If no registry answers and not one dependency resolves (no network, blocked egress, a registry-wide outage), `check` aborts with an error and a non-zero exit instead of reporting every dependency as `UNKNOWN`, with or without `--no-strict`. A registry that says it has no such package has answered: a private package is an `UNKNOWN` row, even as the only dependency. The hosts it has to reach are listed under [Network egress](../security/network.md).
+If no registry answers and not one dependency resolves (no network, blocked egress, a registry-wide outage), `check` aborts with an error and a non-zero exit instead of reporting every dependency as `UNKNOWN`, with or without `--no-strict`. A registry without the package has answered: a private package is an `UNKNOWN` row. The hosts it has to reach are listed under [Network egress](../security/network.md).
 
 ## Analysis gaps
 
@@ -29,18 +29,18 @@ An **analysis gap** is something the scan could not read, so a dependency may be
 
 - a manifest or lockfile that cannot be read (permission or I/O error, not a regular file, a symbolic link out of the scanned directory, or larger than 128 MiB), decoded, or parsed, and a directory that cannot be traversed;
 - a value of a type its format does not allow (`"dependencies": []` in `package.json`): the value is ignored and the rest of the file is read;
-- a dependency that a `Gemfile`, gemspec, `mix.exs`, `rebar.config`, erlang.mk `Makefile`, `go.mod`, `Cargo.toml`, Gradle build file, or the `Remotes` field of a `DESCRIPTION` declares in a form licenseal cannot read, such as one that is known only when the code runs;
+- a declaration that licenseal cannot read, such as one in a `Gemfile`, a `setup.py`, or a Gradle build file that is known only when the code runs; what can be read of it is reported (see the page of each [ecosystem](../ecosystems/index.md));
 - a lockfile that cannot be used: a format version licenseal does not read (`pnpm-lock.yaml` below `lockfileVersion` 6), no entry in a readable form, or merge-conflict markers.
     - The direct dependencies it would have covered are resolved through the registry instead.
-    - A JavaScript lockfile, a `mix.lock`, or a `rebar.lock` that is read except for an entry or a line of it is a gap as well, and the rest of it is reported.
-    - These three checks are not made for `packages.lock.json`, `project.assets.json`, or `paket.lock`: an entry of one of those that cannot be read is skipped without a diagnostic;
+    - A single entry or line that cannot be read in a JavaScript lockfile, a `go.sum`, a `mix.lock`, or a `rebar.lock` is a gap as well, and the rest is reported.
+    - None of this is checked in a `paket.lock`: what cannot be read of it is skipped without a diagnostic;
 - a reference to another file that is not followed:
     - an MSBuild `<Import>` that is [not followed](../ecosystems/dotnet.md#what-is-read) or whose file is not there;
-    - a `go.work` `use` that is not a relative path, or that leaves the scanned directory through a link;
+    - a `go.work` `use` that is not a relative path;
     - a requirements `-r` include or setuptools `file:` directive that is a URL, is not a relative path, is not a file, or leaves the scanned directory;
-    - a Cargo `workspace = true` or `package.workspace` whose workspace root is not in the scanned directory (see [Rust](../ecosystems/rust.md#what-is-read));
-- a package whose dependency list the registry did not return, or not in a form that can be read, during a [registry walk](dependency-resolution.md): the package is reported, and what it requires may be missing. `--no-require-lockfile` does not waive this one;
-- three ecosystem-specific cases: a `composer.json` with repositories and no `composer.lock` (see [PHP](../ecosystems/php.md)), a `go.mod` below `go 1.17` with `go.sum` rows missing (see [Go](../ecosystems/go.md)), and a Python requirement or dependency list that cannot be read (see [Python](../ecosystems/python.md#not-evaluated));
+    - a Cargo workspace root outside the scanned directory (see [Rust](../ecosystems/rust.md#what-is-read));
+- a package whose dependency list the registry did not return during a [registry walk](dependency-resolution.md): the package is reported, and what it requires may be missing. `--no-require-lockfile` does not waive this one;
+- two ecosystem-specific cases: a `composer.json` with repositories and no `composer.lock` (see [PHP](../ecosystems/php.md)), and a `go.mod` below `go 1.17` with `go.sum` rows missing (see [Go](../ecosystems/go.md));
 - a [manifest without a lockfile](#a-manifest-without-a-lockfile), described below.
 
 ## A manifest without a lockfile
@@ -57,5 +57,5 @@ A **manifest without a lockfile** is one that declares a direct dependency no lo
 
 ## Format versions and encodings
 
-- A lockfile in a newer format version than licenseal was written for is read on a best-effort basis, with a `Warning:` that does not fail.
+- A lockfile in a newer format version than licenseal was written for is read on a best-effort basis, with a `Warning:` that does not fail (a NuGet lockfile gets none).
 - A manifest or lockfile written as UTF-16 or UTF-32 with a byte-order mark is read in that encoding. A text, JSON, or YAML file that is not valid UTF-8 is read through a latin-1 fallback, with a `Warning:` that does not fail. A TOML file that is not valid UTF-8 is an analysis gap, and so is a text, JSON, YAML, or TOML file that holds NUL characters, as UTF-16 without a byte-order mark does.

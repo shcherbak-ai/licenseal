@@ -14,8 +14,8 @@ What licenseal reads in a Cargo project. The rules that hold for every ecosystem
 ## What is read
 
 - With a `Cargo.lock`, the locked graph is reported as it is.
-- `[build_dependencies]` and `[dev_dependencies]`, which cargo accepts before edition 2024, are read like the hyphenated tables. Where a manifest has both spellings, the hyphenated one counts, as it does for cargo.
-- A `workspace = true` dependency has the version and source that the workspace root declares. When the root is not in the scanned directory, the dependency is `UNKNOWN` unless a `Cargo.lock` pins it, and the manifest is an [analysis gap](../concepts/check-failures.md#analysis-gaps): scan the workspace root instead.
+- `[build_dependencies]` and `[dev_dependencies]` are read like the hyphenated tables.
+- When the workspace root is not in the scanned directory, a `workspace = true` dependency is `UNKNOWN` unless a `Cargo.lock` pins it, and the manifest is an [analysis gap](../concepts/check-failures.md#analysis-gaps): scan the workspace root instead.
 
 ## Dev dependencies
 

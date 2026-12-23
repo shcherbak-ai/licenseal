@@ -13,9 +13,9 @@ What licenseal reads in a Composer project. The rules that hold for every ecosys
 
 ## What is read
 
-- The license of a locked package is read from the `license` field of its `composer.lock` entry, and from Packagist when the entry has none, two lockfiles disagree on it, or there is no lockfile.
+- The license of a locked package is read from the `license` field of its `composer.lock` entry, and from Packagist when the entry has none or there is no lockfile.
 - A locked or exact version Packagist does not list resolves to `UNKNOWN`, never to the license of another release.
-- A requirement on a package that another required one replaces or provides is a requirement on that one.
+- Without a `composer.lock`, a package that another required one replaces is not reported, nor is a provided name that has no package of its own (`psr/log-implementation`).
 - Platform packages (names without a `/`: `php`, `ext-*`, `lib-*`, `hhvm`) are not reported.
 
 ## Dev dependencies

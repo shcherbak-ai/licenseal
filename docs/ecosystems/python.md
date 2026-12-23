@@ -15,8 +15,8 @@ What licenseal reads in a Python project. The rules that hold for every ecosyste
 
 - Requirements files are those named `requirements*.txt` or `*-requirements.txt`.
 - A `-r` include is followed inside the scanned directory, and a setuptools `file:` directive (`install_requires = file: reqs.in` in `setup.cfg`, `[tool.setuptools.dynamic]` in `pyproject.toml`) is followed like one.
-- Extras are followed, from the `uv.lock` edges when there is one. A requirement on the extras of a project in the scanned directory (`app[test]`) stands for those extras and is no dependency.
-- `setup.py` is never run. Strings, lists, and dicts written out in it are read, by name and through `+`, `append`, `extend`, and `update`; both branches of an `if` count. A call counts when it is setuptools' `setup`, under any name, or passes `install_requires` or `extras_require`.
+- Extras are followed, from the `uv.lock` edges when there is one. `app[test]`, where `app` is a project in the scanned directory, stands for what that extra lists.
+- `setup.py` is never run. The requirements written out in it are read, in both branches of an `if`.
 
 ## Dev dependencies
 
@@ -26,7 +26,7 @@ These count as dev dependencies:
 - a requirements file whose name has one of those words set off by `-` or `_` (`requirements-dev.txt`);
 - `Pipfile` `dev-packages`, `tests_require` in `setup.cfg` and `setup.py`, and `dev-dependencies` in `[tool.poetry]`, `[tool.uv]`, and `[tool.pdm]`.
 
-A production group or extra that includes a dev one (`all = [{ include-group = "dev" }]`, `all = ["app[test]"]`) leaves the requirements of the dev one dev. A project's `dependencies` make them production.
+A production group or extra that includes a dev one (`all = ["app[test]"]`) leaves its requirements dev; a project's `dependencies` make them production.
 
 Included requirements are dev or production by the file the chain starts from, and those of a `file:` directive by the option that names the file.
 
@@ -43,7 +43,7 @@ These are reported as [off-registry dependencies](../concepts/off-registry.md):
 ## Not evaluated
 
 - PEP 508 environment markers (treated as always true) and `Requires-Python`.
-- These are [analysis gaps](../concepts/check-failures.md#analysis-gaps): a requirement that PEP 508 does not allow, a part of a `setup.py` list that only running the file would give (a file it opens, a loop, a function that may change the list), a `dynamic` list that no file read holds, and an `include-group` that names no group.
+- These are [analysis gaps](../concepts/check-failures.md#analysis-gaps): a requirement that PEP 508 does not allow, a part of a `setup.py` list that only running the file would give, a `dynamic` list that no file read holds, and an `include-group` that names no group.
 - Build requirements (`[build-system]` `requires`, `setup_requires`) and `-c` constraints files are not read, and a requirements file under another name that nothing includes is not scanned.
 - `[tool.uv]` `override-dependencies` and `constraint-dependencies` are not read: see [What is not read](../concepts/off-registry.md#what-is-not-read).
 

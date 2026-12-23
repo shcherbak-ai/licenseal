@@ -24,11 +24,10 @@ This page says when each host of the [allowlist](network.md) is asked, and where
 
 A license read from the metadata of another release is marked as an estimate and does not fail a scan by itself, so a license change between the two releases shows only as that mark. See [Versions and estimates](../concepts/version-resolution.md#estimates).
 
-What a second source (a classifier, a license URL, a later lookup) adds to a declared value depends on that value:
+What a second source (a classifier, a license URL, a later lookup) adds depends on the declared value:
 
-- **A license licenseal does not know** (`MIT (non-commercial use only)`) stays UNKNOWN, or Proprietary when it says so. The second source never replaces it, but when the license it names is a violation or a warning on its own, that is the verdict.
-- **A value that cannot be read** (a number, say) in a PyPI or npm license field is UNKNOWN in the same way.
+- **A license licenseal does not know** (`MIT (non-commercial use only)`) stays UNKNOWN, or Proprietary when it says so. When the second source names a license that is a violation or a warning, that is the verdict.
 - **A license family without its version** (`GNU General Public License`) takes the version from a second source that states one. No version is assumed, except 2.0 for `Apache License`.
-- **A placeholder** (`N/A`, `Dual License`), a pointer to a file (`see LICENSE`), or a license text states no license, and the next source answers.
+- **No license** (`N/A`, `Dual License`, `see LICENSE`, a license text): the next source answers.
 
 How a license string is then read is under [License expressions](../concepts/license-expressions.md).

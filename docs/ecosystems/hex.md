@@ -16,14 +16,14 @@ What licenseal reads in a Mix, rebar, or erlang.mk project. The rules that hold 
 These count as dev dependencies:
 
 - a `mix.exs` dependency whose `only:` does not include `:prod`;
-- the dependencies of the rebar `test` and `dev` profiles, unless `rebar.lock` lists them: rebar3 locks only what production needs;
+- the dependencies of the rebar `test` and `dev` profiles, unless `rebar.lock` lists them;
 - erlang.mk `TEST_DEPS`, `BUILD_DEPS`, `DOC_DEPS`, and `SHELL_DEPS`.
 
 ## What is not read
 
-A `mix.exs` is Elixir code, which licenseal does not run. It reads the `deps:` list of the project through the functions, module attributes, `++`, and the branches of `if`, `case`, and `cond` in the file, and reports every dependency it finds there. A `path:` that starts at `__DIR__` is read. Any other code in the list (`Enum.filter`, a function of another module, options in a variable), or a project that another module defines (`use Shared.MixProject`), is an [analysis gap](../concepts/check-failures.md#analysis-gaps), and what can be read of it is reported. So is a `rebar.config.script`; with a `rebar.lock` beside it, only for the dependencies of its profiles, in a scan with `--dev` or when the script mentions `profiles`.
+licenseal does not run a `mix.exs`. It reports every dependency written out in the `deps:` list of the project, in the file's own functions and module attributes and in every branch of its conditions. Any other code in the list (`Enum.filter`, a function of another module, options in a variable), or a project that another module defines (`use Shared.MixProject`), is an [analysis gap](../concepts/check-failures.md#analysis-gaps). So is a `rebar.config.script`; beside a `rebar.lock`, only with `--dev` or when the script mentions `profiles`.
 
-In an erlang.mk `Makefile`, every assignment of a variable counts, whatever `ifdef` it is in, and so does every branch of an `$(if …)`. A name that comes from another function, or from a variable the file does not assign, is an analysis gap.
+In an erlang.mk `Makefile`, every assignment of a variable and every branch of a condition counts. A name that comes from another function, or from a variable the file does not assign, is an analysis gap.
 
 ## Off-registry dependencies
 
@@ -34,7 +34,7 @@ These are reported as [off-registry dependencies](../concepts/off-registry.md):
 - a source tuple other than `{pkg, …}` in `rebar.config` and `rebar.lock`;
 - an erlang.mk dependency fetched by a method other than `hex`, or whose name no hex.pm package can have (`ci.erlang.mk`).
 
-An app declared with `in_umbrella: true`, or with a path that the scan reads, is the project's own code. So is a name in an erlang.mk `DEPS` without a `dep_` line, when it is the name of an app in the project.
+Umbrella apps, and apps at a path the scan reads, are the project's own code. So is an app of the project that an erlang.mk `DEPS` names without a `dep_` line.
 
 ## See also
 

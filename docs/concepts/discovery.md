@@ -17,9 +17,9 @@ These directory names are skipped at every depth, in every ecosystem:
 - **Build / dist / vendoring outputs**: `build`, `dist`, `target`, `.eggs`, `site-packages`, `vendor`, `_build`, `.bundle`, `__pypackages__`, `.pdm-build`
 - **JS framework build outputs & legacy package-manager trees**: `.next`, `.nuxt`, `.svelte-kit`, `.yarn`, `bower_components`, `jspm_packages`
 
-A directory whose name is also common for a project's own source is skipped where it is one a package manager installs into:
+These are skipped only where a package manager installs into them:
 
-- `deps` beside a `mix.exs`, a `rebar.config`, or an erlang.mk `Makefile`. An application there that includes the `erlang.mk` of a directory above it is the project's own, and is read.
+- `deps` beside a `mix.exs`, a `rebar.config`, or an erlang.mk `Makefile`, except an application there that includes the `erlang.mk` of a directory above it
 - `library`, `cache`, `staging`, `sandbox`, and `python` in `renv`; `lib*` and `src` in `packrat`; `library*` and `checks*` in `revdep`
 - `registry` and `git` in `.cargo`, and Go's module cache (`pkg/mod`)
 
@@ -55,4 +55,4 @@ A lockfile above the scanned directory is not read. When the package's lockfile 
 
 Two references are followed out of the scanned directory, and only when they are relative paths: an MSBuild `<Import>` in a `Directory.Build` file or `Directory.Packages.props`, and a `go.work` `use` directory. See the [security model](../security/index.md#manifests-and-registries-only).
 
-A manifest or lockfile that is a symbolic link is read only when it leads to a file inside the scanned directory. Any other is an [analysis gap](check-failures.md#analysis-gaps).
+A manifest or lockfile that is a symbolic link out of the scanned directory is not read, and is an [analysis gap](check-failures.md#analysis-gaps).
