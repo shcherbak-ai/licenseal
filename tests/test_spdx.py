@@ -2769,6 +2769,17 @@ class TestUnlistedDeclaration:
             "Apache License 2.0 with Commons Clause License Condition v1.0 "
             "(selling the software is not permitted, see LICENSE)",
             "House terms " + "x" * 1000,
+            # The address of the terms.
+            "https://example.com/terms",
+            "HTTPS://Example.com/LICENSE.txt",
+            "Copyright 2020 Example Inc.\nhttps://example.com/terms",
+            # No license is granted.
+            "All rights reserved",
+            "ALL RIGHTS RESERVED.",
+            "all rights reserved",
+            "2024 Example Inc. All rights reserved.",
+            "Copyright 2019-2024 Example GmbH and contributors. All rights reserved.",
+            "Copyright (c) 2020 Example Inc.\nAll rights reserved.",
         ],
     )
     def test_value_states_a_license(self, raw):
@@ -2794,7 +2805,6 @@ class TestUnlistedDeclaration:
             "LICENSE",
             "SEE LICENSE IN terms.txt",
             "See license file",
-            "https://example.com/terms",
             # A pointer to the license file, in any of its wordings.
             "see LICENSE.md for details",
             "See file LICENSE",
@@ -2807,8 +2817,8 @@ class TestUnlistedDeclaration:
             # A copyright notice.
             "(c) 2020 Example Inc.",
             "Copyright (c) 2020 Jane van der Berg",
-            "Copyright 2019-2024 Example GmbH and contributors. All rights reserved.",
-            "All rights reserved",
+            "Copyright 2019-2024 Example GmbH and contributors.",
+            # The file says which rights are granted.
             "Copyright (c) 2020 Example Inc.\nAll rights reserved.\n\nSee LICENSE",
         ],
     )
@@ -2816,7 +2826,16 @@ class TestUnlistedDeclaration:
         assert declares_unlisted_license(raw) is False
         assert normalize_license(raw) in ("UNKNOWN", "Proprietary")
 
-    @pytest.mark.parametrize("raw", ["MIT", "MIT OR Proprietary", "SomeVendor-1.0"])
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "MIT",
+            "MIT OR Proprietary",
+            "SomeVendor-1.0",
+            "https://opensource.org/licenses/MIT",
+            "MIT. Copyright (c) 2020 Example. All rights reserved.",
+        ],
+    )
     def test_value_with_a_reading_of_its_own_is_not_unlisted(self, raw):
         assert declares_unlisted_license(raw) is False
 

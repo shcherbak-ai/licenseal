@@ -1334,7 +1334,7 @@ _TERM_WORD_RE = re.compile(
 
 
 def _is_copyright_notice(line: str) -> bool:
-    """True when ``line`` is a copyright notice and says nothing about the license.
+    """True when ``line`` is a copyright notice and names no license.
 
     ``(c) 2020 Example Inc.``, ``Copyright 2019-2024 Jane Doe. All rights
     reserved.`` and ``All rights reserved`` alone. Nothing but the marks, the
@@ -1936,20 +1936,21 @@ def _states_no_license(raw: str) -> bool:
     """True when ``raw`` says nothing about the license, neither a name nor a condition.
 
     Empty or a dash, a placeholder (``UNKNOWN``, ``N/A``, ``non-standard``), a
-    URL, a pointer to a bundled license file, or a copyright notice alone. A
-    pointer to a file whose own name says the license is a commercial one
-    (``See EULA``) states that much.
+    pointer to a bundled license file, or a copyright notice alone. A pointer
+    to a file whose own name says the license is a commercial one (``See
+    EULA``) states that much, and a notice that reserves all rights, with
+    nothing beside it, says that no license is granted. A URL is no
+    placeholder: the terms are those of its page, whichever they are.
     """
     stated = _strip_outer_parens(" ".join(_without_notices(raw).split()))
+    if not any(char.isalnum() for char in stated):
+        return not _RIGHTS_RESERVED_RE.search(raw)
     pointer = any(
         pattern.fullmatch(stated)
         for pattern in (_FILE_PATH_POINTER_RE, _LICENSE_FILENAME_RE, _FILE_POINTER_RE)
     )
-    return (
-        not any(char.isalnum() for char in stated)
-        or _looks_like_url(stated)
-        or (pointer and not re.search(r"eula|commercial|proprietary", stated, re.IGNORECASE))
-        or _name_key(_plain_name(stated)) in _PLACEHOLDERS
+    return (pointer and not re.search(r"eula|commercial|proprietary", stated, re.IGNORECASE)) or (
+        _name_key(_plain_name(stated)) in _PLACEHOLDERS
     )
 
 
@@ -1957,8 +1958,9 @@ def declares_unlisted_license(raw: str) -> bool:
     """True when ``raw`` declares a license that is none licenseal knows.
 
     ``Apache 2.0 with Commons Clause``, ``MIT (non-commercial use only)``,
-    ``GPL-3.0-only, house terms``, ``Commercial License``. The publisher said
-    something about the license: a resolver with a second source beside the
+    ``GPL-3.0-only, house terms``, ``Commercial License``, ``All rights
+    reserved``, the URL of a page nobody knows. The publisher said something
+    about the license: a resolver with a second source beside the
     field (a classifier, a license URL, a license scan) must keep the
     ``UNKNOWN`` or ``Proprietary`` that :func:`normalize_license` reads, since
     that source may name the very license the value restricts. It hands the

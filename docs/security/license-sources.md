@@ -26,7 +26,7 @@ A license read from the metadata of another release is marked as an estimate and
 
 What a second source (a classifier, a license URL, a later lookup) adds depends on the declared value:
 
-- **A license licenseal does not know** (`MIT (non-commercial use only)`) stays UNKNOWN, or Proprietary when it says so. When the second source names a license that is a violation or a warning, that is the verdict.
+- **A license licenseal does not know** (`MIT (non-commercial use only)`, the URL of an unlisted license, `All rights reserved` alone) stays UNKNOWN, or Proprietary when it says so. When the second source names a license that is a violation or a warning, that is the verdict.
 - **A license family without its version** (`GNU General Public License`) takes the version from a second source that states one. No version is assumed, except 2.0 for `Apache License`.
 - **No license** (`N/A`, `Dual License`, `see LICENSE`, a license text): the next source answers.
 

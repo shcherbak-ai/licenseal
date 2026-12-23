@@ -734,6 +734,10 @@ _UNREADABLE_DECLARATIONS = [
     "MIT (non-commercial use only)",
     "Free for non-commercial use",
     "Project terms",
+    # The address of the terms, which is that of no license licenseal knows.
+    "https://example.com/licenses/noncommercial/1.0.0",
+    # No license is granted.
+    "Copyright (c) 2024 Acme. All rights reserved.",
 ]
 
 
@@ -778,9 +782,8 @@ class TestDeclaredProprietaryLicense:
     @pytest.mark.parametrize(
         "text",
         [
-            pytest.param("All rights reserved", id="notice-alone"),
-            pytest.param("Copyright (c) 2024 Acme", id="copyright-alone"),
-            pytest.param("(c) 2024 Acme\nAll rights reserved.", id="notice-on-two-lines"),
+            pytest.param("Copyright (c) 2024 Acme", id="notice-alone"),
+            pytest.param("(c) 2023 Acme\n(c) 2024 Acme", id="notice-on-two-lines"),
             pytest.param(_LICENSE_TEXT, id="text"),
             pytest.param("Copyright (c) 2024 Acme\n\n" + _LICENSE_TEXT, id="notice-and-text"),
             pytest.param(" ".join(_LICENSE_TEXT.split()) * 3, id="long-text-on-one-line"),
@@ -1469,10 +1472,13 @@ class TestSecondSourceBesideAnUnreadableDeclaration:
         )
 
     @respx.mock
-    def test_pypi_classifier(self, tmp_path):
+    @pytest.mark.parametrize(
+        "declared", ["Acme terms", "https://example.com/terms", "All rights reserved"]
+    )
+    def test_pypi_classifier(self, tmp_path, declared):
         _pypi_project(tmp_path)
-        _mock_pypi({"license": "Acme terms", "classifiers": [_GPL3_CLASSIFIER]})
-        self._assert_violation(tmp_path, "Acme terms")
+        _mock_pypi({"license": declared, "classifiers": [_GPL3_CLASSIFIER]})
+        self._assert_violation(tmp_path, declared)
 
     @respx.mock
     def test_pypi_family_beside_a_list_of_classifiers(self, tmp_path):

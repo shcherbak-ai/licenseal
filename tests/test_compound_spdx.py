@@ -268,7 +268,7 @@ class TestPEP639Resolution:
                 200,
                 json={
                     "info": {
-                        "license": "Copyright (c) 2001 Enthought\nAll rights reserved",
+                        "license": "Copyright (c) 2001 Enthought\nCopyright (c) 2003 Example",
                         "license_expression": None,
                         "version": "1.12.0",
                         "classifiers": [
