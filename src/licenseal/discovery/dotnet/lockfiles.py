@@ -42,12 +42,14 @@ Group attribution:
 * A referenced project (``type: "project"``) is not a package, so its entry
   is no dependency. What it requires is reached through it all the same. A
   lockfile can name a project by its package ID, where discovery names it by
-  its file; what such a project requires is PROD too.
+  its file; what such a project requires is PROD too. One of the scanned tree
+  is no dependency, and its own manifest says what it requires for
+  development.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -275,11 +277,13 @@ def parse_nuget_lockfile(
     prod_root_names: set[str],
     dev_root_names: set[str],
     include_dev: bool,
+    own_projects: Collection[str] = frozenset(),
 ) -> list[Dependency]:
     """Parse one NuGet lockfile into dependencies with group + ancestor attribution.
 
     ``prod_root_names`` / ``dev_root_names`` are the lowercased names of the
-    direct dependencies discovery found across the whole scan. The
+    direct dependencies discovery found across the whole scan, and
+    ``own_projects`` those of the projects in the scanned tree. The
     lockfile's edges decide every package's group by reachability:
 
     * a PROD root, or reachable from one → PROD. A DEV root that a PROD
@@ -308,12 +312,13 @@ def parse_nuget_lockfile(
         lower = _key(entry.name)
         name_case.setdefault(lower, entry.name)
         edges.setdefault(lower, set()).update(entry.edges)
-    # A project that no root stands for or reaches is one the lockfile names
-    # otherwise than its reference does. A DEV root that it requires is what
-    # the manifests say it is.
-    projects = {_key(entry.name) for entry in entries if entry.is_project}
-    other_projects = projects - reachable(edges, prod_root_names | dev_root_names)
-    for project in other_projects:
+    # A DEV root that a project of the scanned tree requires is what the
+    # manifests say it is: one for a Debug build is in the lockfile as well. No
+    # manifest was read of a project outside the tree, and what NuGet lists of
+    # it is what it passes on: production, whatever the scanned project says of
+    # the same package.
+    own = {_key(entry.name) for entry in entries if entry.is_project}.intersection(own_projects)
+    for project in own - reachable(edges, prod_root_names | dev_root_names):
         edges[project] -= dev_root_names
     production = production_nodes(edges, name_case, prod_root_names, dev_root_names)
     # Without the DEV dependencies, a DEV root is in the report only when

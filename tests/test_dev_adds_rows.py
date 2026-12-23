@@ -598,3 +598,50 @@ def test_what_a_package_that_no_manifest_declares_requires_is_production(tmp_pat
         map(written, ("host", "shared", "script", "tool-only"))
     )
     assert {row[0] for row in rows["--dev"] - production} == {written("tool")}
+
+
+def _scan_of_a_project_reference(tmp_path: Path, name: str, reference: str) -> dict[str, set]:
+    """Both scans of a project that requires ``host``, ``tool`` for development, and a project.
+
+    That project requires ``tool`` too, and the lockfile lists it as ``name``.
+    """
+    app = _csproj([("host", "1.0.0")], [("tool", "1.0.0")])
+    app = app.replace("</Project>", f"<ItemGroup>{reference}</ItemGroup></Project>")
+    _write(tmp_path / "App" / "App.csproj", app)
+    lock = json.loads(
+        _packages_lock(
+            _closure(str, "host", "shared"),
+            _closure(str, "tool", "tool-only"),
+        )
+    )
+    lock["dependencies"]["net8.0"][name] = {"type": "Project", "dependencies": {"tool": "1.0.0"}}
+    _write(tmp_path / "App" / "packages.lock.json", json.dumps(lock))
+    _serve(_nuget, str)
+    rows = _rows_of_both_modes(tmp_path)
+    assert rows["--no-dev"] == {row for row in rows["--dev"] if row[4] == "prod"}
+    return rows
+
+
+@respx.mock
+@pytest.mark.no_default_deps_dev_mock
+@pytest.mark.parametrize("name", ["other", "acme.other"], ids=["by-its-file", "by-its-package-id"])
+def test_what_a_project_outside_the_scan_requires_is_production(tmp_path: Path, name: str):
+    """The scanned project says ``tool`` is for development. The one it references does not."""
+    reference = r'<ProjectReference Include="..\..\..\elsewhere\Other\Other.csproj" />'
+    rows = _scan_of_a_project_reference(tmp_path, name, reference)
+    assert {row[0] for row in rows["--no-dev"]} == {"Other", "host", "shared", "tool", "tool-only"}
+    assert rows["--dev"] == rows["--no-dev"]
+
+
+@respx.mock
+@pytest.mark.no_default_deps_dev_mock
+def test_what_a_project_of_the_tree_requires_for_a_debug_build_is_dev(tmp_path: Path):
+    """A restore locks the references of a Debug build, which the project's manifest tells apart."""
+    other = _csproj([("tool", "1.0.0")], []).replace(
+        "<ItemGroup>", "<ItemGroup Condition=\"'$(Configuration)' == 'Debug'\">"
+    )
+    _write(tmp_path / "Other" / "Other.csproj", other)
+    reference = r'<ProjectReference Include="..\Other\Other.csproj" />'
+    rows = _scan_of_a_project_reference(tmp_path, "other", reference)
+    assert {row[0] for row in rows["--no-dev"]} == {"host", "shared"}
+    assert {row[0] for row in rows["--dev"] - rows["--no-dev"]} == {"tool", "tool-only"}

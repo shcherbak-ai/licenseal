@@ -1400,6 +1400,7 @@ def _resolve_dotnet_transitive(
             prod_root_names=direct_prod_names,
             dev_root_names=direct_dev_names,
             include_dev=include_dev,
+            own_projects=workspace_local_lower,
         ):
             ancestors = (project_names.get(_dotnet_key(a), a) for a in dep.direct_ancestors)
             dep = replace(dep, direct_ancestors=tuple(sorted(ancestors)))

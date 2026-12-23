@@ -457,9 +457,14 @@ def _parse(
     prod: frozenset[str] | set[str] = frozenset(),
     dev: frozenset[str] | set[str] = frozenset(),
     include_dev: bool = True,
+    own_projects: frozenset[str] | set[str] = frozenset(),
 ) -> dict[str, Dependency]:
     deps = parse_nuget_lockfile(
-        path, prod_root_names=set(prod), dev_root_names=set(dev), include_dev=include_dev
+        path,
+        prod_root_names=set(prod),
+        dev_root_names=set(dev),
+        include_dev=include_dev,
+        own_projects=own_projects,
     )
     assert len({d.name for d in deps}) == len(deps)
     return {d.name: d for d in deps}
@@ -738,6 +743,23 @@ class TestReferencedProjects:
             "DeepInThird": (),
         }
 
-    def test_dev_root_that_such_a_project_requires_stays_dev(self, lock):
+    def test_dev_root_that_such_a_project_requires_is_production(self, lock):
+        # The scanned project's word on a package is not that of the other one.
         deps = _parse(lock, prod={"lib"}, dev={"devtool", "deep"}, include_dev=False)
+        assert {name: d.direct_ancestors for name, d in deps.items()} == {
+            "Lib": (),
+            "Deep": (),
+            "Deeper": ("Deep",),
+            "DeepInThird": (),
+        }
+
+    def test_dev_root_that_a_project_of_the_tree_requires_stays_dev(self, lock):
+        # The manifest of that project was read, and it says so.
+        deps = _parse(
+            lock,
+            prod={"lib"},
+            dev={"devtool", "deep"},
+            include_dev=False,
+            own_projects={"other", "third"},
+        )
         assert set(deps) == {"Lib", "DeepInThird"}
